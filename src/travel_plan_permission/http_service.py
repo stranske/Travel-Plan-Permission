@@ -137,6 +137,7 @@ from .review_workflow import (
     ReviewStatus,
     ReviewWorkflowStore,
     review_action_error_status_code,
+    review_revision,
 )
 from .security import (
     DEFAULT_ROLES,
@@ -520,6 +521,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
     )
     _operation_depth: int = field(default=0, init=False, repr=False)
     _database_snapshot: dict[str, object] | None = field(default=None, init=False, repr=False)
+    _defer_persistence: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.state_path is not None:
@@ -819,20 +821,21 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             raise ValueError("Manager review requires a completed portal review state.")
         trip_plan = review.trip_plan.model_copy(deep=True)
         trip_plan.exception_requests = self.list_exception_requests(review.draft_id)
-        manager_review = self.manager_reviews.create_or_get(
-            draft_id=review.draft_id,
-            trip_plan=trip_plan,
-            policy_snapshot=review.policy_snapshot,
-            policy_result=review.policy_result,
-        )
-        self.security.audit_log.record(
-            event_type=AuditEventType.REVIEW,
-            actor="workflow-portal",
-            subject=manager_review.review_id,
-            outcome="submitted_for_manager_review",
-            metadata={"draft_id": review.draft_id, "trip_id": trip_plan.trip_id},
-        )
-        self._persist_state()
+        with self.submission_rollback():  # Never leave an unpersisted refresh in memory.
+            manager_review = self.manager_reviews.create_or_get(
+                draft_id=review.draft_id,
+                trip_plan=trip_plan,
+                policy_snapshot=review.policy_snapshot,
+                policy_result=review.policy_result,
+            )
+            self.security.audit_log.record(
+                event_type=AuditEventType.REVIEW,
+                actor="workflow-portal",
+                subject=manager_review.review_id,
+                outcome="submitted_for_manager_review",
+                metadata={"draft_id": review.draft_id, "trip_id": trip_plan.trip_id},
+            )
+            self._persist_state()
         return manager_review
 
     @_serialized_store_operation
@@ -861,6 +864,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         action: ReviewAction,
         actor_id: str,
         rationale: str,
+        expected_revision: str | None = None,
     ) -> ReviewRequest:
         """Persist a manager decision against an existing review request."""
 
@@ -880,6 +884,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 action=action,
                 actor_id=actor_id,
                 rationale=rationale,
+                expected_revision=expected_revision,
             )
             self.security.audit_log.record(
                 event_type=AuditEventType.REVIEW,
@@ -1100,7 +1105,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         )
 
     def _persist_state(self, *, refresh: bool = True) -> None:
-        if self.store is None:
+        if self.store is None or self._defer_persistence:
             return
         snapshot = self._serialize_state()
         self.store.save_snapshot(snapshot, replace=True)
@@ -1143,6 +1148,9 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
     def _persist_state_with_audit(self, *events: audit.AuditEvent) -> None:
         """Commit state and its audit outbox before attempting delivery."""
 
+        if self._defer_persistence:  # The enclosing operation commits one snapshot.
+            self.pending_audit_events.extend(events)
+            return
         store = self.store
         if store is None:
             audit.persist_outbox_with_snapshot(
@@ -1649,6 +1657,7 @@ def _manager_review_detail_context(
         "audit_events": audit_events or [],
         "error_message": error_message,
         "review_actions": tuple(ReviewAction),
+        "review_revision": review_revision(review),
     }
 
 
@@ -1930,7 +1939,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
             canonical_payload_builder=_canonical_payload_from_answers,
         )
         if review.artifacts and not draft.cached_artifacts:
-            proposal_store.cache_portal_artifacts(draft.draft_id, review.artifacts)
+            proposal_store.cache_review_artifacts(review)
         context = _portal_template_context(
             request,
             review,
@@ -2017,7 +2026,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
             canonical_payload_builder=_canonical_payload_from_answers,
         )
         if review.artifacts and not draft.cached_artifacts:
-            proposal_store.cache_portal_artifacts(draft.draft_id, review.artifacts)
+            proposal_store.cache_review_artifacts(review)
         try:
             parsed_amount = Decimal(amount_text) if amount_text else None
         except InvalidOperation:
@@ -2161,6 +2170,7 @@ def register_manager_routes(app: FastAPI, proposal_store: PlannerProposalStore) 
                 action=action,
                 actor_id=actor_id,
                 rationale=rationale,
+                expected_revision=parsed.get("review_revision", [None])[-1],
             )
         except ValueError as exc:
             refreshed = proposal_store.lookup_manager_review(review_id) or review
@@ -2304,7 +2314,7 @@ def register_artifact_routes(app: FastAPI, proposal_store: PlannerProposalStore)
         if not artifacts:
             artifacts = review.artifacts
             if artifacts:
-                proposal_store.cache_portal_artifacts(draft.draft_id, artifacts)
+                proposal_store.cache_review_artifacts(review)
         artifact = artifacts.get(artifact_name)
         if artifact is None:
             raise HTTPException(

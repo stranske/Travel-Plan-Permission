@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
@@ -44,6 +46,45 @@ def _trip_plans_match(left: TripPlan, right: TripPlan) -> bool:
 
 class PortalReceiptStoreMixin:
     """Receipt-specific behavior without growing the legacy HTTP/store module."""
+
+    @contextmanager
+    def submission_rollback(self) -> Iterator[None]:
+        """Restore every collection a portal submission mutates if its commit fails."""
+
+        store = cast("PlannerProposalStore", self)
+        reviews = store.manager_reviews
+        prior = (
+            dict(store.plans_by_trip_id),
+            dict(store.proposals_by_execution_id),
+            dict(store.portal_drafts_by_id),
+            dict(reviews.reviews_by_id),
+            dict(reviews.review_ids_by_draft_id),
+        )
+        prior_audit_count = len(store.security.audit_log.events)
+        prior_pending_count = len(store.pending_audit_events)
+        try:
+            yield
+        except Exception:
+            (
+                store.plans_by_trip_id,
+                store.proposals_by_execution_id,
+                store.portal_drafts_by_id,
+                reviews.reviews_by_id,
+                reviews.review_ids_by_draft_id,
+            ) = prior
+            del store.security.audit_log.events[prior_audit_count:]
+            del store.pending_audit_events[prior_pending_count:]
+            raise
+
+    @_serialized_store_operation
+    def cache_review_artifacts(self, review: PortalReviewState) -> PortalDraft | None:
+        """Cache a review's artifacts unless a correction replaced its answers meanwhile."""
+
+        store = cast("PlannerProposalStore", self)
+        draft = store.portal_drafts_by_id.get(review.draft_id)
+        if draft is None or draft.answers != review.answers:
+            return None
+        return store.cache_portal_artifacts(review.draft_id, review.artifacts)
 
     @_serialized_store_operation
     def lookup_execution_draft(self, execution_id: str) -> PortalDraft | None:
@@ -306,15 +347,24 @@ class PortalReceiptStoreMixin:
                 status_code=503 if response.submission_status == "unavailable" else 409,
                 detail="Portal proposal submission was not accepted.",
             )
-        store.record_submission(
-            review.trip_plan,
-            submission_request,
-            response,
-            portal_resubmission=True,
-            auth_context=auth_context,
-        )
-        store.record_portal_submission(draft.draft_id, response)
-        manager_review = store.create_manager_review(review)
-        if resubmitting_corrections and review.artifacts:
-            store.cache_portal_artifacts(review.draft_id, review.artifacts)
+        # Proposal, draft response, review refresh and artifacts commit as one
+        # snapshot; a failed commit restores memory so a retry redoes all of it.
+        with store.submission_rollback():
+            store._defer_persistence = True
+            try:
+                store.record_submission(
+                    review.trip_plan,
+                    submission_request,
+                    response,
+                    portal_resubmission=True,
+                    auth_context=auth_context,
+                )
+                store.record_portal_submission(draft.draft_id, response)
+                manager_review = store.create_manager_review(review)
+                if resubmitting_corrections and review.artifacts:
+                    store.cache_review_artifacts(review)
+            finally:
+                store._defer_persistence = False
+            store._persist_state(refresh=False)
+        store._flush_pending_audit_events()
         return response, manager_review

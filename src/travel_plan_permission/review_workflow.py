@@ -32,6 +32,10 @@ class InvalidReviewTransition(ValueError):
     """A manager action attempted to change a finalized review."""
 
 
+class StaleReviewRevision(InvalidReviewTransition):
+    """A manager decision was made against a review revision that has since changed."""
+
+
 def review_action_error_status_code(exc: ValueError) -> int:
     """Map review action validation failures to HTTP status codes."""
 
@@ -51,6 +55,12 @@ class ReviewHistoryEvent:
     timestamp: datetime
     status: ReviewStatus
     rationale: str | None = None
+
+
+def review_revision(review: ReviewRequest) -> str:
+    """Identify the review state a manager viewed (changes on every resubmission or decision)."""
+
+    return f"{len(review.history)}:{review.updated_at.isoformat()}"
 
 
 @dataclass(frozen=True)
@@ -276,10 +286,16 @@ class ReviewWorkflowStore:
         action: ReviewAction,
         actor_id: str,
         rationale: str,
+        expected_revision: str | None = None,
     ) -> ReviewRequest:
         review = self.reviews_by_id.get(review_id)
         if review is None:
             raise KeyError(f"No manager review found for '{review_id}'.")
+        if expected_revision is not None and expected_revision != review_revision(review):
+            raise StaleReviewRevision(
+                "This review changed after you opened it. "
+                "Review the current version before recording a decision."
+            )
         updated = apply_review_action(
             review,
             action=action,

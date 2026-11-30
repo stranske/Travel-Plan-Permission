@@ -4424,11 +4424,18 @@ def test_draft_correction_denies_legacy_ownerless_draft(monkeypatch, tmp_path) -
         headers=manager,
         data={"action": "request_changes", "rationale": "Fix it."},
     )
+    # Rewrite the snapshot as a pre-upgrade one: the "owner" key is absent, not null.
+    assert store.store is not None
+    snapshot = deepcopy(store.store.load_snapshot())
+    assert snapshot is not None
+    del snapshot["portal_drafts_by_id"][draft_id]["owner"]
+    store.store.save_snapshot(snapshot, replace=True)
     before = _correction_state(state_path, draft_id)
     assert before[0].owner is None
     assert before[1].status is http_service.ReviewStatus.CHANGES_REQUESTED
 
-    restarted = TestClient(create_app(PlannerProposalStore(state_path=state_path)))
+    restarted_store = PlannerProposalStore(state_path=state_path)
+    restarted = TestClient(create_app(restarted_store))
     edit_url = f"/portal/review/{draft_id}/edit"
     assert restarted.get(edit_url, headers=traveler).status_code == 403
     response = restarted.post(
@@ -4437,6 +4444,12 @@ def test_draft_correction_denies_legacy_ownerless_draft(monkeypatch, tmp_path) -
         data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
     )
     assert response.status_code == 403
+    # Denial writes nothing: the persisted draft still has no "owner" key at all.
+    assert restarted_store.store is not None
+    persisted = restarted_store.store.load_snapshot()
+    assert persisted is not None
+    assert "owner" not in persisted["portal_drafts_by_id"][draft_id]
+    assert persisted == snapshot
     # The first editor is never promoted to owner of a legacy draft.
     assert _correction_state(state_path, draft_id) == before
 
@@ -4665,6 +4678,272 @@ def test_draft_correction_rolls_back_on_persistence_failure(monkeypatch, tmp_pat
     assert store.lookup_portal_draft(draft_id) == before_draft
     assert store.security.audit_log.events == before_audit_events
     assert _correction_state(state_path, draft_id) == before_persisted
+
+
+@pytest.mark.parametrize("intervening_edit", [True, False], ids=["edited", "unchanged"])
+def test_draft_correction_submit_rejects_answers_changed_at_boundary(
+    monkeypatch, tmp_path, intervening_edit: bool
+) -> None:
+    """A correction saved after the review was computed is never submitted stale."""
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "boundary.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    draft_id, requested = _owned_changes_requested_draft(client, store)
+    edit_url = f"/portal/review/{draft_id}/edit"
+    assert (
+        client.post(
+            edit_url,
+            headers=traveler,
+            data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    peer_client = TestClient(create_app(PlannerProposalStore(state_path=state_path)))
+    original_complete = store.complete_portal_submission
+    paused: list[tuple[object, ...]] = []
+
+    def edit_then_complete(review, submission_request, *, auth_context=None):
+        # The review was computed from the first correction; a second lands now.
+        assert review.answers["traveler_name"] == _CORRECTED_TRAVELER
+        if intervening_edit:
+            second = peer_client.post(
+                edit_url,
+                headers=traveler,
+                data={**_portal_form_payload(), "traveler_name": "Sam Second"},
+                follow_redirects=False,
+            )
+            assert second.status_code == 303
+        paused.append(_correction_state(state_path, draft_id))
+        return original_complete(review, submission_request, auth_context=auth_context)
+
+    monkeypatch.setattr(store, "complete_portal_submission", edit_then_complete)
+    before_proposals = dict(PlannerProposalStore(state_path=state_path).proposals_by_execution_id)
+    response = client.post(f"/portal/review/{draft_id}/submit", headers=traveler)
+
+    assert len(paused) == 1
+    after_store = PlannerProposalStore(state_path=state_path)
+    review = after_store.lookup_manager_review_for_draft(draft_id)
+    assert review is not None
+    if intervening_edit:
+        assert response.status_code == 409
+        assert _correction_state(state_path, draft_id) == paused[0]
+        assert after_store.proposals_by_execution_id == before_proposals
+        assert review == requested
+    else:
+        assert response.status_code == 200
+        assert after_store.proposals_by_execution_id != before_proposals
+        submitted = after_store.lookup_portal_draft(draft_id)
+        assert submitted is not None and submitted.submission_response is not None
+        execution_id = submitted.submission_response.result_payload["execution_id"]
+        stored = after_store.lookup_submission(execution_id)
+        assert stored is not None and stored.trip_plan.traveler_name == _CORRECTED_TRAVELER
+        assert review.review_id == requested.review_id
+        assert review.status is http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+        assert review.trip_plan.traveler_name == _CORRECTED_TRAVELER
+
+
+def test_draft_correction_resubmission_rolls_back_on_persistence_failure(
+    monkeypatch, tmp_path
+) -> None:
+    """A failed combined commit leaves memory and disk unchanged; a retry completes it."""
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "resubmit-rollback.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    draft_id, requested = _owned_changes_requested_draft(client, store)
+    assert (
+        client.post(
+            f"/portal/review/{draft_id}/edit",
+            headers=traveler,
+            data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    assert store.store is not None
+    before_draft = store.lookup_portal_draft(draft_id)
+    before_proposals = dict(store.proposals_by_execution_id)
+    before_plans = dict(store.plans_by_trip_id)
+    before_audit = list(store.security.audit_log.events)
+    before_pending = list(store.pending_audit_events)
+    before_persisted = _correction_state(state_path, draft_id)
+    original_save = store.store.save_snapshot
+    failed_saves: list[object] = []
+
+    def fail_when_review_refreshed(snapshot, *, replace: bool = False) -> None:
+        # Earlier partial saves (proposal, draft response) would succeed; only the
+        # snapshot carrying the refreshed review fails, as in a mid-sequence crash.
+        status = snapshot["manager_reviews"][requested.review_id]["status"]
+        if status != http_service.ReviewStatus.CHANGES_REQUESTED.value:
+            failed_saves.append(snapshot)
+            raise RuntimeError("disk full")
+        original_save(snapshot, replace=replace)
+
+    monkeypatch.setattr(store.store, "save_snapshot", fail_when_review_refreshed)
+    with pytest.raises(RuntimeError, match="disk full"):
+        client.post(f"/portal/review/{draft_id}/submit", headers=traveler)
+
+    assert len(failed_saves) == 1
+    assert store.lookup_manager_review_for_draft(draft_id) == requested
+    assert store.lookup_portal_draft(draft_id) == before_draft
+    assert store.proposals_by_execution_id == before_proposals
+    assert store.plans_by_trip_id == before_plans
+    assert store.security.audit_log.events == before_audit
+    assert store.pending_audit_events == before_pending
+    assert _correction_state(state_path, draft_id) == before_persisted
+
+    monkeypatch.setattr(store.store, "save_snapshot", original_save)
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=traveler).status_code == 200
+    reloaded = PlannerProposalStore(state_path=state_path)
+    refreshed = reloaded.lookup_manager_review_for_draft(draft_id)
+    assert refreshed is not None
+    assert refreshed.review_id == requested.review_id
+    assert refreshed.status is http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+    assert refreshed.trip_plan.traveler_name == _CORRECTED_TRAVELER
+    persisted_draft = reloaded.lookup_portal_draft(draft_id)
+    assert persisted_draft is not None and persisted_draft.submission_response is not None
+    execution_id = persisted_draft.submission_response.result_payload["execution_id"]
+    assert reloaded.lookup_submission(execution_id) is not None
+    assert refreshed == store.lookup_manager_review_for_draft(draft_id)
+
+
+def test_create_manager_review_rolls_back_refresh_on_persistence_failure(
+    monkeypatch, tmp_path
+) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "review-rollback.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    draft_id, requested = _owned_changes_requested_draft(client, store)
+    client.post(
+        f"/portal/review/{draft_id}/edit",
+        headers=traveler,
+        data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+    )
+    draft = store.lookup_portal_draft(draft_id)
+    assert draft is not None and store.store is not None
+    review = http_service.portal_review_state_for_persisted_draft(
+        draft,
+        store,
+        required_fields=http_service._PORTAL_REQUIRED_FIELDS,
+        canonical_payload_builder=http_service._canonical_payload_from_answers,
+    )
+    before_audit = list(store.security.audit_log.events)
+    original_save = store.store.save_snapshot
+
+    def fail_save_snapshot(*_args, **_kwargs) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(store.store, "save_snapshot", fail_save_snapshot)
+    with pytest.raises(RuntimeError, match="disk full"):
+        store.create_manager_review(review)
+
+    assert store.lookup_manager_review_for_draft(draft_id) == requested
+    assert store.security.audit_log.events == before_audit
+    monkeypatch.setattr(store.store, "save_snapshot", original_save)
+    refreshed = store.create_manager_review(review)
+    assert refreshed.status is http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+    assert (
+        PlannerProposalStore(state_path=state_path).lookup_manager_review_for_draft(draft_id)
+        == refreshed
+    )
+
+
+def test_cache_review_artifacts_discards_stale_answer_snapshot(tmp_path) -> None:
+    state_path = tmp_path / "stale-cache.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    draft = store.save_portal_draft(_portal_form_payload())
+
+    def review_for(current):
+        return http_service.portal_review_state_for_persisted_draft(
+            current,
+            store,
+            required_fields=http_service._PORTAL_REQUIRED_FIELDS,
+            canonical_payload_builder=http_service._canonical_payload_from_answers,
+        )
+
+    stale_review = review_for(draft)
+    assert stale_review.artifacts
+    # A correction lands after the review (and its artifacts) were computed.
+    store.portal_drafts_by_id[draft.draft_id] = replace(
+        draft, answers={**draft.answers, "traveler_name": _CORRECTED_TRAVELER}
+    )
+    store._persist_state()
+    before = PlannerProposalStore(state_path=state_path).lookup_portal_draft(draft.draft_id)
+
+    assert store.cache_review_artifacts(stale_review) is None
+    assert PlannerProposalStore(state_path=state_path).lookup_portal_draft(draft.draft_id) == before
+    current = store.lookup_portal_draft(draft.draft_id)
+    assert current is not None and current.cached_artifacts == {}
+    cached = store.cache_review_artifacts(review_for(current))
+    assert cached is not None and set(cached.cached_artifacts) == set(stale_review.artifacts)
+
+
+def _review_revision_from_page(page: str) -> str:
+    match = re.search(r'name="review_revision" value="([^"]+)"', page)
+    assert match is not None
+    return html.unescape(match.group(1))
+
+
+def test_manager_decision_rejects_stale_review_revision(monkeypatch, tmp_path) -> None:
+    """A decision made on the pre-resubmission page cannot land on the corrected review."""
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "stale-decision.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    manager = _bootstrap_auth_header(
+        subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
+    )
+    draft_id, requested = _owned_changes_requested_draft(client, store)
+    detail_url = f"/portal/manager/reviews/{requested.review_id}"
+    stale_revision = _review_revision_from_page(client.get(detail_url, headers=manager).text)
+
+    client.post(
+        f"/portal/review/{draft_id}/edit",
+        headers=traveler,
+        data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+    )
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=traveler).status_code == 200
+    resubmitted = store.lookup_manager_review_for_draft(draft_id)
+    assert resubmitted is not None
+    before_state = _correction_state(state_path, draft_id)
+    before_audit = list(store.security.audit_log.events)
+    before_pending = list(store.pending_audit_events)
+
+    stale = client.post(
+        f"{detail_url}/decision",
+        headers=manager,
+        data={"action": "reject", "rationale": "Old page.", "review_revision": stale_revision},
+        follow_redirects=False,
+    )
+
+    assert stale.status_code == 409
+    assert "changed after you opened it" in stale.text
+    assert store.lookup_manager_review_for_draft(draft_id) == resubmitted
+    assert store.security.audit_log.events == before_audit
+    assert store.pending_audit_events == before_pending
+    assert _correction_state(state_path, draft_id) == before_state
+
+    current_revision = _review_revision_from_page(client.get(detail_url, headers=manager).text)
+    assert current_revision != stale_revision
+    fresh = client.post(
+        f"{detail_url}/decision",
+        headers=manager,
+        data={"action": "approve", "rationale": "Fixed.", "review_revision": current_revision},
+        follow_redirects=False,
+    )
+    assert fresh.status_code == 303
+    approved = store.lookup_manager_review_for_draft(draft_id)
+    assert approved is not None and approved.status is http_service.ReviewStatus.APPROVED
 
 
 def test_refresh_changes_requested_review_preserves_identity() -> None:
