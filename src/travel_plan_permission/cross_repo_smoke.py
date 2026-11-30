@@ -854,8 +854,16 @@ def read_back_consumer_state(
     if state_record.get("schema") != _CONSUMER_STATE_SCHEMA:
         raise CrossRepoSmokeError("Consumer state record has the wrong schema.")
     receipt_module = consumer.receipt_module
-    identity = _consumer_identity(consumer)
-    if state_record.get("owner") != identity.owner_binding():
+    try:
+        identity = _consumer_identity(consumer)
+        owner_binding = identity.owner_binding()
+    except CrossRepoSmokeError:
+        raise
+    except Exception as exc:
+        raise CrossRepoSmokeError(
+            f"trip-planner consumer identity failed: {type(exc).__name__}: {exc}"
+        ) from exc
+    if state_record.get("owner") != owner_binding:
         raise CrossRepoSmokeError("Consumer state record belongs to a different owner.")
     try:
         binding = receipt_module.PortalReceiptBinding.model_validate(state_record.get("binding"))
@@ -894,11 +902,12 @@ def run_consumer_smoke(
 
     manager_token = _resolve_manager_token()
     receipt_module = consumer.receipt_module
-    identity = _consumer_identity(consumer)
     handoff_id = "cross-repo-consumer-" + uuid4().hex
     snapshot_version = "cross-repo-consumer-v1"
     answers = {key: str(value) for key, value in _portal_handoff_answers(date.today()).items()}
     try:
+        identity = _consumer_identity(consumer)
+        owner_binding = identity.owner_binding()
         client = _consumer_client(consumer, identity)
         owner = client.resolve_owner(_CONSUMER_TRAVELER_USER_ID)
         prepared = client.prepare_handoff(
@@ -948,7 +957,7 @@ def run_consumer_smoke(
     state_record: dict[str, object] = {
         "schema": _CONSUMER_STATE_SCHEMA,
         "consumer_sha": consumer.sha,
-        "owner": identity.owner_binding(),
+        "owner": owner_binding,
         "binding": binding.model_dump(mode="json"),
         "receipt": recorded.model_dump(mode="json"),
     }

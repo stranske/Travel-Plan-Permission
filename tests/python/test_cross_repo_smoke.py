@@ -783,6 +783,7 @@ def test_cross_repo_smoke_uses_default_proposal_version_when_fixture_omits_it(
         ),
         encoding="utf-8",
     )
+    _write_trip_planner_consumer(trip_planner_root)
     state_path = tmp_path / "state.sqlite3"
     _configure_live_smoke_env(monkeypatch, state_path)
 
@@ -1213,6 +1214,79 @@ def test_consumer_entry_point_missing_fails_fixture_only_checkout(tmp_path, monk
     monkeypatch.setattr(cross_repo_smoke, "urllib_transport", _LivePlannerTransport())
     assert main(["--trip-planner-root", str(root), "--state-path", str(state_path)]) == 1
     assert "trip_planner/integrations/tpp/portal_receipt_client.py" in capsys.readouterr().err
+
+
+_CONSUMER_CLIENT_PATH = Path("trip_planner/integrations/tpp/portal_receipt_client.py")
+
+
+def _assert_loader_rejects(root: Path, match: str) -> None:
+    import sys
+
+    path_before = list(sys.path)
+    with pytest.raises(CrossRepoSmokeError, match=match):
+        cross_repo_smoke._load_trip_planner_consumer(root)
+    assert sys.path == path_before
+
+
+def test_consumer_loader_rejects_import_exception(tmp_path):
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    (root / _CONSUMER_CLIENT_PATH).write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+    _assert_loader_rejects(root, "could not be imported: .*RuntimeError: boom")
+
+
+def test_consumer_loader_rejects_missing_required_export(tmp_path):
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    client = root / _CONSUMER_CLIENT_PATH
+    source = client.read_text(encoding="utf-8")
+    broken = source.replace("class OwnerPortalReceiptClient:", "class RenamedReceiptClient:")
+    assert broken != source
+    client.write_text(broken, encoding="utf-8")
+    _assert_loader_rejects(root, "lacks: OwnerPortalReceiptClient")
+
+
+def test_consumer_loader_rejects_module_outside_checkout(tmp_path):
+    elsewhere = tmp_path / "installed"
+    _write_trip_planner_consumer(elsewhere)
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    # The checkout's package redirects its submodules to another installed copy.
+    (root / "trip_planner" / "__init__.py").write_text(
+        f"__path__ = [{str(elsewhere / 'trip_planner')!r}]\n", encoding="utf-8"
+    )
+    _assert_loader_rejects(root, "not from the checkout at")
+
+
+def _break_consumer_identity(root: Path) -> None:
+    client = root / _CONSUMER_CLIENT_PATH
+    source = client.read_text(encoding="utf-8")
+    broken = source.replace(
+        "    def owner_binding(self):",
+        "    def __post_init__(self):\n"
+        "        raise TypeError('incompatible identity')\n\n"
+        "    def owner_binding(self):",
+    )
+    assert broken != source
+    client.write_text(broken, encoding="utf-8")
+
+
+def test_consumer_identity_constructor_failure_is_controlled(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    state_path = tmp_path / "identity.sqlite3"
+    _configure_live_smoke_env(monkeypatch, state_path)
+    monkeypatch.setattr(cross_repo_smoke, "urllib_transport", _LivePlannerTransport())
+    saved = tmp_path / "consumer-state.json"
+    args = ["--trip-planner-root", str(root), "--state-path", str(state_path)]
+    assert main([*args, "--consumer-state-output", str(saved)]) == 0
+    capsys.readouterr()
+
+    _break_consumer_identity(root)
+    assert main(args) == 1
+    assert "consumer adapter failed: TypeError: incompatible identity" in capsys.readouterr().err
+    assert main(["--trip-planner-root", str(root), "--verify-consumer-state", str(saved)]) == 1
+    assert "consumer identity failed: TypeError: incompatible identity" in (capsys.readouterr().err)
 
 
 def test_consumer_readback_reports_approved_identities(tmp_path, monkeypatch):
