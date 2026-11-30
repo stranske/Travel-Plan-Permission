@@ -44,8 +44,125 @@ from travel_plan_permission.security import Permission
 
 from .test_http_service import _set_bootstrap_runtime_env
 
+_FAKE_CONSUMER_RECEIPT = textwrap.dedent('''
+    """Test double for trip-planner's consumer receipt models (decodes on its own)."""
 
-def _write_trip_planner_contracts(root: Path) -> None:
+    from datetime import datetime
+
+    from pydantic import BaseModel, ConfigDict
+
+
+    class PortalReceiptBinding(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+
+        handoff_id: str
+        snapshot_version: str
+        snapshot_sha256: str
+        draft_id: str
+
+
+    class TPPPortalReceipt(PortalReceiptBinding):
+        contract_version: str
+        state: str
+        prepared_at: datetime
+        observed_at: datetime
+        request_id: str | None
+        execution_id: str | None
+        review_id: str | None
+        submitted_at: datetime | None
+        decision: str | None
+        decision_at: datetime | None
+
+
+    def decode_receipt(payload):
+        return TPPPortalReceipt.model_validate(payload)
+
+
+    def validate_portal_receipt(payload, *, binding, previous=None):
+        receipt = decode_receipt(payload)
+        if any(
+            getattr(receipt, key) != getattr(binding, key)
+            for key in PortalReceiptBinding.model_fields
+        ):
+            raise ValueError("receipt does not match the prepared snapshot")
+        return receipt
+    ''')
+
+_FAKE_CONSUMER_CLIENT = textwrap.dedent('''
+    """Test double for trip-planner's OwnerPortalReceiptClient over the harness transport."""
+
+    import os
+    from dataclasses import dataclass, field
+    from urllib.parse import quote, urlencode
+
+    from travel_plan_permission import cross_repo_smoke as _harness
+
+    from .portal_receipt import decode_receipt
+
+
+    @dataclass(frozen=True)
+    class PortalOwnerIdentity:
+        namespace: str
+        subject: str
+        authorization: str = field(repr=False, compare=False)
+
+        def owner_binding(self):
+            return {"namespace": self.namespace, "subject": self.subject}
+
+
+    class OwnerPortalReceiptClient:
+        def __init__(self, identity_resolver):
+            self._identity_resolver = identity_resolver
+
+        def resolve_owner(self, user_id):
+            return self._identity_resolver(user_id)
+
+        def _call(self, identity, method, path, body=None):
+            response = _harness.portal_transport(
+                method,
+                os.environ["TPP_BASE_URL"].rstrip("/") + path,
+                {"Authorization": identity.authorization},
+                body,
+                10.0,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(f"portal HTTP {response.status_code}")
+            return response.body
+
+        def prepare_handoff(self, *, identity, handoff_id, snapshot_version, answers):
+            body = {
+                "handoff_id": handoff_id,
+                "snapshot_version": snapshot_version,
+                "answers": answers,
+            }
+            return decode_receipt(
+                self._call(identity, "POST", "/api/planner/portal-handoffs", body)
+            )
+
+        def read_receipt(self, *, identity, binding):
+            query = urlencode({"snapshot_version": binding.snapshot_version})
+            path = f"/api/planner/portal-handoffs/{quote(binding.handoff_id, safe='')}?{query}"
+            return self._call(identity, "GET", path)
+
+        def submit_request(self, *, identity, binding):
+            self._call(identity, "POST", f"/portal/review/{quote(binding.draft_id, safe='')}/submit")
+    ''')
+
+
+def _write_trip_planner_consumer(root: Path) -> None:
+    package = root / "trip_planner" / "integrations" / "tpp"
+    package.mkdir(parents=True)
+    for init in (
+        root / "trip_planner" / "__init__.py",
+        root / "trip_planner" / "integrations" / "__init__.py",
+        package / "__init__.py",
+    ):
+        init.write_text("", encoding="utf-8")
+    (package / "portal_receipt.py").write_text(_FAKE_CONSUMER_RECEIPT, encoding="utf-8")
+    (package / "portal_receipt_client.py").write_text(_FAKE_CONSUMER_CLIENT, encoding="utf-8")
+
+
+def _write_trip_planner_contracts(root: Path, *, consumer: bool = True) -> None:
     contracts = root / "docs" / "contracts"
     fixtures = root / "tests" / "fixtures" / "integrations" / "tpp"
     contracts.mkdir(parents=True)
@@ -91,6 +208,8 @@ def _write_trip_planner_contracts(root: Path) -> None:
         ),
         encoding="utf-8",
     )
+    if consumer:
+        _write_trip_planner_consumer(root)
 
 
 def _configure_live_smoke_env(monkeypatch: pytest.MonkeyPatch, state_path: Path) -> None:
@@ -664,6 +783,7 @@ def test_cross_repo_smoke_uses_default_proposal_version_when_fixture_omits_it(
         ),
         encoding="utf-8",
     )
+    _write_trip_planner_consumer(trip_planner_root)
     state_path = tmp_path / "state.sqlite3"
     _configure_live_smoke_env(monkeypatch, state_path)
 
@@ -907,7 +1027,9 @@ def test_cross_repo_smoke_reads_real_manager_decision(tmp_path, monkeypatch):
         date(2029, 2, 28),  # Far-future month/year boundary.
     ],
 )
-def test_portal_handoff_answers_computes_relative_dates_in_isolation(today: date) -> None:
+def test_portal_handoff_answers_computes_relative_dates_in_isolation(
+    today: date,
+) -> None:
     raw_fixture = cross_repo_smoke._load_packaged_fixture("portal_handoff.json")
     for date_field in (
         "booking_date",
@@ -970,7 +1092,9 @@ def test_portal_smoke_submits_after_static_travel_dates_lose_required_notice(
         date(2028, 1, 15),  # After the packaged proposal_submission.json 2027-06-15 date expires.
     ],
 )
-def test_proposal_submission_trip_plan_computes_relative_dates_in_isolation(today: date) -> None:
+def test_proposal_submission_trip_plan_computes_relative_dates_in_isolation(
+    today: date,
+) -> None:
     trip_plan = cross_repo_smoke._proposal_submission_trip_plan(today)
 
     expected_depart = today + timedelta(days=45)
@@ -1069,3 +1193,217 @@ def test_restart_cli_reads_persisted_approval_without_trip_checkout(tmp_path, mo
     monkeypatch.setenv("TRIP_PLANNER_REPO", str(tmp_path / "nonexistent"))
     assert main(["--verify-receipt", str(saved)]) == 0
     assert "after service restart: decision_recorded/approved" in capsys.readouterr().out
+
+
+# -- consumer two-app check ---------------------------------------------------
+
+
+def test_consumer_entry_point_missing_fails_fixture_only_checkout(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root, consumer=False)
+    state_path = tmp_path / "fixture-only.sqlite3"
+    _configure_live_smoke_env(monkeypatch, state_path)
+
+    with pytest.raises(CrossRepoSmokeError, match="missing the consumer entry point"):
+        run_cross_repo_smoke(
+            trip_planner_root=root,
+            state_path=state_path,
+            transport=_LivePlannerTransport(),
+        )
+
+    monkeypatch.setattr(cross_repo_smoke, "urllib_transport", _LivePlannerTransport())
+    assert main(["--trip-planner-root", str(root), "--state-path", str(state_path)]) == 1
+    assert "trip_planner/integrations/tpp/portal_receipt_client.py" in capsys.readouterr().err
+
+
+_CONSUMER_CLIENT_PATH = Path("trip_planner/integrations/tpp/portal_receipt_client.py")
+
+
+def _assert_loader_rejects(root: Path, match: str) -> None:
+    import sys
+
+    path_before = list(sys.path)
+    with pytest.raises(CrossRepoSmokeError, match=match):
+        cross_repo_smoke._load_trip_planner_consumer(root)
+    assert sys.path == path_before
+
+
+def test_consumer_loader_rejects_import_exception(tmp_path):
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    (root / _CONSUMER_CLIENT_PATH).write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+    _assert_loader_rejects(root, "could not be imported: .*RuntimeError: boom")
+
+
+def test_consumer_loader_rejects_missing_required_export(tmp_path):
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    client = root / _CONSUMER_CLIENT_PATH
+    source = client.read_text(encoding="utf-8")
+    broken = source.replace("class OwnerPortalReceiptClient:", "class RenamedReceiptClient:")
+    assert broken != source
+    client.write_text(broken, encoding="utf-8")
+    _assert_loader_rejects(root, "lacks: OwnerPortalReceiptClient")
+
+
+def test_consumer_loader_rejects_module_outside_checkout(tmp_path):
+    elsewhere = tmp_path / "installed"
+    _write_trip_planner_consumer(elsewhere)
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    # The checkout's package redirects its submodules to another installed copy.
+    (root / "trip_planner" / "__init__.py").write_text(
+        f"__path__ = [{str(elsewhere / 'trip_planner')!r}]\n", encoding="utf-8"
+    )
+    _assert_loader_rejects(root, "not from the checkout at")
+
+
+def _break_consumer_identity(root: Path) -> None:
+    client = root / _CONSUMER_CLIENT_PATH
+    source = client.read_text(encoding="utf-8")
+    broken = source.replace(
+        "    def owner_binding(self):",
+        "    def __post_init__(self):\n"
+        "        raise TypeError('incompatible identity')\n\n"
+        "    def owner_binding(self):",
+    )
+    assert broken != source
+    client.write_text(broken, encoding="utf-8")
+
+
+def test_consumer_identity_constructor_failure_is_controlled(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    state_path = tmp_path / "identity.sqlite3"
+    _configure_live_smoke_env(monkeypatch, state_path)
+    monkeypatch.setattr(cross_repo_smoke, "urllib_transport", _LivePlannerTransport())
+    saved = tmp_path / "consumer-state.json"
+    args = ["--trip-planner-root", str(root), "--state-path", str(state_path)]
+    assert main([*args, "--consumer-state-output", str(saved)]) == 0
+    capsys.readouterr()
+
+    _break_consumer_identity(root)
+    assert main(args) == 1
+    assert "consumer adapter failed: TypeError: incompatible identity" in capsys.readouterr().err
+    assert main(["--trip-planner-root", str(root), "--verify-consumer-state", str(saved)]) == 1
+    assert "consumer identity failed: TypeError: incompatible identity" in (capsys.readouterr().err)
+
+
+def test_consumer_readback_reports_approved_identities(tmp_path, monkeypatch):
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    state_path = tmp_path / "consumer.sqlite3"
+    _configure_live_smoke_env(monkeypatch, state_path)
+
+    result = run_cross_repo_smoke(
+        trip_planner_root=root, state_path=state_path, transport=_LivePlannerTransport()
+    )
+
+    consumer = result.consumer
+    assert consumer is not None
+    assert (consumer.state, consumer.decision) == ("decision_recorded", "approved")
+    assert consumer.handoff_id.startswith("cross-repo-consumer-")
+    assert consumer.handoff_id != result.portal_receipt.handoff_id
+    assert consumer.snapshot_version and consumer.draft_id and consumer.request_id
+    assert consumer.execution_id and consumer.review_id
+    assert consumer.consumer_sha.startswith("unknown")
+    receipt = consumer.state_record["receipt"]
+    assert isinstance(receipt, dict)
+    assert receipt["review_id"] == consumer.review_id
+    assert "Bearer" not in json.dumps(consumer.state_record)
+
+
+def test_consumer_sha_reports_tracked_edits_but_not_untracked_files(tmp_path):
+    import subprocess
+
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "pin"], check=True)
+    head = subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    (root / "trip_planner.egg-info").mkdir()
+    assert cross_repo_smoke._load_trip_planner_consumer(root).sha == head
+
+    decoder = root / "trip_planner" / "integrations" / "tpp" / "portal_receipt.py"
+    decoder.write_text(decoder.read_text(encoding="utf-8") + "\n# local edit\n", encoding="utf-8")
+    assert cross_repo_smoke._load_trip_planner_consumer(root).sha == (
+        f"{head} (modified working tree)"
+    )
+
+
+def test_consumer_receipt_decoder_break_fails_and_restore_passes(tmp_path, monkeypatch):
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    state_path = tmp_path / "decoder.sqlite3"
+    _configure_live_smoke_env(monkeypatch, state_path)
+    decoder = root / "trip_planner" / "integrations" / "tpp" / "portal_receipt.py"
+    original = decoder.read_text(encoding="utf-8")
+    decoder.write_text(
+        original.replace(
+            "    return TPPPortalReceipt.model_validate(payload)",
+            "    if isinstance(payload, dict):\n"
+            "        payload = {**payload, 'decision': None}\n"
+            "    return TPPPortalReceipt.model_validate(payload)",
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CrossRepoSmokeError, match="consumer readback must report"):
+        run_cross_repo_smoke(
+            trip_planner_root=root,
+            state_path=state_path,
+            transport=_LivePlannerTransport(),
+        )
+
+    decoder.write_text(original, encoding="utf-8")
+    result = run_cross_repo_smoke(
+        trip_planner_root=root, state_path=state_path, transport=_LivePlannerTransport()
+    )
+    assert result.consumer is not None and result.consumer.decision == "approved"
+
+
+def test_consumer_state_retention_break_fails_restart_readback_and_restore_passes(
+    tmp_path, monkeypatch, capsys
+):
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    state_path = tmp_path / "retention.sqlite3"
+    _configure_live_smoke_env(monkeypatch, state_path)
+    monkeypatch.setattr(cross_repo_smoke, "urllib_transport", _LivePlannerTransport())
+    saved = tmp_path / "consumer-state.json"
+    assert (
+        main(
+            [
+                "--trip-planner-root",
+                str(root),
+                "--state-path",
+                str(state_path),
+                "--consumer-state-output",
+                str(saved),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "producer-only diagnostics" in out
+    assert "consumer SHA executed: unknown" in out
+    assert "consumer readback before service restart: decision_recorded/approved" in out
+    retained = saved.read_text(encoding="utf-8")
+    assert "Bearer" not in retained
+
+    broken = json.loads(retained)
+    broken["binding"]["snapshot_sha256"] = "0" * 64
+    saved.write_text(json.dumps(broken), encoding="utf-8")
+    assert main(["--trip-planner-root", str(root), "--verify-consumer-state", str(saved)]) == 1
+    assert "does not match the prepared snapshot" in capsys.readouterr().err
+
+    saved.write_text(retained, encoding="utf-8")
+    assert main(["--trip-planner-root", str(root), "--verify-consumer-state", str(saved)]) == 0
+    assert "consumer readback after service restart: decision_recorded/approved" in (
+        capsys.readouterr().out
+    )

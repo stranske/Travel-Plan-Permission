@@ -174,8 +174,36 @@ approver in the same identity namespace:
 
 ```bash
 export TPP_MANAGER_TOKEN="$(tpp-planner-token --subject smoke-manager --permission approve)"
-tpp-cross-repo-smoke --trip-planner-root ../trip-planner --receipt-output /tmp/tpp-approved-receipt.json
+tpp-cross-repo-smoke --trip-planner-root ../trip-planner \
+  --receipt-output /tmp/tpp-approved-receipt.json \
+  --consumer-state-output /tmp/tpp-consumer-state.json
 ```
+
+The output has two labelled parts. Read them as separate evidence:
+
+- **Producer persistence evidence** (`producer-only diagnostics`): the
+  submission, status and evaluation reloads, the smoke-written `TripState`
+  record and the TPP-decoded portal receipt. Every line comes from a TPP entry
+  point or TPP model.
+- **Consumer compatibility evidence** (`consumer two-app check`): the
+  `trip-planner` consumer entry point,
+  `trip_planner/integrations/tpp/portal_receipt_client.py`
+  (`OwnerPortalReceiptClient`), runs from the checkout and prints
+  `consumer SHA executed: <sha>`. It submits one synthetic request with the
+  traveler token as the trusted owner identity. TPP's manager route records the
+  approval, and the consumer's own `validate_portal_receipt` decodes each receipt.
+  The command prints `consumer readback before service restart:
+  decision_recorded/approved` with the handoff, snapshot version, draft,
+  request, execution and review identities.
+
+The consumer needs the `trip-planner` package and its dependencies importable,
+for example `pip install -e "../trip-planner[dev]"` in the same environment.
+The pinned `trip-planner` declares `requires-python >=3.13,<3.15`, so the CI job
+runs Python 3.14 rather than the newest available release.
+`TPP_BASE_URL` must be a loopback `http` origin, or `https`, for the consumer's
+origin check. If the checkout lacks the consumer entry point, the command exits
+nonzero with `CrossRepoSmokeError` instead of reporting the producer diagnostics
+alone.
 
 Stop the original service process completely, start a new `tpp-planner-service`
 process on the **same** `TPP_PORTAL_STATE_PATH`, wait for `/readyz` HTTP 200,
@@ -194,9 +222,23 @@ Static-token mode cannot exercise these owner-bound receipt routes; use bootstra
 mode for this cross-repo smoke. `TRIP_PLANNER_REPO` remains the alternative to
 `--trip-planner-root`.
 
+Then repeat the consumer readback, which is also read-only:
+
+```bash
+git -C ../trip-planner rev-parse HEAD
+tpp-cross-repo-smoke --trip-planner-root ../trip-planner \
+  --verify-consumer-state /tmp/tpp-consumer-state.json
+```
+
+This must print `consumer readback after service restart:
+decision_recorded/approved` with the same identities as before the restart. It
+reloads the consumer's retained binding and receipt, re-reads them through the
+consumer adapter, and never recreates the handoff or the approval.
+
 The existing `cross-repo-smoke` CI job carries out this exact process restart with
-the existing pinned checkout. The job fails if the original PID cannot terminate,
-if the new service is not ready, or if its receipt read fails. Logs retain the
+the pinned checkout, including the consumer readback before and after the
+restart. The job fails if the original PID cannot terminate, if the new service
+is not ready, or if its receipt or consumer read fails. Logs retain the
 before/restart read outcomes; a passed store round trip alone cannot pass the job.
 
 ## Preview or remote base URLs
