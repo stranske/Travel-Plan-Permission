@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
+import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import date, timedelta
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -43,6 +47,32 @@ _TRIP_PLANNER_REQUIRED_FILES = (
     Path("docs/contracts/tpp-execution-contracts.md"),
     _TRIP_PLANNER_PROPOSAL_FIXTURE,
 )
+# The consumer entry point is trip-planner's own owner-authenticated portal adapter.
+# A checkout carrying only the docs and fixture above cannot prove the two-app contract.
+_TRIP_PLANNER_CONSUMER_ENTRY_POINT = Path("trip_planner/integrations/tpp/portal_receipt_client.py")
+_TRIP_PLANNER_CONSUMER_MODULES = {
+    "trip_planner.integrations.tpp.portal_receipt_client": (
+        "OwnerPortalReceiptClient",
+        "PortalOwnerIdentity",
+    ),
+    "trip_planner.integrations.tpp.portal_receipt": (
+        "PortalReceiptBinding",
+        "validate_portal_receipt",
+    ),
+}
+_CONSUMER_STATE_SCHEMA = "tpp-cross-repo-consumer-state/v1"
+_CONSUMER_IDENTITY_NAMESPACE = "tpp-bootstrap:cross-repo-smoke"
+_CONSUMER_TRAVELER_USER_ID = "cross-repo-smoke-traveler"
+_CONSUMER_IDENTITY_FIELDS = (
+    "handoff_id",
+    "snapshot_version",
+    "snapshot_sha256",
+    "draft_id",
+    "request_id",
+    "execution_id",
+    "review_id",
+    "submitted_at",
+)
 _DEFAULT_PROPOSAL_VERSION = "proposal-v1"
 _PORTAL_STATE_ENV_VAR = "TPP_PORTAL_STATE_PATH"
 _PORTAL_STATE_DEFAULT_PATH = Path("var") / "portal-runtime-state.sqlite3"
@@ -67,6 +97,33 @@ class CrossRepoSmokeResult:
     outcome: str
     portal_receipt: PortalReceipt
     trip_state_persisted: bool = False
+    consumer: ConsumerSmokeResult | None = None
+
+
+@dataclass(frozen=True)
+class TripPlannerConsumer:
+    """The imported trip-planner consumer adapter and the checkout it came from."""
+
+    root: Path
+    sha: str
+    client_module: ModuleType
+    receipt_module: ModuleType
+
+
+@dataclass(frozen=True)
+class ConsumerSmokeResult:
+    """Consumer-owned readback, decoded by trip-planner's own receipt models."""
+
+    consumer_sha: str
+    handoff_id: str
+    snapshot_version: str
+    draft_id: str
+    request_id: str
+    execution_id: str
+    review_id: str
+    state: str
+    decision: str
+    state_record: dict[str, object]
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -102,6 +159,22 @@ def _build_parser() -> argparse.ArgumentParser:
         "--verify-receipt",
         type=Path,
         help="Only re-read a saved receipt from the restarted HTTP service; never resubmit it.",
+    )
+    parser.add_argument(
+        "--consumer-state-output",
+        type=Path,
+        help=(
+            "Save the trip-planner consumer's retained binding and receipt for a later "
+            "restart readback (no credentials)."
+        ),
+    )
+    parser.add_argument(
+        "--verify-consumer-state",
+        type=Path,
+        help=(
+            "Only repeat the trip-planner consumer readback from saved consumer state; "
+            "never recreate the handoff or the approval."
+        ),
     )
     return parser
 
@@ -187,6 +260,75 @@ def _resolve_trip_planner_root(configured_root: str | None) -> Path:
             "trip-planner checkout is missing required TPP contract files: " + ", ".join(missing)
         )
     return resolved
+
+
+def _trip_planner_checkout_sha(trip_planner_root: Path) -> str:
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(trip_planner_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown (git unavailable)"
+    sha = completed.stdout.strip()
+    return sha if completed.returncode == 0 and sha else "unknown (not a git checkout)"
+
+
+def _purge_trip_planner_modules() -> None:
+    # Always import the consumer fresh from the checkout under test, never a cached copy.
+    for name in list(sys.modules):
+        if name == "trip_planner" or name.startswith("trip_planner."):
+            del sys.modules[name]
+    importlib.invalidate_caches()
+
+
+def _load_trip_planner_consumer(trip_planner_root: Path) -> TripPlannerConsumer:
+    """Import trip-planner's consumer adapter from this exact checkout or fail."""
+
+    root = trip_planner_root.resolve()
+    entry_point = root / _TRIP_PLANNER_CONSUMER_ENTRY_POINT
+    if not entry_point.is_file():
+        raise CrossRepoSmokeError(
+            "trip-planner checkout is missing the consumer entry point: "
+            f"{_TRIP_PLANNER_CONSUMER_ENTRY_POINT} (OwnerPortalReceiptClient). "
+            "A docs-and-fixture checkout cannot prove the two-app contract."
+        )
+    _purge_trip_planner_modules()
+    sys.path.insert(0, str(root))
+    modules: dict[str, ModuleType] = {}
+    try:
+        for module_name, attributes in _TRIP_PLANNER_CONSUMER_MODULES.items():
+            try:
+                module = importlib.import_module(module_name)
+            except Exception as exc:
+                raise CrossRepoSmokeError(
+                    "trip-planner consumer entry point could not be imported: "
+                    f"{module_name} ({type(exc).__name__}: {exc})"
+                ) from exc
+            module_file = getattr(module, "__file__", None)
+            if module_file is None or not Path(module_file).resolve().is_relative_to(root):
+                raise CrossRepoSmokeError(
+                    f"trip-planner consumer entry point {module_name} was imported from "
+                    f"{module_file}, not from the checkout at {root}."
+                )
+            missing = [name for name in attributes if not hasattr(module, name)]
+            if missing:
+                raise CrossRepoSmokeError(
+                    f"trip-planner consumer entry point {module_name} lacks: " + ", ".join(missing)
+                )
+            modules[module_name] = module
+    finally:
+        sys.path.remove(str(root))
+    client_name, receipt_name = _TRIP_PLANNER_CONSUMER_MODULES
+    return TripPlannerConsumer(
+        root=root,
+        sha=_trip_planner_checkout_sha(root),
+        client_module=modules[client_name],
+        receipt_module=modules[receipt_name],
+    )
 
 
 def _load_trip_planner_proposal_fixture(
@@ -554,12 +696,32 @@ def verify_portal_receipt(
     return observed
 
 
-def _record_portal_decision(*, transport: Transport, timeout: float) -> PortalReceipt:
+def _resolve_manager_token() -> str:
     manager_token = os.getenv("TPP_MANAGER_TOKEN", "").strip()
     if not manager_token:
         raise CrossRepoSmokeError(
             "TPP_MANAGER_TOKEN with APPROVE permission is required for the decision smoke."
         )
+    return manager_token
+
+
+def _approve_manager_review(
+    transport: Transport, *, review_id: str, manager_token: str, timeout: float
+) -> None:
+    _portal_request(
+        transport,
+        method="POST",
+        path=f"/portal/manager/reviews/{review_id}/decision",
+        token=manager_token,
+        body={"action": "approve", "rationale": "Synthetic cross-repo smoke approval"},
+        form=True,
+        expected_status=303,
+        timeout=timeout,
+    )
+
+
+def _record_portal_decision(*, transport: Transport, timeout: float) -> PortalReceipt:
+    manager_token = _resolve_manager_token()
     token = _resolve_planner_token()
     handoff_id = "cross-repo-" + uuid4().hex
     version = "cross-repo-v1"
@@ -606,14 +768,10 @@ def _record_portal_decision(*, transport: Transport, timeout: float) -> PortalRe
         raise CrossRepoSmokeError(
             "Portal submission did not yield the bound pending manager review."
         )
-    _portal_request(
+    _approve_manager_review(
         transport,
-        method="POST",
-        path=f"/portal/manager/reviews/{pending.review_id}/decision",
-        token=manager_token,
-        body={"action": "approve", "rationale": "Synthetic cross-repo smoke approval"},
-        form=True,
-        expected_status=303,
+        review_id=pending.review_id,
+        manager_token=manager_token,
         timeout=timeout,
     )
     recorded = _parse_receipt(
@@ -636,6 +794,169 @@ def _record_portal_decision(*, transport: Transport, timeout: float) -> PortalRe
     return verify_portal_receipt(recorded, transport=transport, timeout=timeout)
 
 
+def _consumer_identity(consumer: TripPlannerConsumer) -> Any:
+    # The minted VIEW/CREATE bootstrap token is the trusted traveler credential; the
+    # consumer forwards it as the owner's Authorization and never the manager token.
+    return consumer.client_module.PortalOwnerIdentity(
+        namespace=_CONSUMER_IDENTITY_NAMESPACE,
+        subject=_CONSUMER_TRAVELER_USER_ID,
+        authorization=f"Bearer {_resolve_planner_token()}",
+    )
+
+
+def _consumer_client(consumer: TripPlannerConsumer, identity: Any) -> Any:
+    return consumer.client_module.OwnerPortalReceiptClient(lambda _user_id: identity)
+
+
+def _consumer_identities(receipt: Any) -> dict[str, object]:
+    return {field: getattr(receipt, field) for field in _CONSUMER_IDENTITY_FIELDS}
+
+
+def _assert_consumer_approved(receipt: Any, *, context: str) -> None:
+    if (
+        receipt.state != "decision_recorded"
+        or receipt.decision != "approved"
+        or receipt.decision_at is None
+    ):
+        raise CrossRepoSmokeError(
+            f"{context}: consumer readback must report decision_recorded/approved "
+            f"with a decision timestamp (observed {receipt.state}/{receipt.decision})."
+        )
+    missing = [field for field, value in _consumer_identities(receipt).items() if not value]
+    if missing:
+        raise CrossRepoSmokeError(
+            f"{context}: consumer readback lost identities: " + ", ".join(missing)
+        )
+
+
+def _consumer_result(
+    consumer: TripPlannerConsumer, receipt: Any, state_record: dict[str, object]
+) -> ConsumerSmokeResult:
+    return ConsumerSmokeResult(
+        consumer_sha=consumer.sha,
+        handoff_id=receipt.handoff_id,
+        snapshot_version=receipt.snapshot_version,
+        draft_id=receipt.draft_id,
+        request_id=receipt.request_id,
+        execution_id=receipt.execution_id,
+        review_id=receipt.review_id,
+        state=receipt.state,
+        decision=receipt.decision,
+        state_record=state_record,
+    )
+
+
+def read_back_consumer_state(
+    consumer: TripPlannerConsumer, state_record: dict[str, object]
+) -> ConsumerSmokeResult:
+    """Repeat the consumer-owned readback from retained state; never write to TPP."""
+
+    if state_record.get("schema") != _CONSUMER_STATE_SCHEMA:
+        raise CrossRepoSmokeError("Consumer state record has the wrong schema.")
+    receipt_module = consumer.receipt_module
+    identity = _consumer_identity(consumer)
+    if state_record.get("owner") != identity.owner_binding():
+        raise CrossRepoSmokeError("Consumer state record belongs to a different owner.")
+    try:
+        binding = receipt_module.PortalReceiptBinding.model_validate(state_record.get("binding"))
+        retained = receipt_module.validate_portal_receipt(
+            state_record.get("receipt"), binding=binding
+        )
+        client = _consumer_client(consumer, identity)
+        observed = receipt_module.validate_portal_receipt(
+            client.read_receipt(
+                identity=client.resolve_owner(_CONSUMER_TRAVELER_USER_ID),
+                binding=binding,
+            ),
+            binding=binding,
+            previous=retained,
+        )
+    except CrossRepoSmokeError:
+        raise
+    except Exception as exc:
+        raise CrossRepoSmokeError(
+            f"trip-planner consumer readback failed: {type(exc).__name__}: {exc}"
+        ) from exc
+    _assert_consumer_approved(retained, context="Retained consumer state")
+    _assert_consumer_approved(observed, context="Consumer readback")
+    if retained.model_dump(exclude={"observed_at"}) != observed.model_dump(exclude={"observed_at"}):
+        raise CrossRepoSmokeError("Consumer readback changed after the manager decision/restart.")
+    return _consumer_result(consumer, observed, state_record)
+
+
+def run_consumer_smoke(
+    consumer: TripPlannerConsumer,
+    *,
+    transport: Transport,
+    timeout: float = 10.0,
+) -> ConsumerSmokeResult:
+    """Submit one synthetic request through trip-planner's own portal adapter."""
+
+    manager_token = _resolve_manager_token()
+    receipt_module = consumer.receipt_module
+    identity = _consumer_identity(consumer)
+    handoff_id = "cross-repo-consumer-" + uuid4().hex
+    snapshot_version = "cross-repo-consumer-v1"
+    answers = {key: str(value) for key, value in _portal_handoff_answers(date.today()).items()}
+    try:
+        client = _consumer_client(consumer, identity)
+        owner = client.resolve_owner(_CONSUMER_TRAVELER_USER_ID)
+        prepared = client.prepare_handoff(
+            identity=owner,
+            handoff_id=handoff_id,
+            snapshot_version=snapshot_version,
+            answers=answers,
+        )
+        if prepared.state != "prepared":
+            raise CrossRepoSmokeError(
+                f"Consumer preparation returned {prepared.state}, not prepared."
+            )
+        binding = receipt_module.PortalReceiptBinding.model_validate(
+            prepared.model_dump(include=set(receipt_module.PortalReceiptBinding.model_fields))
+        )
+        client.submit_request(identity=owner, binding=binding)
+        pending = receipt_module.validate_portal_receipt(
+            client.read_receipt(identity=owner, binding=binding),
+            binding=binding,
+            previous=prepared,
+        )
+        if pending.state != "pending_review" or not pending.review_id:
+            raise CrossRepoSmokeError(
+                f"Consumer submission yielded {pending.state}, not a pending manager review."
+            )
+        _approve_manager_review(
+            transport,
+            review_id=pending.review_id,
+            manager_token=manager_token,
+            timeout=timeout,
+        )
+        recorded = receipt_module.validate_portal_receipt(
+            client.read_receipt(identity=owner, binding=binding),
+            binding=binding,
+            previous=pending,
+        )
+    except CrossRepoSmokeError:
+        raise
+    except Exception as exc:
+        raise CrossRepoSmokeError(
+            f"trip-planner consumer adapter failed: {type(exc).__name__}: {exc}"
+        ) from exc
+    _assert_consumer_approved(recorded, context="Consumer decision")
+    pending_identities = _consumer_identities(pending)
+    if _consumer_identities(recorded) != pending_identities:
+        raise CrossRepoSmokeError("Consumer decision lost its immutable submission linkage.")
+    state_record: dict[str, object] = {
+        "schema": _CONSUMER_STATE_SCHEMA,
+        "consumer_sha": consumer.sha,
+        "owner": identity.owner_binding(),
+        "binding": binding.model_dump(mode="json"),
+        "receipt": recorded.model_dump(mode="json"),
+    }
+    # Round-trip the retained state through JSON so the pre-restart readback exercises
+    # the same serialized record the post-restart step reloads.
+    return read_back_consumer_state(consumer, json.loads(json.dumps(state_record)))
+
+
 def run_cross_repo_smoke(
     *,
     trip_planner_root: Path,
@@ -643,9 +964,15 @@ def run_cross_repo_smoke(
     transport: Transport | None = None,
     timeout: float = 10.0,
 ) -> CrossRepoSmokeResult:
-    """Run the cross-repo smoke through the live planner-facing HTTP transport."""
+    """Run the cross-repo smoke through the live planner-facing HTTP transport.
+
+    The producer-only diagnostics (submission, status, evaluation, smoke-written
+    TripState and the TPP-decoded portal receipt) are reported separately from the
+    consumer result, which only trip-planner's own adapter and models produce.
+    """
 
     request_payload, response_payload = _validate_trip_planner_contracts(trip_planner_root)
+    consumer = _load_trip_planner_consumer(trip_planner_root)
     trip_plan = _proposal_submission_trip_plan(date.today())
     proposal_request = _proposal_request_from_trip_planner_fixture(request_payload)
     trip_id = _string_field(proposal_request, "trip_id", context="planner proposal request")
@@ -713,6 +1040,9 @@ def run_cross_repo_smoke(
         raise CrossRepoSmokeError(f"Live planner transport failed: {exc}") from exc
 
     receipt = _record_portal_decision(transport=transport or portal_transport, timeout=timeout)
+    consumer_result = run_consumer_smoke(
+        consumer, transport=transport or portal_transport, timeout=timeout
+    )
 
     return CrossRepoSmokeResult(
         trip_planner_root=trip_planner_root,
@@ -723,6 +1053,16 @@ def run_cross_repo_smoke(
         outcome=evaluation.outcome,
         trip_state_persisted=True,
         portal_receipt=receipt,
+        consumer=consumer_result,
+    )
+
+
+def _print_consumer_readback(result: ConsumerSmokeResult, *, when: str) -> None:
+    print(
+        f"consumer readback {when}: {result.state}/{result.decision} "
+        f"handoff={result.handoff_id} snapshot_version={result.snapshot_version} "
+        f"draft={result.draft_id} request={result.request_id} "
+        f"execution={result.execution_id} review={result.review_id}"
     )
 
 
@@ -738,11 +1078,18 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         trip_planner_root = _resolve_trip_planner_root(args.trip_planner_root)
+        if args.verify_consumer_state:
+            consumer = _load_trip_planner_consumer(trip_planner_root)
+            print(f"consumer SHA executed: {consumer.sha}")
+            readback = read_back_consumer_state(consumer, _load_json(args.verify_consumer_state))
+            _print_consumer_readback(readback, when="after service restart")
+            return 0
         state_path = Path(args.state_path).expanduser().resolve() if args.state_path else None
         result = run_cross_repo_smoke(
             trip_planner_root=trip_planner_root,
             state_path=state_path,
         )
+        print("producer-only diagnostics (TPP entry points and TPP-decoded records):")
         print(f"trip-planner contracts: ok at {result.trip_planner_root}")
         print(f"proposal submission: ok for {result.proposal_id}")
         print(f"proposal status reload: ok for {result.execution_id}")
@@ -752,6 +1099,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.receipt_output:
             args.receipt_output.write_text(
                 result.portal_receipt.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
+        if result.consumer is None:
+            raise CrossRepoSmokeError("The two-app check did not run the trip-planner consumer.")
+        print("consumer two-app check (trip-planner adapter and receipt models):")
+        print(f"consumer SHA executed: {result.consumer.consumer_sha}")
+        _print_consumer_readback(result.consumer, when="before service restart")
+        if args.consumer_state_output:
+            args.consumer_state_output.write_text(
+                json.dumps(result.consumer.state_record, indent=2) + "\n",
+                encoding="utf-8",
             )
     except (CrossRepoSmokeError, OSError) as exc:
         print(str(exc), file=sys.stderr)

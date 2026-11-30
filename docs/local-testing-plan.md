@@ -218,6 +218,32 @@ If the change affects the planner-facing API contract:
    on the `trip-planner` side.
 
 Use this stage for contract and behavior changes, not every small local edit.
+
+The automated part of this stage reports two kinds of evidence separately:
+
+- **Producer persistence evidence** comes from TPP's own entry points and models:
+  the live proposal submission, status and evaluation reloads, the
+  smoke-written `TripState` record, and the TPP-decoded portal receipt that
+  survives a service restart. It shows that TPP keeps its own state. It does
+  not show that `trip-planner` can read it.
+- **Consumer compatibility evidence** comes only from the `trip-planner` code at
+  the pinned SHA. The consumer entry point is
+  `trip_planner/integrations/tpp/portal_receipt_client.py`
+  (`OwnerPortalReceiptClient`), together with
+  `trip_planner/integrations/tpp/portal_receipt.py` (`PortalReceiptBinding`,
+  `validate_portal_receipt`). The smoke uses that adapter to submit one
+  synthetic request, forwarding the trusted traveler identity (the minted
+  view/create bootstrap token) as the owner's `Authorization`. It records the
+  manager approval through TPP's existing manager-decision route and decodes
+  every receipt with the consumer's own models. It then retains the consumer's
+  binding and receipt, and re-reads them through the consumer before and after
+  the producer restart. Both readbacks must report `decision_recorded`/`approved`
+  with the same handoff, snapshot version, draft, request, execution and review
+  identities.
+
+A `trip-planner` checkout that lacks the consumer entry point fails the
+two-app check with `CrossRepoSmokeError`, even when the contract docs and the
+proposal fixture are present.
 For local `tpp-cross-repo-smoke` runs, set the same `TPP_PORTAL_STATE_PATH` in
 both the service shell and the smoke shell; otherwise the HTTP service may
 persist to its default state file while the smoke command checks a different
@@ -244,11 +270,19 @@ The same contract is gated automatically in CI by the `cross-repo-smoke` job in
    polls, fetches evaluation, and reopens the configured state store to verify
    the live submission persisted. It also prepares/submits a synthetic portal
    handoff, records a manager approval over HTTP and saves the observed receipt.
+   These lines are printed under `producer-only diagnostics`. The same command
+   then imports the consumer entry point from the checkout, prints
+   `consumer SHA executed: <sha>`, runs the consumer submission and approval
+   described above, and prints the consumer readback before the restart. It saves
+   the consumer's retained binding and receipt, which contain no credentials.
 8. Stops the original service, starts a different process on the same state path,
    waits for readiness and performs a read-only approved-receipt comparison.
    Lost decisions fail the job; this step never recreates a missing approval.
-9. Runs `tpp-planner-smoke` against the same service.
-10. Tears down the background service in an `if: always()` step and uploads the
+9. Prints `git -C trip-planner rev-parse HEAD` and repeats the consumer readback
+   against the restarted service (`--verify-consumer-state`) without recreating
+   the handoff or the approval.
+10. Runs `tpp-planner-smoke` against the same service.
+11. Tears down the background service in an `if: always()` step and uploads the
    service log on failure.
 
 The job runs on every pull request and push to `main` and is intended to be
@@ -264,8 +298,9 @@ a single-file edit. To advance it:
 
 1. Pick a known-good `stranske/trip-planner` commit on `main` whose
    `docs/contracts/tpp-proposal-execution.md`,
-   `docs/contracts/tpp-execution-contracts.md`, and
-   `tests/fixtures/integrations/tpp/proposal_submit_deferred.json` are
+   `docs/contracts/tpp-execution-contracts.md`,
+   `tests/fixtures/integrations/tpp/proposal_submit_deferred.json` and consumer
+   entry point (`trip_planner/integrations/tpp/portal_receipt_client.py`) are
    compatible with the changes in your TPP PR.
 2. Replace the SHA in `.github/trip-planner-pinned-ref` with that commit.
 3. In parallel, update the matching pin on the `trip-planner` side so the two
@@ -273,7 +308,8 @@ a single-file edit. To advance it:
 4. Push and let `cross-repo-smoke` validate the pair on the PR.
 
 If `cross_repo_smoke.py` ever needs to look up new files in the
-trip-planner checkout, update `_TRIP_PLANNER_REQUIRED_FILES` in
+trip-planner checkout, update `_TRIP_PLANNER_REQUIRED_FILES` or
+`_TRIP_PLANNER_CONSUMER_ENTRY_POINT` in
 `src/travel_plan_permission/cross_repo_smoke.py` and the pin in lockstep.
 
 ## Bug Report Minimums
