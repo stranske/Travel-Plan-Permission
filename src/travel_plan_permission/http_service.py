@@ -136,7 +136,7 @@ from .review_workflow import (
     ReviewRequest,
     ReviewStatus,
     ReviewWorkflowStore,
-    StaleReviewRevision,
+    require_review_revision,
     review_action_error_status_code,
     review_revision,
 )
@@ -2155,7 +2155,6 @@ def register_manager_routes(app: FastAPI, proposal_store: PlannerProposalStore) 
         action_name = parsed.get("action", [""])[-1].strip()
         actor_id = auth_context.subject
         rationale = parsed.get("rationale", [""])[-1].strip()
-
         review = proposal_store.lookup_manager_review(review_id)
         if review is None:
             raise HTTPException(
@@ -2167,11 +2166,7 @@ def register_manager_routes(app: FastAPI, proposal_store: PlannerProposalStore) 
         submitted_revision = parsed.get("review_revision", [""])[-1].strip()
         try:
             action = ReviewAction(action_name)
-            if not submitted_revision:
-                raise StaleReviewRevision(
-                    "This review changed after you opened it. "
-                    "Review the current version before recording a decision."
-                )
+            require_review_revision(submitted_revision)
             proposal_store.apply_manager_review_action(
                 review_id,
                 action=action,

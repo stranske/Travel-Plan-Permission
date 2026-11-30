@@ -36,6 +36,19 @@ class StaleReviewRevision(InvalidReviewTransition):
     """A manager decision was made against a review revision that has since changed."""
 
 
+_STALE_REVIEW_REVISION_MESSAGE = (
+    "This review changed after you opened it. "
+    "Review the current version before recording a decision."
+)
+
+
+def require_review_revision(submitted_revision: str) -> None:
+    """Reject manager decisions that omit the revision token from the detail form."""
+
+    if not submitted_revision.strip():
+        raise StaleReviewRevision(_STALE_REVIEW_REVISION_MESSAGE)
+
+
 def review_action_error_status_code(exc: ValueError) -> int:
     """Map review action validation failures to HTTP status codes."""
 
@@ -292,10 +305,7 @@ class ReviewWorkflowStore:
         if review is None:
             raise KeyError(f"No manager review found for '{review_id}'.")
         if expected_revision is not None and expected_revision != review_revision(review):
-            raise StaleReviewRevision(
-                "This review changed after you opened it. "
-                "Review the current version before recording a decision."
-            )
+            raise StaleReviewRevision(_STALE_REVIEW_REVISION_MESSAGE)
         updated = apply_review_action(
             review,
             action=action,
