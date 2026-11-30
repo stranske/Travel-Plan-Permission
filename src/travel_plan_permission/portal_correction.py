@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from fastapi import FastAPI, Header, Request, Response, status
+from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from .http_contract_models import PortalDraft
@@ -92,7 +92,13 @@ def register_portal_correction_routes(app: FastAPI, store: PlannerProposalStore)
         auth_context = authorize(request, authorization)
         # Fail closed before revealing validation output to a non-owner.
         store.authorize_portal_correction(draft_id, auth_context=auth_context)
-        answers = service._portal_answers_from_encoded_body(await request.body())
+        try:
+            answers = service._portal_answers_from_encoded_body(await request.body())
+        except UnicodeDecodeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Portal correction body must be valid UTF-8 form data.",
+            ) from exc
         review = portal_validation_state(
             answers,
             required_fields=service._PORTAL_REQUIRED_FIELDS,

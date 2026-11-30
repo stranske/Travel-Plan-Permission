@@ -31,6 +31,16 @@ from .security import AuditEventType
 if TYPE_CHECKING:
     from .http_service import PlannerProposalStore
 
+_WORKFLOW_OWNED_TRIP_FIELDS = {"status", "approval_history", "exception_requests"}
+
+
+def _trip_plans_match(left: TripPlan, right: TripPlan) -> bool:
+    """Compare submitted trip content while ignoring workflow-owned review fields."""
+
+    return left.model_dump(exclude=_WORKFLOW_OWNED_TRIP_FIELDS) == right.model_dump(
+        exclude=_WORKFLOW_OWNED_TRIP_FIELDS
+    )
+
 
 class PortalReceiptStoreMixin:
     """Receipt-specific behavior without growing the legacy HTTP/store module."""
@@ -115,10 +125,7 @@ class PortalReceiptStoreMixin:
         review = store.lookup_manager_review_for_draft(draft.draft_id)
         if review is not None and review.trip_plan.trip_id == stored.trip_plan.trip_id:
             # Only workflow-owned fields may differ from the reviewed snapshot.
-            mutable = {"status", "approval_history", "exception_requests"}
-            if review.trip_plan.model_dump(exclude=mutable) != stored.trip_plan.model_dump(
-                exclude=mutable
-            ):
+            if not _trip_plans_match(review.trip_plan, stored.trip_plan):
                 raise HTTPException(status_code=409, detail="Submitted portal snapshot conflict.")
             projected.status = review.trip_plan.status
             projected.approval_history = tuple(
@@ -164,21 +171,28 @@ class PortalReceiptStoreMixin:
             store.manager_reviews.lookup_by_draft(draft_id),
             auth_context,
         )
-        store.portal_drafts_by_id[draft_id] = replace(
-            draft,
-            answers=dict(answers),
-            updated_at=datetime.now(UTC),
-            # Artifacts derived from the old answers must not be served again.
-            cached_artifacts=dict(artifacts),
-        )
-        store.security.audit_log.record(
-            event_type=AuditEventType.REQUEST,
-            actor=auth_context.subject,
-            subject=draft_id,
-            outcome="draft_corrected",
-            metadata={"surface": "workflow-portal"},
-        )
-        store._persist_state()
+        prior_draft = store.portal_drafts_by_id[draft_id]
+        prior_audit_count = len(store.security.audit_log.events)
+        try:
+            store.portal_drafts_by_id[draft_id] = replace(
+                draft,
+                answers=dict(answers),
+                updated_at=datetime.now(UTC),
+                # Artifacts derived from the old answers must not be served again.
+                cached_artifacts=dict(artifacts),
+            )
+            store.security.audit_log.record(
+                event_type=AuditEventType.REQUEST,
+                actor=auth_context.subject,
+                subject=draft_id,
+                outcome="draft_corrected",
+                metadata={"surface": "workflow-portal"},
+            )
+            store._persist_state(refresh=False)
+        except Exception:
+            store.portal_drafts_by_id[draft_id] = prior_draft
+            del store.security.audit_log.events[prior_audit_count:]
+            raise
         corrected = store.lookup_portal_draft(draft_id)
         assert corrected is not None
         return corrected
@@ -274,8 +288,15 @@ class PortalReceiptStoreMixin:
             and manager_review.status is ReviewStatus.CHANGES_REQUESTED
             and draft.receipt_binding is None
         )
-        if draft.receipt_binding and draft.submission_response and manager_review:
-            return draft.submission_response, manager_review
+        if manager_review is not None and not resubmitting_corrections:
+            if draft.submission_response is not None and _trip_plans_match(
+                manager_review.trip_plan, review.trip_plan
+            ):
+                return draft.submission_response, manager_review
+            raise HTTPException(
+                status_code=409,
+                detail="Manager review is no longer awaiting changes.",
+            )
         response = service.submit_proposal(review.trip_plan, submission_request)
         if draft.receipt_binding and response.submission_status in {
             "failed",
