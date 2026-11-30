@@ -218,7 +218,7 @@ def _configure_live_smoke_env(monkeypatch: pytest.MonkeyPatch, state_path: Path)
     monkeypatch.setenv("TPP_BASE_URL", "http://live-tpp.test")
     for name, subject, permissions in (
         ("TPP_PLANNER_TOKEN", "smoke-traveler", (Permission.VIEW, Permission.CREATE)),
-        ("TPP_MANAGER_TOKEN", "smoke-manager", (Permission.APPROVE,)),
+        ("TPP_MANAGER_TOKEN", "smoke-manager", (Permission.VIEW, Permission.APPROVE)),
     ):
         monkeypatch.setenv(
             name,

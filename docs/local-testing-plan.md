@@ -260,7 +260,7 @@ The same contract is gated automatically in CI by the `cross-repo-smoke` job in
    sibling-like path (`${{ github.workspace }}/trip-planner`).
 3. Installs this repo's `[dev,orchestration]` extras.
 4. Generates a fresh `TPP_BOOTSTRAP_SIGNING_SECRET` and mints a bootstrap token
-   via `tpp-planner-token`, plus a separate APPROVE-only `TPP_MANAGER_TOKEN`.
+   via `tpp-planner-token`, plus a separate VIEW+APPROVE `TPP_MANAGER_TOKEN`.
 5. Sets `TPP_PORTAL_STATE_PATH` to the CI runtime directory so the service and
    smoke command assert against the same persisted state file.
 6. Starts `tpp-planner-service` on `127.0.0.1:8000` in the background and waits

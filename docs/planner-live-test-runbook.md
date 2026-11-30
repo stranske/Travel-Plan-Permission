@@ -173,7 +173,7 @@ Set `TPP_PLANNER_TOKEN` to a `view`/`create` bootstrap token and mint a separate
 approver in the same identity namespace:
 
 ```bash
-export TPP_MANAGER_TOKEN="$(tpp-planner-token --subject smoke-manager --permission approve)"
+export TPP_MANAGER_TOKEN="$(tpp-planner-token --subject smoke-manager --permission view --permission approve)"
 tpp-cross-repo-smoke --trip-planner-root ../trip-planner \
   --receipt-output /tmp/tpp-approved-receipt.json \
   --consumer-state-output /tmp/tpp-consumer-state.json

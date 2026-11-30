@@ -266,7 +266,7 @@ jobs:
           fi
           echo "::add-mask::${token}"
           echo "TPP_PLANNER_TOKEN=${token}" >> "$GITHUB_ENV"
-          manager_token="$(tpp-planner-token --subject ci-gate-cross-repo-manager --permission approve)"
+          manager_token="$(tpp-planner-token --subject ci-gate-cross-repo-manager --permission view --permission approve)"
           test -n "${manager_token}"
           echo "::add-mask::${manager_token}"
           echo "TPP_MANAGER_TOKEN=${manager_token}" >> "$GITHUB_ENV"

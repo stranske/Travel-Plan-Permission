@@ -6,6 +6,7 @@ import argparse
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -709,20 +710,52 @@ def _resolve_manager_token() -> str:
     manager_token = os.getenv("TPP_MANAGER_TOKEN", "").strip()
     if not manager_token:
         raise CrossRepoSmokeError(
-            "TPP_MANAGER_TOKEN with APPROVE permission is required for the decision smoke."
+            "TPP_MANAGER_TOKEN with VIEW and APPROVE permissions is required for the decision smoke."
         )
     return manager_token
+
+
+_REVIEW_REVISION_RE = re.compile(
+    r'<input[^>]*name="review_revision"[^>]*value="([^"]+)"', re.IGNORECASE
+)
+
+
+def _read_review_revision(
+    transport: Transport, *, review_id: str, viewer_token: str, timeout: float
+) -> str:
+    """Read the revision token the manager form embeds, as a browser would."""
+    path = f"/portal/manager/reviews/{review_id}?actor_role=manager"
+    response = transport(
+        "GET",
+        _resolve_base_url().rstrip("/") + path,
+        {"Authorization": f"Bearer {viewer_token}"},
+        None,
+        timeout,
+    )
+    if response.status_code != 200:
+        raise CrossRepoSmokeError(f"Portal GET {path} failed with HTTP {response.status_code}.")
+    match = _REVIEW_REVISION_RE.search(response.text or "")
+    if match is None:
+        raise CrossRepoSmokeError("Manager review page did not expose a review_revision token.")
+    return match.group(1)
 
 
 def _approve_manager_review(
     transport: Transport, *, review_id: str, manager_token: str, timeout: float
 ) -> None:
+    review_revision = _read_review_revision(
+        transport, review_id=review_id, viewer_token=manager_token, timeout=timeout
+    )
     _portal_request(
         transport,
         method="POST",
         path=f"/portal/manager/reviews/{review_id}/decision",
         token=manager_token,
-        body={"action": "approve", "rationale": "Synthetic cross-repo smoke approval"},
+        body={
+            "action": "approve",
+            "rationale": "Synthetic cross-repo smoke approval",
+            "review_revision": review_revision,
+        },
         form=True,
         expected_status=303,
         timeout=timeout,
