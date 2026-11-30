@@ -277,3 +277,33 @@ def test_product_contract_rejects_not_approved_outcome_phrasing() -> None:
     )
     with pytest.raises(AssertionError, match="PP9 must describe the approved-linkage outcome"):
         _assert_product_contract(text.replace(row, broken, 1))
+
+
+_CORRECTION_HTTP_TESTS = (
+    "test_owned_draft_correction_resubmits_same_review",
+    "test_draft_correction_denies_non_owner_without_mutation",
+    "test_draft_correction_denies_legacy_ownerless_draft",
+    "test_draft_correction_rejects_review_state_without_mutation",
+    "test_draft_correction_rejects_receipt_bound_snapshot",
+    "test_draft_correction_rechecks_state_after_intervening_decision",
+)
+
+
+def _http_service_test_body(source: str, function_name: str) -> str:
+    match = re.search(rf"^def {re.escape(function_name)}\b", source, re.MULTILINE)
+    assert match is not None, f"missing HTTP correction test {function_name}"
+    tail = source[match.end() :]
+    next_def = re.search(r"^def ", tail, re.MULTILINE)
+    end = match.end() + next_def.start() if next_def else len(source)
+    return source[match.start() : end]
+
+
+def test_correction_http_tests_avoid_direct_portal_draft_mutation() -> None:
+    """PP6 acceptance: corrected answers must come from HTTP, not store injection."""
+
+    source = Path(__file__).with_name("test_http_service.py").read_text(encoding="utf-8")
+    for name in _CORRECTION_HTTP_TESTS:
+        body = _http_service_test_body(source, name)
+        assert (
+            "portal_drafts_by_id[" not in body
+        ), f"{name} must not supply corrections via portal_drafts_by_id"
