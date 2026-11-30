@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.13"
+          python-version: "3.15"
       - name: Verify legacy module size ceilings
         run: |
           python -m pip install -e ".[dev]"
@@ -55,7 +55,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.13"
+          python-version: "3.15"
       - name: Reject changed product functions above the recorded ceiling
         run: python scripts/measure_complexity.py --changed-from origin/main --max-complexity 25
 
@@ -69,7 +69,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.14"
+          python-version: "3.15"
           cache: "pip"
 
       - name: Install dependencies with orchestration extra
@@ -151,7 +151,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.14"
+          python-version: "3.15"
           cache: "pip"
 
       - name: Install Travel-Plan-Permission dev extras
