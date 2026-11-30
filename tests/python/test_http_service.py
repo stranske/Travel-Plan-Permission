@@ -3855,15 +3855,15 @@ def test_operator_docs_do_not_reference_legacy_portal_requests_paths() -> None:
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
     local_plan = (repo_root / "docs" / "local-testing-plan.md").read_text(encoding="utf-8")
     for label, text in (("README.md", readme), ("docs/local-testing-plan.md", local_plan)):
-        assert "/portal/requests" not in text, (
-            f"{label} still references removed /portal/requests paths"
-        )
-        assert "/portal/draft/new" in text, (
-            f"{label} must document /portal/draft/new for draft creation"
-        )
-        assert "/portal/review/{draft_id}" in text, (
-            f"{label} must document /portal/review/{{draft_id}} for review"
-        )
+        assert (
+            "/portal/requests" not in text
+        ), f"{label} still references removed /portal/requests paths"
+        assert (
+            "/portal/draft/new" in text
+        ), f"{label} must document /portal/draft/new for draft creation"
+        assert (
+            "/portal/review/{draft_id}" in text
+        ), f"{label} must document /portal/review/{{draft_id}} for review"
 
 
 def test_portal_artifacts_raise_runtime_error_without_bundle_mappings(
@@ -4542,6 +4542,43 @@ def test_draft_correction_rechecks_state_after_intervening_decision(monkeypatch,
     assert before[1].status is http_service.ReviewStatus.APPROVED
 
 
+def test_refresh_changes_requested_review_preserves_identity() -> None:
+    review = _seed_manager_review(
+        PlannerProposalStore(),
+        draft_id="draft-resubmit",
+        review_id="rev-resubmit",
+        status=http_service.ReviewStatus.PENDING_MANAGER_REVIEW,
+    )
+    requested = http_service.apply_review_action(
+        review,
+        action=http_service.ReviewAction.REQUEST_CHANGES,
+        actor_id="manager",
+        rationale="Correct the traveler name.",
+    )
+    corrected_plan = requested.trip_plan.model_copy(update={"traveler_name": _CORRECTED_TRAVELER})
+    snapshot = requested.policy_snapshot.model_copy(deep=True)
+    snapshot.versioning.policy_version = "post-correction"
+    result = requested.policy_result.model_copy(update={"policy_version": "post-correction"})
+    refreshed = http_service.refresh_changes_requested_review(
+        requested,
+        draft_id=requested.draft_id,
+        trip_plan=corrected_plan,
+        policy_snapshot=snapshot,
+        policy_result=result,
+    )
+
+    assert refreshed.review_id == requested.review_id
+    assert refreshed.submitted_at == requested.submitted_at
+    assert refreshed.status is http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+    assert refreshed.trip_plan.traveler_name == _CORRECTED_TRAVELER
+    assert refreshed.trip_plan.approval_history == requested.trip_plan.approval_history
+    assert refreshed.trip_plan.approval_history[-1].justification == "Correct the traveler name."
+    assert refreshed.policy_snapshot == snapshot
+    assert refreshed.policy_result == result
+    assert refreshed.history[:-1] == requested.history
+    assert refreshed.history[-1].event_type == "resubmitted"
+
+
 @pytest.mark.parametrize("status", list(http_service.ReviewStatus))
 def test_manager_review_refresh_only_after_changes_requested(status) -> None:
     store = PlannerProposalStore()
@@ -5174,9 +5211,7 @@ def test_manager_decision_http_process_restart(
         assert evaluation["outcome"] == (
             "exception_required"
             if with_exception
-            else "non_compliant"
-            if action == "reject"
-            else evaluation_before["outcome"]
+            else "non_compliant" if action == "reject" else evaluation_before["outcome"]
         )
         assert evaluation["exception_requirements"] == evaluation_before["exception_requirements"]
         assert evaluation["policy_result"] == evaluation_before["policy_result"]
@@ -5280,9 +5315,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
         and re.search(r"\.\[[^\]]*\borchestration\b[^\]]*\]", step["run"]) is not None
         for step in orchestration_steps
     )
-    assert installs_orchestration_extra, (
-        "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
-    )
+    assert (
+        installs_orchestration_extra
+    ), "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
 
     lines = issues_txt_path.read_text(encoding="utf-8").splitlines()
     orchestration_task_window = "\n".join(lines[111:114])
@@ -5309,9 +5344,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
     ]
     assert len(orchestration_checkbox_lines) >= 2
     for line in orchestration_checkbox_lines:
-        assert line.startswith("- [x] "), (
-            f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
-        )
+        assert line.startswith(
+            "- [x] "
+        ), f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
         assert "(needs-human)" not in line
         assert ".github/workflows/ci.yml:62-88" in line
 

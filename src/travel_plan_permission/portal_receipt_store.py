@@ -25,7 +25,7 @@ from .portal_receipts import (
     receipt_for,
 )
 from .portal_review import PortalArtifact, PortalReviewState
-from .review_workflow import ReviewRequest
+from .review_workflow import ReviewRequest, ReviewStatus
 from .security import AuditEventType
 
 if TYPE_CHECKING:
@@ -269,6 +269,11 @@ class PortalReceiptStoreMixin:
             # A correction landed after this review was computed; never submit stale answers.
             raise HTTPException(status_code=409, detail="Portal draft changed; review it again.")
         manager_review = store.lookup_manager_review_for_draft(review.draft_id)
+        resubmitting_corrections = (
+            manager_review is not None
+            and manager_review.status is ReviewStatus.CHANGES_REQUESTED
+            and draft.receipt_binding is None
+        )
         if draft.receipt_binding and draft.submission_response and manager_review:
             return draft.submission_response, manager_review
         response = service.submit_proposal(review.trip_plan, submission_request)
@@ -288,4 +293,7 @@ class PortalReceiptStoreMixin:
             auth_context=auth_context,
         )
         store.record_portal_submission(draft.draft_id, response)
-        return response, store.create_manager_review(review)
+        manager_review = store.create_manager_review(review)
+        if resubmitting_corrections and review.artifacts:
+            store.cache_portal_artifacts(review.draft_id, review.artifacts)
+        return response, manager_review

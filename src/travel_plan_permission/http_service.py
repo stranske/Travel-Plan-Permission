@@ -136,6 +136,8 @@ from .review_workflow import (
     ReviewRequest,
     ReviewStatus,
     ReviewWorkflowStore,
+    apply_review_action,
+    refresh_changes_requested_review,
     review_action_error_status_code,
 )
 from .security import (

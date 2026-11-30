@@ -106,6 +106,39 @@ def create_review_request(
     )
 
 
+def refresh_changes_requested_review(
+    review: ReviewRequest,
+    *,
+    draft_id: str,
+    trip_plan: TripPlan,
+    policy_snapshot: PlannerPolicySnapshot,
+    policy_result: PolicyCheckResult,
+) -> ReviewRequest:
+    """Resubmit corrected answers on the same review record.
+
+    Keeps ``review_id``, the original ``submitted_at``, manager decision
+    rationale in ``trip_plan.approval_history``, and prior workflow history.
+    Recomputes the submitted trip plan and policy bundle from the corrected
+    draft and appends one ``resubmitted`` queue event.
+    """
+
+    refreshed = create_review_request(
+        draft_id=draft_id,
+        trip_plan=trip_plan,
+        policy_snapshot=policy_snapshot,
+        policy_result=policy_result,
+    )
+    refreshed.trip_plan.approval_history = tuple(
+        event.model_copy(deep=True) for event in review.trip_plan.approval_history
+    )
+    return replace(
+        refreshed,
+        review_id=review.review_id,
+        submitted_at=review.submitted_at,
+        history=review.history + (replace(refreshed.history[0], event_type="resubmitted"),),
+    )
+
+
 def apply_review_action(
     review: ReviewRequest,
     *,
@@ -198,21 +231,12 @@ class ReviewWorkflowStore:
             review = self.reviews_by_id.get(review_id)
             if review is not None:
                 if review.status is ReviewStatus.CHANGES_REQUESTED:
-                    refreshed = create_review_request(
+                    review = refresh_changes_requested_review(
+                        review,
                         draft_id=draft_id,
                         trip_plan=trip_plan,
                         policy_snapshot=policy_snapshot,
                         policy_result=policy_result,
-                    )
-                    refreshed.trip_plan.approval_history = tuple(
-                        event.model_copy(deep=True) for event in review.trip_plan.approval_history
-                    )
-                    review = replace(
-                        refreshed,
-                        review_id=review.review_id,
-                        submitted_at=review.submitted_at,
-                        history=review.history
-                        + (replace(refreshed.history[0], event_type="resubmitted"),),
                     )
                     self.reviews_by_id[review_id] = review
                 return self._copy_review(review)
