@@ -262,19 +262,28 @@ def _resolve_trip_planner_root(configured_root: str | None) -> Path:
     return resolved
 
 
+def _git(trip_planner_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(trip_planner_root), *args],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+
+
 def _trip_planner_checkout_sha(trip_planner_root: Path) -> str:
     try:
-        completed = subprocess.run(
-            ["git", "-C", str(trip_planner_root), "rev-parse", "HEAD"],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=10,
-        )
+        completed = _git(trip_planner_root, "rev-parse", "HEAD")
+        sha = completed.stdout.strip()
+        if completed.returncode != 0 or not sha:
+            return "unknown (not a git checkout)"
+        # Tracked edits mean the executed consumer is not the code at this SHA. Untracked
+        # files (for example egg-info from an editable install) do not change that.
+        modified = _git(trip_planner_root, "diff", "--quiet", "HEAD", "--").returncode != 0
     except (OSError, subprocess.SubprocessError):
         return "unknown (git unavailable)"
-    sha = completed.stdout.strip()
-    return sha if completed.returncode == 0 and sha else "unknown (not a git checkout)"
+    return f"{sha} (modified working tree)" if modified else sha
 
 
 def _purge_trip_planner_modules() -> None:

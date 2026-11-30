@@ -1313,6 +1313,29 @@ def test_consumer_readback_reports_approved_identities(tmp_path, monkeypatch):
     assert "Bearer" not in json.dumps(consumer.state_record)
 
 
+def test_consumer_sha_reports_tracked_edits_but_not_untracked_files(tmp_path):
+    import subprocess
+
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "pin"], check=True)
+    head = subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    (root / "trip_planner.egg-info").mkdir()
+    assert cross_repo_smoke._load_trip_planner_consumer(root).sha == head
+
+    decoder = root / "trip_planner" / "integrations" / "tpp" / "portal_receipt.py"
+    decoder.write_text(decoder.read_text(encoding="utf-8") + "\n# local edit\n", encoding="utf-8")
+    assert cross_repo_smoke._load_trip_planner_consumer(root).sha == (
+        f"{head} (modified working tree)"
+    )
+
+
 def test_consumer_receipt_decoder_break_fails_and_restore_passes(tmp_path, monkeypatch):
     root = tmp_path / "trip-planner"
     _write_trip_planner_contracts(root)

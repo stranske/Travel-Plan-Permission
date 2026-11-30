@@ -244,6 +244,7 @@ The automated part of this stage reports two kinds of evidence separately:
 A `trip-planner` checkout that lacks the consumer entry point fails the
 two-app check with `CrossRepoSmokeError`, even when the contract docs and the
 proposal fixture are present.
+
 For local `tpp-cross-repo-smoke` runs, set the same `TPP_PORTAL_STATE_PATH` in
 both the service shell and the smoke shell; otherwise the HTTP service may
 persist to its default state file while the smoke command checks a different
