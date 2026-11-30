@@ -100,6 +100,7 @@ from .policy_api import (
 from .policy_api import (
     submit_proposal as submit_proposal,
 )
+from .portal_correction import correction_url_for, register_portal_correction_routes
 from .portal_handoff import (
     HANDOFF_COOKIE_MAX_AGE_SECONDS,
     HANDOFF_COOKIE_NAME,
@@ -113,7 +114,6 @@ from .portal_receipt_store import PortalReceiptStoreMixin
 from .portal_receipts import (
     authorize_draft_owner,
     draft_owner_for,
-    owner_matches,
     register_portal_receipt_routes,
     register_portal_submission_route,
     review_visible,
@@ -1937,96 +1937,11 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
             auth_context=auth_context,
             exceptions=proposal_store.list_exception_requests(draft_id),
         )
-        manager_review = proposal_store.lookup_manager_review_for_draft(draft_id)
-        # Display hint only; the correction routes re-check everything under the store lock.
-        context["correction_url"] = (
-            request.url_for("portal_correct_draft_form", draft_id=draft_id)
-            if draft.receipt_binding is None
-            and draft.owner is not None
-            and auth_context.can(Permission.CREATE)
-            and owner_matches(draft.owner, auth_context)
-            and manager_review is not None
-            and manager_review.status is ReviewStatus.CHANGES_REQUESTED
-            else None
-        )
+        context["correction_url"] = correction_url_for(request, proposal_store, draft, auth_context)
         return _TEMPLATES.TemplateResponse(
             request=request,
             name="review_summary.html",
             context=context,
-        )
-
-    @app.get(
-        "/portal/review/{draft_id}/edit",
-        response_class=HTMLResponse,
-        name="portal_correct_draft_form",
-    )
-    def portal_correct_draft_form(
-        request: Request,
-        draft_id: str,
-        authorization: str | None = Header(default=None),
-    ) -> HTMLResponse:
-        # A bearer identity is required; the view-only handoff cookie never authorizes edits.
-        auth_context = _authorize_request(
-            authorization,
-            required_permission=Permission.CREATE,
-            route=_route_identifier(request),
-        )
-        draft = proposal_store.authorize_portal_correction(draft_id, auth_context=auth_context)
-        review = portal_validation_state(
-            draft.answers,
-            required_fields=_PORTAL_REQUIRED_FIELDS,
-            canonical_payload_builder=_canonical_payload_from_answers,
-        )
-        response = _TEMPLATES.TemplateResponse(
-            request=request,
-            name="draft_entry.html",
-            context=_portal_template_context(
-                request,
-                review,
-                auth_context=auth_context,
-                form_action=f"/portal/review/{draft_id}/edit",
-            ),
-        )
-        response.headers["Cache-Control"] = "no-store"
-        return response
-
-    @app.post("/portal/review/{draft_id}/edit")
-    async def portal_correct_draft(
-        request: Request,
-        draft_id: str,
-        authorization: str | None = Header(default=None),
-    ) -> Response:
-        auth_context = _authorize_request(
-            authorization,
-            required_permission=Permission.CREATE,
-            route=_route_identifier(request),
-        )
-        # Fail closed before revealing validation output to a non-owner.
-        proposal_store.authorize_portal_correction(draft_id, auth_context=auth_context)
-        answers = _portal_answers_from_encoded_body(await request.body())
-        review = portal_validation_state(
-            answers,
-            required_fields=_PORTAL_REQUIRED_FIELDS,
-            canonical_payload_builder=_canonical_payload_from_answers,
-        )
-        if review.missing_fields or review.validation_errors:
-            return _TEMPLATES.TemplateResponse(
-                request=request,
-                name="validation_feedback.html",
-                context=_portal_template_context(
-                    request,
-                    review,
-                    auth_context=auth_context,
-                    form_action=f"/portal/review/{draft_id}/edit",
-                ),
-                status_code=status.HTTP_400_BAD_REQUEST,
-            )
-        proposal_store.correct_portal_draft(
-            draft_id, answers, review.artifacts, auth_context=auth_context
-        )
-        return RedirectResponse(
-            url=request.url_for("portal_review_detail", draft_id=draft_id),
-            status_code=status.HTTP_303_SEE_OTHER,
         )
 
     @app.get(
@@ -2489,6 +2404,7 @@ def create_app(
 
     register_portal_routes(app, proposal_store, demo_mode=demo_mode)
     register_review_routes(app, proposal_store)
+    register_portal_correction_routes(app, proposal_store)
     register_portal_submission_route(app, proposal_store)
     register_manager_routes(app, proposal_store)
     register_admin_routes(app, proposal_store)
