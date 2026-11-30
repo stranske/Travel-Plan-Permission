@@ -136,6 +136,7 @@ from .review_workflow import (
     ReviewRequest,
     ReviewStatus,
     ReviewWorkflowStore,
+    StaleReviewRevision,
     review_action_error_status_code,
     review_revision,
 )
@@ -835,7 +836,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 outcome="submitted_for_manager_review",
                 metadata={"draft_id": review.draft_id, "trip_id": trip_plan.trip_id},
             )
-            self._persist_state()
+            self._persist_state(refresh=False)
         return manager_review
 
     @_serialized_store_operation
@@ -2163,14 +2164,20 @@ def register_manager_routes(app: FastAPI, proposal_store: PlannerProposalStore) 
             )
         if not review_visible(proposal_store, review, auth_context):
             raise HTTPException(status_code=404, detail="Portal receipt not found.")
+        submitted_revision = parsed.get("review_revision", [""])[-1].strip()
         try:
             action = ReviewAction(action_name)
+            if not submitted_revision:
+                raise StaleReviewRevision(
+                    "This review changed after you opened it. "
+                    "Review the current version before recording a decision."
+                )
             proposal_store.apply_manager_review_action(
                 review_id,
                 action=action,
                 actor_id=actor_id,
                 rationale=rationale,
-                expected_revision=parsed.get("review_revision", [None])[-1],
+                expected_revision=submitted_revision,
             )
         except ValueError as exc:
             refreshed = proposal_store.lookup_manager_review(review_id) or review

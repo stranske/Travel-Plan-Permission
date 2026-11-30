@@ -17,6 +17,7 @@ from travel_plan_permission.planner_client import (
     PlannerJsonResponse,
     TravelPlanPermissionClient,
 )
+from travel_plan_permission.review_workflow import review_revision
 from travel_plan_permission.security import Permission
 
 from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
@@ -96,11 +97,16 @@ def test_real_submission_manager_decision_and_restart(app_client, tmp_path):
     assert pending["state"] == "pending_review", "submission must use the persisted manager queue"
     assert pending["request_id"] and pending["execution_id"] and pending["submitted_at"]
     review_id = pending["review_id"]
-    assert store.lookup_manager_review(review_id).draft_id == draft_id
+    review = store.lookup_manager_review(review_id)
+    assert review is not None and review.draft_id == draft_id
     decision = client.post(
         f"/portal/manager/reviews/{review_id}/decision",
         headers=auth("manager", (Permission.APPROVE,)),
-        data={"action": "approve", "rationale": "Authorized real-app approval"},
+        data={
+            "action": "approve",
+            "rationale": "Authorized real-app approval",
+            "review_revision": review_revision(review),
+        },
         follow_redirects=False,
     )
     assert decision.status_code == 303, decision.text
@@ -122,10 +128,16 @@ def test_decision_is_not_reset_by_submission_retry(app_client, decision):
     url = f"/portal/review/{draft['draft_id']}/submit"
     assert client.post(url, headers=auth()).status_code == 200
     pending = lookup(client).json()
+    review = store.lookup_manager_review(pending["review_id"])
+    assert review is not None
     response = client.post(
         f"/portal/manager/reviews/{pending['review_id']}/decision",
         headers=auth("manager", (Permission.APPROVE,)),
-        data={"action": decision, "rationale": "Recorded decision"},
+        data={
+            "action": decision,
+            "rationale": "Recorded decision",
+            "review_revision": review_revision(review),
+        },
         follow_redirects=False,
     )
     assert response.status_code == 303
@@ -457,10 +469,16 @@ def approved_submission(app_client, request):
         client.post(f"/portal/review/{draft['draft_id']}/submit", headers=auth()).status_code == 200
     )
     pending = lookup(client).json()
+    review = store.lookup_manager_review(pending["review_id"])
+    assert review is not None
     response = client.post(
         f"/portal/manager/reviews/{pending['review_id']}/decision",
         headers=auth("manager", (Permission.APPROVE,)),
-        data={"action": "approve", "rationale": "Approve this submitted snapshot only"},
+        data={
+            "action": "approve",
+            "rationale": "Approve this submitted snapshot only",
+            "review_revision": review_revision(review),
+        },
         follow_redirects=False,
     )
     assert response.status_code == 303, response.text
@@ -513,12 +531,15 @@ def bound_execution(app_client):
         client.post(f"/portal/review/{draft['draft_id']}/submit", headers=auth()).status_code == 200
     )
     pending = lookup(client).json()
+    review = store.lookup_manager_review(pending["review_id"])
+    assert review is not None
     decision = client.post(
         f"/portal/manager/reviews/{pending['review_id']}/decision",
         headers=auth("manager", (Permission.APPROVE,)),
         data={
             "action": "approve",
             "rationale": "Keep this decision and immutable snapshot",
+            "review_revision": review_revision(review),
         },
         follow_redirects=False,
     )
@@ -695,10 +716,16 @@ def test_manager_decision_reaches_typed_planner_readback(
     evaluation_before = planner.fetch_evaluation_result(execution_id=execution)
 
     rationale = f"Manager {action} rationale"
+    review = store.lookup_manager_review(pending["review_id"])
+    assert review is not None
     decision = client.post(
         f"/portal/manager/reviews/{pending['review_id']}/decision",
         headers=auth("manager", (Permission.APPROVE,)),
-        data={"action": action, "rationale": rationale},
+        data={
+            "action": action,
+            "rationale": rationale,
+            "review_revision": review_revision(review),
+        },
         follow_redirects=False,
     )
     assert decision.status_code == 303, decision.text
@@ -1032,12 +1059,15 @@ def test_generic_snapshot_cache_cannot_replace_portal_authority(
     execution = receipt["execution_id"]
     original = store.lookup_submission(execution)
     original_outcome = _planner(client).fetch_evaluation_result(execution_id=execution).outcome
+    review = store.lookup_manager_review(receipt["review_id"])
+    assert review is not None
     decision = client.post(
         f"/portal/manager/reviews/{receipt['review_id']}/decision",
         headers=auth("manager", (Permission.APPROVE,)),
         data={
             "action": action,
             "rationale": "Audit authoritative state, not cached plan",
+            "review_revision": review_revision(review),
         },
         follow_redirects=False,
     )

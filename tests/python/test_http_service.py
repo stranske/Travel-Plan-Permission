@@ -39,6 +39,7 @@ from travel_plan_permission.policy_api import PlannerProposalOperationResponse
 from travel_plan_permission.review_workflow import (
     apply_review_action,
     refresh_changes_requested_review,
+    review_revision,
 )
 from travel_plan_permission.security import (
     API_ENDPOINT_PERMISSIONS,
@@ -2064,6 +2065,7 @@ def test_manager_review_decision_updates_status_and_history(monkeypatch) -> None
             "actor_id": "manager-17",
             "action": "request_changes",
             "rationale": "Need a clearer justification before approval.",
+            "review_revision": review_revision(review),
         },
         follow_redirects=True,
     )
@@ -2418,6 +2420,8 @@ def test_approval_actor_comes_from_token(
     }
     if form_actor is not None:
         payload["actor_id"] = form_actor
+    if route == "manager":
+        payload["review_revision"] = review_revision(review)
     url = (
         f"/portal/manager/reviews/{review.review_id}/decision"
         if route == "manager"
@@ -4152,11 +4156,16 @@ def test_finalized_manager_review_conflict_preserves_persisted_state(
     response = client.post(
         url,
         headers=headers,
-        data={"action": final_action, "rationale": "Final decision."},
+        data={
+            "action": final_action,
+            "rationale": "Final decision.",
+            "review_revision": review_revision(review),
+        },
         follow_redirects=False,
     )
     assert response.status_code == 303
     before = store.lookup_manager_review(review.review_id)
+    assert before is not None
     before_events = store.list_audit_events()
     before_pending = list(store.pending_audit_events)
     # The guard must also apply to state restored from durable storage.
@@ -4166,7 +4175,11 @@ def test_finalized_manager_review_conflict_preserves_persisted_state(
     response = client.post(
         url,
         headers=headers,
-        data={"action": action, "rationale": rationale},
+        data={
+            "action": action,
+            "rationale": rationale,
+            "review_revision": review_revision(before),
+        },
         follow_redirects=False,
     )
 
@@ -4207,7 +4220,11 @@ def test_manager_review_bad_input_remains_bad_request(
         headers=_bootstrap_auth_header(
             subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
         ),
-        data={"action": action, "rationale": rationale},
+        data={
+            "action": action,
+            "rationale": rationale,
+            "review_revision": review_revision(review),
+        },
         follow_redirects=False,
     )
 
@@ -4238,7 +4255,11 @@ def _owned_changes_requested_draft(
     decision = client.post(
         f"/portal/manager/reviews/{first.review_id}/decision",
         headers=manager,
-        data={"action": "request_changes", "rationale": "Correct the traveler name."},
+        data={
+            "action": "request_changes",
+            "rationale": "Correct the traveler name.",
+            "review_revision": review_revision(first),
+        },
         follow_redirects=False,
     )
     assert decision.status_code == 303
@@ -4422,7 +4443,11 @@ def test_draft_correction_denies_legacy_ownerless_draft(monkeypatch, tmp_path) -
     client.post(
         f"/portal/manager/reviews/{review.review_id}/decision",
         headers=manager,
-        data={"action": "request_changes", "rationale": "Fix it."},
+        data={
+            "action": "request_changes",
+            "rationale": "Fix it.",
+            "review_revision": review_revision(review),
+        },
     )
     # Rewrite the snapshot as a pre-upgrade one: the "owner" key is absent, not null.
     assert store.store is not None
@@ -4907,14 +4932,18 @@ def test_manager_decision_rejects_stale_review_revision(monkeypatch, tmp_path) -
     detail_url = f"/portal/manager/reviews/{requested.review_id}"
     stale_revision = _review_revision_from_page(client.get(detail_url, headers=manager).text)
 
-    client.post(
+    edit = client.post(
         f"/portal/review/{draft_id}/edit",
         headers=traveler,
         data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+        follow_redirects=False,
     )
+    assert edit.status_code == 303
     assert client.post(f"/portal/review/{draft_id}/submit", headers=traveler).status_code == 200
     resubmitted = store.lookup_manager_review_for_draft(draft_id)
     assert resubmitted is not None
+    assert resubmitted.status is http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+    assert resubmitted.trip_plan.traveler_name == _CORRECTED_TRAVELER
     before_state = _correction_state(state_path, draft_id)
     before_audit = list(store.security.audit_log.events)
     before_pending = list(store.pending_audit_events)
@@ -4944,6 +4973,34 @@ def test_manager_decision_rejects_stale_review_revision(monkeypatch, tmp_path) -
     assert fresh.status_code == 303
     approved = store.lookup_manager_review_for_draft(draft_id)
     assert approved is not None and approved.status is http_service.ReviewStatus.APPROVED
+
+
+def test_manager_decision_rejects_missing_review_revision(monkeypatch, tmp_path) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "missing-revision.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    review = _seed_manager_review(store, status=http_service.ReviewStatus.PENDING_MANAGER_REVIEW)
+    manager = _bootstrap_auth_header(
+        subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
+    )
+    detail_url = f"/portal/manager/reviews/{review.review_id}"
+    before = store.lookup_manager_review(review.review_id)
+    before_audit = list(store.security.audit_log.events)
+    before_pending = list(store.pending_audit_events)
+
+    response = client.post(
+        f"{detail_url}/decision",
+        headers=manager,
+        data={"action": "approve", "rationale": "No revision token."},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 409
+    assert "changed after you opened it" in response.text
+    assert store.lookup_manager_review(review.review_id) == before
+    assert store.security.audit_log.events == before_audit
+    assert store.pending_audit_events == before_pending
 
 
 def test_refresh_changes_requested_review_preserves_identity() -> None:
@@ -5684,10 +5741,16 @@ def test_manager_decision_http_process_restart(
             assert requirement["approval_level"] == "manager"
         status_url = evaluation_before["status_endpoint"].removeprefix("GET ")
         assert get_json(client, status_url)["proposal_status"]["approval_history"] == []
+        detail_url = f"/portal/manager/reviews/{pending['review_id']}"
+        current_revision = _review_revision_from_page(client.get(detail_url, headers=manager).text)
         decided = client.post(
-            f"/portal/manager/reviews/{pending['review_id']}/decision",
+            f"{detail_url}/decision",
             headers=manager,
-            data={"action": action, "rationale": rationale},
+            data={
+                "action": action,
+                "rationale": rationale,
+                "review_revision": current_revision,
+            },
         )
         assert decided.status_code == 303, decided.text
         recorded = assert_readback(client)
