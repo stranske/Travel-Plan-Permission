@@ -94,6 +94,16 @@
         {% endif %}
       </section>
 
+      {% if correction_url %}
+        <section class="panel" data-correction="available">
+          <h2>Changes requested</h2>
+          <p style="margin-top: 10px;">
+            Your manager asked for changes. Correct this draft and resubmit it to the same review.
+          </p>
+          <p style="margin-top: 10px;"><a class="button primary" href="{{ correction_url }}">Correct this draft</a></p>
+        </section>
+      {% endif %}
+
       <section class="panel">
         <h2>Review status</h2>
         {% if auth_context %}

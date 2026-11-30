@@ -12,7 +12,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, st
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .http_contract_models import PortalDraft, PortalReceiptBinding
+from .http_contract_models import PortalDraft, PortalDraftOwner, PortalReceiptBinding
 from .planner_auth import (
     PlannerAuthConfig,
     PlannerAuthContext,
@@ -80,7 +80,9 @@ def identity_namespace(context: PlannerAuthContext) -> str:
     return context.provider
 
 
-def owner_matches(binding: PortalReceiptBinding, context: PlannerAuthContext) -> bool:
+def owner_matches(
+    binding: PortalReceiptBinding | PortalDraftOwner, context: PlannerAuthContext
+) -> bool:
     """Never derive request ownership from a display name or a correlation ID."""
 
     return (
@@ -101,6 +103,50 @@ def authorize_draft_owner(draft: PortalDraft, context: PlannerAuthContext) -> No
 
     if draft.receipt_binding is not None and not owner_matches(draft.receipt_binding, context):
         raise HTTPException(status_code=404, detail="Portal receipt not found.")
+
+
+def draft_owner_for(context: PlannerAuthContext) -> PortalDraftOwner | None:
+    """Capture ownership only from an individual, verified identity."""
+
+    if context.auth_mode == PlannerAuthMode.STATIC_TOKEN:
+        return None  # Shared service credentials and handoff capabilities own nothing.
+    return PortalDraftOwner(
+        owner_mode=context.auth_mode.value,
+        owner_provider=context.provider,
+        owner_subject=context.subject,
+        owner_namespace=identity_namespace(context),
+    )
+
+
+def authorize_draft_correction(
+    draft: PortalDraft | None,
+    review: ReviewRequest | None,
+    context: PlannerAuthContext,
+) -> PortalDraft:
+    """Allow edits only by the proven owner of an ordinary draft awaiting changes."""
+
+    if draft is None:
+        raise HTTPException(status_code=404, detail="Portal draft not found.")
+    if draft.receipt_binding is not None:
+        authorize_draft_owner(draft, context)
+        raise HTTPException(
+            status_code=409,
+            detail="Handoff receipt snapshots are immutable; prepare a new snapshot.",
+        )
+    if draft.owner is None:
+        # Never assign a legacy ownerless draft to whoever edits it first.
+        raise HTTPException(
+            status_code=403,
+            detail="This draft has no verified owner; create a new draft to correct it.",
+        )
+    if not context.can(Permission.CREATE) or not owner_matches(draft.owner, context):
+        raise HTTPException(status_code=404, detail="Portal draft not found.")
+    if review is None or review.status != ReviewStatus.CHANGES_REQUESTED:
+        raise HTTPException(
+            status_code=409,
+            detail="Only drafts whose review requested changes can be corrected.",
+        )
+    return draft
 
 
 def review_visible(store: Any, review: ReviewRequest, context: PlannerAuthContext) -> bool:
@@ -301,6 +347,8 @@ def register_portal_submission_route(app: FastAPI, proposal_store: PlannerPropos
                 detail=f"No portal draft found for '{draft_id}'.",
             )
         authorize_draft_owner(draft, auth_context)
+        if draft.owner is not None and not owner_matches(draft.owner, auth_context):
+            raise HTTPException(status_code=404, detail=f"No portal draft found for '{draft_id}'.")
         review = service.portal_review_state_for_persisted_draft(
             draft,
             proposal_store,

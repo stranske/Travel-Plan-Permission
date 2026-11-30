@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 from fastapi import HTTPException
@@ -17,9 +18,15 @@ from .policy_api import (
     PlannerProposalOperationResponse,
     PlannerProposalSubmissionRequest,
 )
-from .portal_receipts import PortalReceipt, authorize_draft_owner, receipt_for
-from .portal_review import PortalReviewState
+from .portal_receipts import (
+    PortalReceipt,
+    authorize_draft_correction,
+    authorize_draft_owner,
+    receipt_for,
+)
+from .portal_review import PortalArtifact, PortalReviewState
 from .review_workflow import ReviewRequest
+from .security import AuditEventType
 
 if TYPE_CHECKING:
     from .http_service import PlannerProposalStore
@@ -120,6 +127,63 @@ class PortalReceiptStoreMixin:
         return replace(stored, trip_plan=projected), draft
 
     @_serialized_store_operation
+    def authorize_portal_correction(
+        self, draft_id: str, *, auth_context: PlannerAuthContext
+    ) -> PortalDraft:
+        """Read a draft for correction only when its owner and review state allow it."""
+
+        store = cast("PlannerProposalStore", self)
+        authorize_draft_correction(
+            store.portal_drafts_by_id.get(draft_id),
+            store.manager_reviews.lookup_by_draft(draft_id),
+            auth_context,
+        )
+        draft = store.lookup_portal_draft(draft_id)
+        assert draft is not None
+        return draft
+
+    @_serialized_store_operation
+    def correct_portal_draft(
+        self,
+        draft_id: str,
+        answers: dict[str, object],
+        artifacts: dict[str, PortalArtifact],
+        *,
+        auth_context: PlannerAuthContext,
+    ) -> PortalDraft:
+        """Replace answers and derived artifacts under the same lock as manager decisions.
+
+        Ownership, receipt exclusion and the CHANGES_REQUESTED state are re-read
+        inside this operation, so a decision recorded after the form was loaded
+        cannot be overwritten.  The review itself is untouched until resubmission.
+        """
+
+        store = cast("PlannerProposalStore", self)
+        draft = authorize_draft_correction(
+            store.portal_drafts_by_id.get(draft_id),
+            store.manager_reviews.lookup_by_draft(draft_id),
+            auth_context,
+        )
+        store.portal_drafts_by_id[draft_id] = replace(
+            draft,
+            answers=dict(answers),
+            updated_at=datetime.now(UTC),
+            # Artifacts derived from the old answers must not be served again.
+            cached_artifacts=dict(artifacts),
+        )
+        store.security.audit_log.record(
+            event_type=AuditEventType.REQUEST,
+            actor=auth_context.subject,
+            subject=draft_id,
+            outcome="draft_corrected",
+            metadata={"surface": "workflow-portal"},
+        )
+        store._persist_state()
+        corrected = store.lookup_portal_draft(draft_id)
+        assert corrected is not None
+        return corrected
+
+    @_serialized_store_operation
     def prepare_portal_receipt(
         self, answers: dict[str, object], binding: PortalReceiptBinding
     ) -> PortalDraft:
@@ -201,6 +265,9 @@ class PortalReceiptStoreMixin:
             if auth_context is None:
                 raise HTTPException(status_code=404, detail="Portal receipt not found.")
             authorize_draft_owner(draft, auth_context)
+        if draft.answers != review.answers:
+            # A correction landed after this review was computed; never submit stale answers.
+            raise HTTPException(status_code=409, detail="Portal draft changed; review it again.")
         manager_review = store.lookup_manager_review_for_draft(review.draft_id)
         if draft.receipt_binding and draft.submission_response and manager_review:
             return draft.submission_response, manager_review

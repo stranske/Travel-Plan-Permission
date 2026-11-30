@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from ..http_contract_models import PortalDraft, PortalReceiptBinding
+from ..http_contract_models import PortalDraft, PortalDraftOwner, PortalReceiptBinding
 from ..policy_api import PlannerProposalOperationResponse
 from ..portal_review import PortalArtifact
 
@@ -75,6 +75,7 @@ def portal_draft_to_state(draft: PortalDraft) -> dict[str, object]:
         "receipt_binding": (
             draft.receipt_binding.model_dump(mode="json") if draft.receipt_binding else None
         ),
+        "owner": draft.owner.model_dump(mode="json") if draft.owner else None,
         "answers": dict(draft.answers),
         "updated_at": draft.updated_at.isoformat(),
         "cached_artifacts": {
@@ -99,6 +100,11 @@ def portal_draft_from_state(draft_id: str, serialized: dict[str, Any]) -> Portal
         receipt_binding=(
             PortalReceiptBinding.model_validate(serialized["receipt_binding"])
             if serialized.get("receipt_binding") is not None
+            else None
+        ),
+        owner=(
+            PortalDraftOwner.model_validate(serialized["owner"])
+            if serialized.get("owner") is not None
             else None
         ),
         answers=dict(serialized["answers"]),

@@ -3855,15 +3855,15 @@ def test_operator_docs_do_not_reference_legacy_portal_requests_paths() -> None:
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
     local_plan = (repo_root / "docs" / "local-testing-plan.md").read_text(encoding="utf-8")
     for label, text in (("README.md", readme), ("docs/local-testing-plan.md", local_plan)):
-        assert (
-            "/portal/requests" not in text
-        ), f"{label} still references removed /portal/requests paths"
-        assert (
-            "/portal/draft/new" in text
-        ), f"{label} must document /portal/draft/new for draft creation"
-        assert (
-            "/portal/review/{draft_id}" in text
-        ), f"{label} must document /portal/review/{{draft_id}} for review"
+        assert "/portal/requests" not in text, (
+            f"{label} still references removed /portal/requests paths"
+        )
+        assert "/portal/draft/new" in text, (
+            f"{label} must document /portal/draft/new for draft creation"
+        )
+        assert "/portal/review/{draft_id}" in text, (
+            f"{label} must document /portal/review/{{draft_id}} for review"
+        )
 
 
 def test_portal_artifacts_raise_runtime_error_without_bundle_mappings(
@@ -4211,18 +4211,24 @@ def test_manager_review_bad_input_remains_bad_request(
     assert store.lookup_manager_review(review.review_id) == review
 
 
-def test_manager_review_resubmit_refreshes_trip_plan(monkeypatch, tmp_path) -> None:
-    _set_bootstrap_runtime_env(monkeypatch)
-    state_path = tmp_path / "resubmitted.sqlite3"
-    store = PlannerProposalStore(state_path=state_path)
-    client = TestClient(create_app(store))
+_CORRECTED_TRAVELER = "Corrected Traveler"
+
+
+def _owned_changes_requested_draft(
+    client: TestClient, store: PlannerProposalStore
+) -> tuple[str, http_service.ReviewRequest]:
+    """Create an owned draft through HTTP and drive it to CHANGES_REQUESTED."""
+
     traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
     manager = _bootstrap_auth_header(
         subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
     )
-    draft_id, _ = _create_portal_draft(client)
-    submit_url = f"/portal/review/{draft_id}/submit"
-    assert client.post(submit_url, headers=traveler).status_code == 200
+    response = client.post(
+        "/portal/draft", headers=traveler, data=_portal_form_payload(), follow_redirects=False
+    )
+    assert response.status_code == 303
+    draft_id = response.headers["location"].rsplit("/", 1)[-1]
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=traveler).status_code == 200
     first = store.lookup_manager_review_for_draft(draft_id)
     assert first is not None
     decision = client.post(
@@ -4234,52 +4240,306 @@ def test_manager_review_resubmit_refreshes_trip_plan(monkeypatch, tmp_path) -> N
     assert decision.status_code == 303
     requested = store.lookup_manager_review_for_draft(draft_id)
     assert requested is not None
-    assert requested.trip_plan.approval_history[-1].justification == "Correct the traveler name."
-    draft = store.portal_drafts_by_id[draft_id]
-    store.portal_drafts_by_id[draft_id] = replace(
-        draft, answers={**draft.answers, "traveler_name": "CHANGED-TRAVELER"}
+    assert requested.status is http_service.ReviewStatus.CHANGES_REQUESTED
+    return draft_id, requested
+
+
+def _correction_state(state_path: Path, draft_id: str) -> tuple[object, ...]:
+    reloaded = PlannerProposalStore(state_path=state_path)
+    return (
+        reloaded.lookup_portal_draft(draft_id),
+        reloaded.lookup_manager_review_for_draft(draft_id),
     )
+
+
+def test_owned_draft_correction_resubmits_same_review(monkeypatch, tmp_path) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "corrected.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    manager = _bootstrap_auth_header(
+        subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
+    )
+    draft_id, requested = _owned_changes_requested_draft(client, store)
+    original = store.lookup_portal_draft(draft_id)
+    assert original is not None and original.owner is not None
+    assert (original.owner.owner_subject, original.owner.owner_namespace) == ("traveler", "google")
+    assert original.receipt_binding is None
+    edit_url = f"/portal/review/{draft_id}/edit"
+
+    # Restart on persisted state: ownership, not process memory, authorizes the edit.
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    reader = _bootstrap_auth_header(
+        subject="traveler", permissions=(Permission.VIEW, Permission.CREATE)
+    )
+    page = client.get(f"/portal/review/{draft_id}", headers=reader)
+    assert page.status_code == 200
+    assert edit_url in page.text
+    form = client.get(edit_url, headers=traveler)
+    assert form.status_code == 200
+    assert 'value="Alex Rivera"' in form.text
+    assert f'action="{edit_url}"' in form.text
+
+    original = store.lookup_portal_draft(draft_id)
+    assert original is not None and original.cached_artifacts
+    invalid = client.post(
+        edit_url, headers=traveler, data={**_portal_form_payload(), "traveler_name": ""}
+    )
+    assert invalid.status_code == 400
+    assert store.lookup_portal_draft(draft_id) == original
+
     current_states = []
-    original = http_service.portal_review_state_for_persisted_draft
+    build_state = http_service.portal_review_state_for_persisted_draft
 
     def capture_review(*args, **kwargs):
-        result = original(*args, **kwargs)
+        result = build_state(*args, **kwargs)
         current_states.append(result)
         return result
 
-    monkeypatch.setattr(
-        http_service,
-        "portal_review_state_for_persisted_draft",
-        capture_review,
+    monkeypatch.setattr(http_service, "portal_review_state_for_persisted_draft", capture_review)
+    corrected = client.post(
+        edit_url,
+        headers=traveler,
+        data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+        follow_redirects=False,
     )
-    assert client.post(submit_url, headers=traveler).status_code == 200
+    assert corrected.status_code == 303
+    assert corrected.headers["location"].endswith(f"/portal/review/{draft_id}")
+    edited = store.lookup_portal_draft(draft_id)
+    assert edited is not None
+    assert edited.answers["traveler_name"] == _CORRECTED_TRAVELER
+    assert edited.owner == original.owner
+    # Artifacts derived from the old answers are invalidated, then regenerated on review.
+    assert edited.cached_artifacts != original.cached_artifacts
+    assert client.get(f"/portal/review/{draft_id}", headers=reader).status_code == 200
+    regenerated = store.lookup_portal_draft(draft_id)
+    assert regenerated is not None
+    assert set(regenerated.cached_artifacts) == set(original.cached_artifacts)
+    assert regenerated.cached_artifacts != original.cached_artifacts
+    # Correction alone does not touch the manager's decision evidence.
+    assert store.lookup_manager_review_for_draft(draft_id) == requested
+
+    current_states.clear()
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=traveler).status_code == 200
     refreshed = store.lookup_manager_review_for_draft(draft_id)
     assert refreshed is not None
-    assert refreshed.review_id == first.review_id
-    assert refreshed.trip_plan.traveler_name == "CHANGED-TRAVELER"
+    assert refreshed.review_id == requested.review_id
+    assert refreshed.trip_plan.traveler_name == _CORRECTED_TRAVELER
     assert refreshed.policy_snapshot == current_states[0].policy_snapshot
-    assert refreshed.policy_snapshot != first.policy_snapshot
+    assert refreshed.policy_snapshot != requested.policy_snapshot
     assert refreshed.policy_result == current_states[0].policy_result
     assert refreshed.status is http_service.ReviewStatus.PENDING_MANAGER_REVIEW
     assert refreshed.trip_plan.status.value == "submitted"
-    assert refreshed.submitted_at == first.submitted_at
-    assert refreshed.updated_at > requested.updated_at
+    assert refreshed.submitted_at == requested.submitted_at
     assert refreshed.trip_plan.approval_history == requested.trip_plan.approval_history
     assert refreshed.history[:-1] == requested.history
+    assert [event.event_type for event in refreshed.history].count("resubmitted") == 1
     assert refreshed.history[-1].event_type == "resubmitted"
+
     reloaded = PlannerProposalStore(state_path=state_path)
     assert reloaded.lookup_manager_review_for_draft(draft_id) == refreshed
+    assert reloaded.lookup_portal_draft(draft_id).answers["traveler_name"] == _CORRECTED_TRAVELER
     restarted = TestClient(create_app(reloaded))
-    for url in ["/portal/manager/reviews", f"/portal/manager/reviews/{first.review_id}"]:
-        response = restarted.get(url, headers=manager)
-        assert response.status_code == 200
-        assert "CHANGED-TRAVELER" in response.text
-        if url.endswith(first.review_id):
-            approval_history = response.text.split("<h3>Approval history</h3>", 1)[1]
-            assert "Correct the traveler name." in approval_history
+    detail = restarted.get(f"/portal/manager/reviews/{requested.review_id}", headers=manager)
+    assert detail.status_code == 200
+    assert _CORRECTED_TRAVELER in detail.text
+    assert "Correct the traveler name." in detail.text.split("<h3>Approval history</h3>", 1)[1]
+    # Once resubmitted, the draft is no longer editable and the link disappears.
+    assert restarted.get(edit_url, headers=traveler).status_code == 409
+    resubmitted_page = restarted.get(f"/portal/review/{draft_id}", headers=reader)
+    assert resubmitted_page.status_code == 200
+    assert edit_url not in resubmitted_page.text
     # Duplicate submission while pending must not add history or replace the snapshot.
-    assert client.post(submit_url, headers=traveler).status_code == 200
-    assert store.lookup_manager_review_for_draft(draft_id) == refreshed
+    assert restarted.post(f"/portal/review/{draft_id}/submit", headers=traveler).status_code == 200
+    assert reloaded.lookup_manager_review_for_draft(draft_id) == refreshed
+
+
+@pytest.mark.parametrize(
+    "caller",
+    ["foreign-subject", "foreign-namespace", "missing-auth", "handoff-cookie", "view-only"],
+)
+def test_draft_correction_denies_non_owner_without_mutation(
+    monkeypatch, tmp_path, caller: str
+) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "denied.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    creator = TestClient(create_app(store))
+    draft_id, _ = _owned_changes_requested_draft(creator, store)
+    # The creator's view-only capability still opens the review page.
+    assert creator.get(f"/portal/review/{draft_id}").status_code == 200
+    before = _correction_state(state_path, draft_id)
+
+    restarted = TestClient(create_app(PlannerProposalStore(state_path=state_path)))
+    headers: dict[str, str] = {}
+    if caller == "foreign-subject":
+        headers = _bootstrap_auth_header(subject="intruder", permissions=(Permission.CREATE,))
+    elif caller == "foreign-namespace":
+        # Same subject string, but verified by a different identity provider.
+        monkeypatch.setenv("TPP_OIDC_PROVIDER", "okta")
+        headers = _bootstrap_auth_header(
+            subject="traveler", permissions=(Permission.CREATE,), provider="okta"
+        )
+    elif caller == "handoff-cookie":
+        # The view-only capability issued at draft creation never grants write authority.
+        restarted.cookies = creator.cookies
+    elif caller == "view-only":
+        headers = _bootstrap_auth_header(subject="traveler", permissions=(Permission.VIEW,))
+    edit_url = f"/portal/review/{draft_id}/edit"
+    form = restarted.get(edit_url, headers=headers)
+    response = restarted.post(
+        edit_url,
+        headers=headers,
+        data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+        follow_redirects=False,
+    )
+
+    assert form.status_code in {401, 403, 404}
+    assert response.status_code in {401, 403, 404}
+    assert _CORRECTED_TRAVELER not in response.text
+    assert _correction_state(state_path, draft_id) == before
+
+
+def test_draft_correction_denies_legacy_ownerless_draft(monkeypatch, tmp_path) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "legacy.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    manager = _bootstrap_auth_header(
+        subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
+    )
+    draft_id, _ = _create_portal_draft(client)  # Unauthenticated: ownership is unknown.
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=traveler).status_code == 200
+    review = store.lookup_manager_review_for_draft(draft_id)
+    assert review is not None
+    client.post(
+        f"/portal/manager/reviews/{review.review_id}/decision",
+        headers=manager,
+        data={"action": "request_changes", "rationale": "Fix it."},
+    )
+    before = _correction_state(state_path, draft_id)
+    assert before[0].owner is None
+    assert before[1].status is http_service.ReviewStatus.CHANGES_REQUESTED
+
+    restarted = TestClient(create_app(PlannerProposalStore(state_path=state_path)))
+    edit_url = f"/portal/review/{draft_id}/edit"
+    assert restarted.get(edit_url, headers=traveler).status_code == 403
+    response = restarted.post(
+        edit_url,
+        headers=traveler,
+        data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+    )
+    assert response.status_code == 403
+    # The first editor is never promoted to owner of a legacy draft.
+    assert _correction_state(state_path, draft_id) == before
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        http_service.ReviewStatus.PENDING_MANAGER_REVIEW,
+        http_service.ReviewStatus.APPROVED,
+        http_service.ReviewStatus.REJECTED,
+        None,
+    ],
+)
+def test_draft_correction_rejects_review_state_without_mutation(
+    monkeypatch, tmp_path, status
+) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "state.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    response = client.post(
+        "/portal/draft", headers=traveler, data=_portal_form_payload(), follow_redirects=False
+    )
+    draft_id = response.headers["location"].rsplit("/", 1)[-1]
+    if status is not None:
+        _seed_manager_review(store, draft_id=draft_id, status=status)
+        store._persist_state()
+    before = _correction_state(state_path, draft_id)
+    edit_url = f"/portal/review/{draft_id}/edit"
+
+    assert client.get(edit_url, headers=traveler).status_code == 409
+    response = client.post(
+        edit_url,
+        headers=traveler,
+        data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+    )
+
+    assert response.status_code == 409
+    assert _correction_state(state_path, draft_id) == before
+
+
+def test_draft_correction_rejects_receipt_bound_snapshot(monkeypatch, tmp_path) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "receipt.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    binding = http_service.PortalReceiptBinding(
+        owner_mode="bootstrap-token",
+        owner_provider="google",
+        owner_subject="traveler",
+        owner_namespace="google",
+        handoff_id="handoff-1",
+        snapshot_version="v1",
+        snapshot_sha256="0" * 64,
+        prepared_at=datetime.now(UTC),
+    )
+    draft_id = store.save_portal_draft(_portal_form_payload(), receipt_binding=binding).draft_id
+    _seed_manager_review(
+        store, draft_id=draft_id, status=http_service.ReviewStatus.CHANGES_REQUESTED
+    )
+    store._persist_state()
+    before = _correction_state(state_path, draft_id)
+    client = TestClient(create_app(PlannerProposalStore(state_path=state_path)))
+    traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    edit_url = f"/portal/review/{draft_id}/edit"
+
+    assert client.get(edit_url, headers=traveler).status_code == 409
+    response = client.post(
+        edit_url,
+        headers=traveler,
+        data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+    )
+
+    assert response.status_code == 409
+    assert "immutable" in response.text
+    assert _correction_state(state_path, draft_id) == before
+
+
+def test_draft_correction_rechecks_state_after_intervening_decision(monkeypatch, tmp_path) -> None:
+    """A decision recorded by a peer after the form loaded is never overwritten."""
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "race.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    draft_id, requested = _owned_changes_requested_draft(client, store)
+    edit_url = f"/portal/review/{draft_id}/edit"
+    assert client.get(edit_url, headers=traveler).status_code == 200
+
+    peer = PlannerProposalStore(state_path=state_path)
+    peer.apply_manager_review_action(
+        requested.review_id,
+        action=http_service.ReviewAction.APPROVE,
+        actor_id="manager",
+        rationale="Approved as submitted.",
+    )
+    before = _correction_state(state_path, draft_id)
+    response = client.post(
+        edit_url,
+        headers=traveler,
+        data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+    )
+
+    assert response.status_code == 409
+    assert _correction_state(state_path, draft_id) == before
+    assert before[1].status is http_service.ReviewStatus.APPROVED
 
 
 @pytest.mark.parametrize("status", list(http_service.ReviewStatus))
@@ -4914,7 +5174,9 @@ def test_manager_decision_http_process_restart(
         assert evaluation["outcome"] == (
             "exception_required"
             if with_exception
-            else "non_compliant" if action == "reject" else evaluation_before["outcome"]
+            else "non_compliant"
+            if action == "reject"
+            else evaluation_before["outcome"]
         )
         assert evaluation["exception_requirements"] == evaluation_before["exception_requirements"]
         assert evaluation["policy_result"] == evaluation_before["policy_result"]
@@ -5018,9 +5280,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
         and re.search(r"\.\[[^\]]*\borchestration\b[^\]]*\]", step["run"]) is not None
         for step in orchestration_steps
     )
-    assert (
-        installs_orchestration_extra
-    ), "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
+    assert installs_orchestration_extra, (
+        "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
+    )
 
     lines = issues_txt_path.read_text(encoding="utf-8").splitlines()
     orchestration_task_window = "\n".join(lines[111:114])
@@ -5047,9 +5309,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
     ]
     assert len(orchestration_checkbox_lines) >= 2
     for line in orchestration_checkbox_lines:
-        assert line.startswith(
-            "- [x] "
-        ), f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
+        assert line.startswith("- [x] "), (
+            f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
+        )
         assert "(needs-human)" not in line
         assert ".github/workflows/ci.yml:62-88" in line
 

@@ -32,6 +32,8 @@ and are omitted here.
 | `GET /portal/expenses/{draft_id}/artifacts/{artifact_name}` | `export` |
 | `GET /portal/review/{draft_id}` | `view` |
 | `POST /portal/review/{draft_id}/submit` | `create` |
+| `GET /portal/review/{draft_id}/edit` | `create` |
+| `POST /portal/review/{draft_id}/edit` | `create` |
 | `POST /portal/review/{draft_id}/exceptions` | `create` |
 | `GET /portal/review/{draft_id}/artifacts/{artifact_name}` | `view` |
 | `GET /portal/manager/reviews` | `view` |
@@ -53,6 +55,12 @@ Bearer checks use those permissions. `GET /portal/review/{draft_id}` and
 handoff view capability described under Trip-planner handoff capability.
 `unauthenticated` rows do not require a bearer token. `handoff` rows require
 the signed handoff cookie or token instead of a role permission.
+
+`POST /portal/draft` stays `unauthenticated`, but when a bearer token is sent it
+must carry `create`, and an individual (bootstrap or OIDC) identity is stored as
+the draft owner. The two `/edit` correction routes accept only that owner's
+bearer token; the handoff view capability never authorizes them, and drafts
+without a recorded owner cannot be edited.
 
 ## Planned / not implemented
 
