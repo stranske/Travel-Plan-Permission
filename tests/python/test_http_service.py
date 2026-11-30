@@ -36,6 +36,10 @@ from travel_plan_permission.http_service import (
 from travel_plan_permission.models import ExceptionApprovalLevel, ExceptionStatus
 from travel_plan_permission.planner_auth import mint_bootstrap_token
 from travel_plan_permission.policy_api import PlannerProposalOperationResponse
+from travel_plan_permission.review_workflow import (
+    apply_review_action,
+    refresh_changes_requested_review,
+)
 from travel_plan_permission.security import (
     API_ENDPOINT_PERMISSIONS,
     EXCEPTION_TIER_ENTITLEMENT_ENV_VAR,
@@ -4549,7 +4553,7 @@ def test_refresh_changes_requested_review_preserves_identity() -> None:
         review_id="rev-resubmit",
         status=http_service.ReviewStatus.PENDING_MANAGER_REVIEW,
     )
-    requested = http_service.apply_review_action(
+    requested = apply_review_action(
         review,
         action=http_service.ReviewAction.REQUEST_CHANGES,
         actor_id="manager",
@@ -4559,7 +4563,7 @@ def test_refresh_changes_requested_review_preserves_identity() -> None:
     snapshot = requested.policy_snapshot.model_copy(deep=True)
     snapshot.versioning.policy_version = "post-correction"
     result = requested.policy_result.model_copy(update={"policy_version": "post-correction"})
-    refreshed = http_service.refresh_changes_requested_review(
+    refreshed = refresh_changes_requested_review(
         requested,
         draft_id=requested.draft_id,
         trip_plan=corrected_plan,
