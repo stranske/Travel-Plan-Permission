@@ -152,7 +152,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.15"
+          python-version: "3.14"
           cache: "pip"
 
       - name: Install dependencies with orchestration extra
@@ -236,7 +236,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.15"
+          python-version: "3.14"
           cache: "pip"
 
       - name: Install Travel-Plan-Permission dev extras
@@ -299,7 +299,9 @@ jobs:
         env:
           TRIP_PLANNER_REPO: ${{ github.workspace }}/trip-planner
         run: |
-          tpp-cross-repo-smoke --receipt-output "${{ github.workspace }}/_runtime/approved-receipt.json"
+          tpp-cross-repo-smoke \
+            --receipt-output "${{ github.workspace }}/_runtime/approved-receipt.json" \
+            --consumer-state-output "${{ github.workspace }}/_runtime/consumer-state.json"
 
       - name: Restart planner service and re-read the approved receipt
         working-directory: travel-plan-permission
@@ -330,6 +332,16 @@ jobs:
             exit 1
           fi
           tpp-cross-repo-smoke --verify-receipt "${{ github.workspace }}/_runtime/approved-receipt.json"
+
+      - name: Repeat trip-planner consumer readback after restart
+        working-directory: travel-plan-permission
+        env:
+          TRIP_PLANNER_REPO: ${{ github.workspace }}/trip-planner
+        run: |
+          # Read-only: the pinned consumer adapter re-reads its retained binding/receipt from
+          # the restarted service and never recreates the handoff or the approval.
+          echo "Consumer SHA (git): $(git -C "${TRIP_PLANNER_REPO}" rev-parse HEAD)"
+          tpp-cross-repo-smoke --verify-consumer-state "${{ github.workspace }}/_runtime/consumer-state.json"
 
 
       - name: Run tpp-planner-smoke
