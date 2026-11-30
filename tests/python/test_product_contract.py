@@ -85,6 +85,26 @@ def _assert_product_contract(text: str) -> None:
         assert (
             f"`tests/python/test_http_service.py::{test_name}`" in expense[3]
         ), f"PP9 must name its runtime evidence: {test_name}"
+    correction = next(cells for cells in rows if cells[0] == "PP6")
+    for route in (
+        "POST /portal/draft",
+        "GET /portal/review/{draft_id}/edit",
+        "POST /portal/review/{draft_id}/edit",
+    ):
+        assert f"`{route}`" in correction[2], f"PP6 must name the correction route: {route}"
+    assert (
+        "ownerless legacy draft" in correction[3]
+    ), "PP6 must vary ownerless legacy drafts in its probe"
+    assert (
+        "receipt-bound snapshot" in correction[3]
+    ), "PP6 must vary receipt-bound drafts in its probe"
+    assert (
+        "`tests/python/test_http_service.py::test_owned_draft_correction_resubmits_same_review`"
+        in correction[3]
+    ), "PP6 must name its primary lifecycle evidence"
+    assert (
+        'pytest tests/python/test_http_service.py -k "draft_correction" -q' in correction[3]
+    ), "PP6 must name its focused regression command"
 
 
 def test_product_contract_lists_pp1_through_pp9_with_current_statuses() -> None:
@@ -152,6 +172,26 @@ def test_product_contract_rejects_duplicate_expense_row() -> None:
     broken = text.replace(row, row + row, 1)
 
     with pytest.raises(AssertionError, match="Core functions must list PP1 through PP9"):
+        _assert_product_contract(broken)
+
+
+@pytest.mark.parametrize(
+    "required_content",
+    [
+        "GET /portal/review/{draft_id}/edit",
+        "POST /portal/review/{draft_id}/edit",
+        "ownerless legacy draft",
+        "receipt-bound snapshot",
+        'pytest tests/python/test_http_service.py -k "draft_correction" -q',
+        "tests/python/test_http_service.py::test_owned_draft_correction_resubmits_same_review",
+    ],
+)
+def test_product_contract_rejects_missing_pp6_content(required_content: str) -> None:
+    text = CONTRACT.read_text(encoding="utf-8")
+    row = next(line for line in text.splitlines() if line.startswith("| PP6 |"))
+    broken = text.replace(row, row.replace(required_content, ""), 1)
+
+    with pytest.raises(AssertionError, match="PP6 must"):
         _assert_product_contract(broken)
 
 
