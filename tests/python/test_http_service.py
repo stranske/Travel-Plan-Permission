@@ -4881,6 +4881,62 @@ def test_create_manager_review_rolls_back_refresh_on_persistence_failure(
     )
 
 
+def test_create_manager_review_commit_survives_failed_readback(monkeypatch, tmp_path) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "review-readback.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    draft_id, requested = _owned_changes_requested_draft(client, store)
+    edit = client.post(
+        f"/portal/review/{draft_id}/edit",
+        headers=traveler,
+        data={**_portal_form_payload(), "traveler_name": _CORRECTED_TRAVELER},
+        follow_redirects=False,
+    )
+    assert edit.status_code == 303
+    draft = store.lookup_portal_draft(draft_id)
+    assert draft is not None and store.store is not None
+    review = http_service.portal_review_state_for_persisted_draft(
+        draft,
+        store,
+        required_fields=http_service._PORTAL_REQUIRED_FIELDS,
+        canonical_payload_builder=http_service._canonical_payload_from_answers,
+    )
+    before_audit = list(store.security.audit_log.events)
+    original_save = store.store.save_snapshot
+    original_load = store.store.load_snapshot
+    saved = False
+
+    def save_snapshot(snapshot, *, replace: bool = False) -> None:
+        nonlocal saved
+        original_save(snapshot, replace=replace)
+        saved = True
+
+    def load_snapshot():
+        if saved:
+            raise RuntimeError("readback unavailable after commit")
+        return original_load()
+
+    monkeypatch.setattr(store.store, "save_snapshot", save_snapshot)
+    monkeypatch.setattr(store.store, "load_snapshot", load_snapshot)
+    refreshed = store.create_manager_review(review)
+
+    assert saved
+    assert refreshed.review_id == requested.review_id
+    assert refreshed.status is http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+    assert refreshed.trip_plan.traveler_name == _CORRECTED_TRAVELER
+    assert store.manager_reviews.lookup_by_draft(draft_id) == refreshed
+    *prior_events, submitted = store.security.audit_log.events
+    assert prior_events == before_audit
+    assert submitted.outcome == "submitted_for_manager_review"
+    assert submitted.subject == refreshed.review_id
+
+    reloaded = PlannerProposalStore(state_path=state_path)
+    assert reloaded.lookup_manager_review_for_draft(draft_id) == refreshed
+    assert reloaded.security.audit_log.events == [*before_audit, submitted]
+
+
 def test_cache_review_artifacts_discards_stale_answer_snapshot(tmp_path) -> None:
     state_path = tmp_path / "stale-cache.sqlite3"
     store = PlannerProposalStore(state_path=state_path)
