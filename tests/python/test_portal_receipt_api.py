@@ -1124,7 +1124,9 @@ def test_receipt_bound_draft_rejects_in_place_correction_even_after_request_chan
 
         before_state = reloaded._serialize_state()
         before_persisted = reloaded.store.load_snapshot()
-        before_receipt = lookup(restarted).json()
+        before_lookup = lookup(restarted)
+        assert before_lookup.status_code == 200
+        before_receipt = before_lookup.json()
 
         edited_payload = {**_portal_form_payload(), "traveler_name": "MUTATED-RECEIPT"}
         assert restarted.get(edit_url, headers=auth()).status_code == 409
@@ -1135,7 +1137,9 @@ def test_receipt_bound_draft_rejects_in_place_correction_even_after_request_chan
             == 404
         )
 
-        after_receipt = lookup(restarted).json()
+        after_lookup = lookup(restarted)
+        assert after_lookup.status_code == 200
+        after_receipt = after_lookup.json()
         assert {k: v for k, v in after_receipt.items() if k != "observed_at"} == {
             k: v for k, v in before_receipt.items() if k != "observed_at"
         }
