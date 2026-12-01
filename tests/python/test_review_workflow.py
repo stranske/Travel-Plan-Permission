@@ -67,7 +67,7 @@ def test_resubmit_review_preserves_identity_rationale_and_approval_history() -> 
     store.manager_reviews.reviews_by_id[review.review_id] = changes_requested
 
     corrected_plan = changes_requested.trip_plan.model_copy(
-        update={"traveler_name": "CHANGED-TRAVELER"}
+        update={"traveler_name": "CHANGED-TRAVELER", "approval_history": ()}
     )
     snapshot = get_policy_snapshot(corrected_plan)
     result = check_trip_plan(corrected_plan)
