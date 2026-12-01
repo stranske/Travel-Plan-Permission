@@ -216,9 +216,9 @@ def test_retries_snapshot_conflicts_and_same_trip_new_snapshot(app_client):
     assert first["snapshot_sha256"] == retry["snapshot_sha256"]
     changed = payload()
     changed["answers"]["notes"] = "Changed after preparation"
-    assert (
-        client.post(BASE, json=changed, headers=auth()).status_code == 409
-    ), "changed snapshot must conflict"
+    assert client.post(BASE, json=changed, headers=auth()).status_code == 409, (
+        "changed snapshot must conflict"
+    )
     assert (
         client.post(BASE, json=payload(snapshot_version="trip-v8"), headers=auth()).status_code
         == 409
@@ -882,9 +882,9 @@ def test_exception_decision_rejects_foreign_namespace(
             )
         # Inspect raw state; listing exceptions would itself apply overdue escalation.
         after = store.exception_requests_by_draft_id[draft_id][0]
-        assert (
-            denied.status_code == 404
-        ), f"foreign {namespace}: HTTP {denied.status_code}, exception {after.status.value}"
+        assert denied.status_code == 404, (
+            f"foreign {namespace}: HTTP {denied.status_code}, exception {after.status.value}"
+        )
         assert denied.json() == {"detail": "Exception request not found."}
         for call in downstream.values():
             call.assert_not_called()
@@ -1092,5 +1092,59 @@ def test_generic_snapshot_cache_cannot_replace_portal_authority(
     reloaded = PlannerProposalStore(state_path=tmp_path / "receipts.sqlite3")
     try:
         assert_authoritative(_receipt_client(reloaded), reloaded)
+    finally:
+        reloaded.close()
+
+
+def test_receipt_bound_draft_rejects_in_place_correction_even_after_request_changes(
+    app_client, tmp_path
+):
+    """Receipt-bound snapshots remain immutable; corrections require a new handoff snapshot."""
+    client, store = app_client
+    prepared = prepare(client)
+    draft_id = prepared["draft_id"]
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=auth()).status_code == 200
+    pending = lookup(client).json()
+    decision = client.post(
+        f"/portal/manager/reviews/{pending['review_id']}/decision",
+        headers=auth("manager", (Permission.APPROVE,)),
+        data={"action": "request_changes", "rationale": "Prepare a new snapshot."},
+        follow_redirects=False,
+    )
+    assert decision.status_code == 303
+
+    store.close()
+    reloaded = PlannerProposalStore(state_path=tmp_path / "receipts.sqlite3")
+    try:
+        restarted = _receipt_client(reloaded)
+        edit_url = f"/portal/draft/{draft_id}/edit"
+        review_page = restarted.get(f"/portal/review/{draft_id}", headers=auth())
+        assert review_page.status_code == 200
+        assert edit_url not in review_page.text
+
+        before_state = reloaded._serialize_state()
+        before_persisted = reloaded.store.load_snapshot()
+        before_lookup = lookup(restarted)
+        assert before_lookup.status_code == 200
+        before_receipt = before_lookup.json()
+        assert before_receipt["decision"] == "changes_requested"
+
+        edited_payload = {**_portal_form_payload(), "traveler_name": "MUTATED-RECEIPT"}
+        assert restarted.get(edit_url, headers=auth()).status_code == 409
+        assert restarted.post(edit_url, headers=auth(), data=edited_payload).status_code == 409
+        assert restarted.get(edit_url, headers=auth("traveler-b")).status_code == 404
+        assert (
+            restarted.post(edit_url, headers=auth("traveler-b"), data=edited_payload).status_code
+            == 404
+        )
+
+        after_lookup = lookup(restarted)
+        assert after_lookup.status_code == 200
+        after_receipt = after_lookup.json()
+        assert {k: v for k, v in after_receipt.items() if k != "observed_at"} == {
+            k: v for k, v in before_receipt.items() if k != "observed_at"
+        }
+        assert reloaded._serialize_state() == before_state
+        assert reloaded.store.load_snapshot() == before_persisted
     finally:
         reloaded.close()

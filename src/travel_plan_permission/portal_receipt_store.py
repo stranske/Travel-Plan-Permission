@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 from fastapi import HTTPException
@@ -12,14 +13,15 @@ from .models import TripPlan
 from .persistence.operations import (
     serialized_store_operation as _serialized_store_operation,
 )
-from .planner_auth import PlannerAuthContext
+from .planner_auth import PlannerAuthContext, PlannerAuthMode
 from .policy_api import (
     PlannerProposalOperationResponse,
     PlannerProposalSubmissionRequest,
 )
-from .portal_receipts import PortalReceipt, authorize_draft_owner, receipt_for
-from .portal_review import PortalReviewState
-from .review_workflow import ReviewRequest
+from .portal_receipts import PortalReceipt, authorize_draft_owner, owner_matches, receipt_for
+from .portal_review import PortalArtifact, PortalReviewState
+from .review_workflow import ReviewRequest, ReviewStatus
+from .security import AuditEventType, Permission
 
 if TYPE_CHECKING:
     from .http_service import PlannerProposalStore
@@ -64,12 +66,19 @@ class PortalReceiptStoreMixin:
         store = cast("PlannerProposalStore", self)
         draft = store.lookup_execution_draft(execution_id)
         if draft is not None:
-            if draft.receipt_binding is not None:
+            if draft.receipt_binding is not None or draft.owner is not None:
                 if auth_context is None:
-                    raise HTTPException(status_code=404, detail="Portal receipt not found.")
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            "Portal receipt not found."
+                            if draft.receipt_binding is not None
+                            else "Portal draft not found."
+                        ),
+                    )
                 authorize_draft_owner(draft, auth_context)
             if portal_resubmission and draft.receipt_binding is None:
-                return False  # Only the legacy portal can resubmit its mutable drafts.
+                return False  # Only the legacy/ordinary portal can resubmit its mutable drafts.
             prior = store.lookup_submission(execution_id)
             if prior is None or prior.trip_plan != trip_plan or prior.request != request:
                 raise HTTPException(status_code=409, detail="Submitted portal snapshot conflict.")
@@ -181,6 +190,22 @@ class PortalReceiptStoreMixin:
         return receipt_for(draft, store.lookup_manager_review_for_draft(draft.draft_id))
 
     @_serialized_store_operation
+    def cache_draft_artifacts(
+        self, source: PortalDraft, artifacts: dict[str, PortalArtifact]
+    ) -> PortalDraft | None:
+        """Cache artifacts rendered from ``source`` only if its answers are still stored.
+
+        A correction that commits while artifacts render clears the cache; the
+        stale render must not repopulate it.
+        """
+
+        store = cast("PlannerProposalStore", self)
+        current = store.portal_drafts_by_id.get(source.draft_id)
+        if current is None or current.answers != source.answers:
+            return None
+        return store.cache_portal_artifacts(source.draft_id, artifacts)
+
+    @_serialized_store_operation
     def complete_portal_submission(
         self,
         review: PortalReviewState,
@@ -197,13 +222,43 @@ class PortalReceiptStoreMixin:
         draft = store.lookup_portal_draft(review.draft_id)
         if draft is None or review.trip_plan is None:
             raise ValueError("A persisted valid portal draft is required.")
-        if draft.receipt_binding is not None:
+        if draft.receipt_binding is not None or draft.owner is not None:
             if auth_context is None:
-                raise HTTPException(status_code=404, detail="Portal receipt not found.")
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        "Portal receipt not found."
+                        if draft.receipt_binding is not None
+                        else "Portal draft not found."
+                    ),
+                )
             authorize_draft_owner(draft, auth_context)
         manager_review = store.lookup_manager_review_for_draft(review.draft_id)
         if draft.receipt_binding and draft.submission_response and manager_review:
             return draft.submission_response, manager_review
+        resubmitting_changes = (
+            manager_review is not None and manager_review.status is ReviewStatus.CHANGES_REQUESTED
+        )
+        if (
+            manager_review is not None
+            and not resubmitting_changes
+            and draft.submission_response is not None
+        ):
+            return draft.submission_response, manager_review
+        if draft.answers != review.answers:
+            # A correction committed after the caller built ``review``; submitting
+            # it would send the manager a plan the stored draft no longer holds.
+            raise HTTPException(
+                status_code=409,
+                detail="Portal draft changed while submitting; review the draft and resubmit.",
+            )
+        if resubmitting_changes and draft.cached_artifacts:
+            draft = replace(
+                draft,
+                cached_artifacts={},
+                updated_at=datetime.now(UTC),
+            )
+            store.portal_drafts_by_id[review.draft_id] = draft
         response = service.submit_proposal(review.trip_plan, submission_request)
         if draft.receipt_binding and response.submission_status in {
             "failed",
@@ -222,3 +277,118 @@ class PortalReceiptStoreMixin:
         )
         store.record_portal_submission(draft.draft_id, response)
         return response, store.create_manager_review(review)
+
+    def _require_editable_portal_draft(
+        self,
+        draft_id: str,
+        *,
+        auth_context: PlannerAuthContext,
+    ) -> tuple[PortalDraft, ReviewRequest]:
+        """Validate identity, ownership, receipt exclusion, and CHANGES_REQUESTED under lock."""
+
+        store = cast("PlannerProposalStore", self)
+        if auth_context.auth_mode == PlannerAuthMode.STATIC_TOKEN:
+            raise HTTPException(
+                status_code=403,
+                detail="An individual traveler identity is required.",
+            )
+        if not auth_context.can(Permission.CREATE):
+            raise HTTPException(
+                status_code=403,
+                detail="Missing required permission 'create'.",
+            )
+        draft = store.lookup_portal_draft(draft_id)
+        if draft is None:
+            raise HTTPException(status_code=404, detail="Portal draft not found.")
+        if draft.receipt_binding is not None:
+            if not owner_matches(draft.receipt_binding, auth_context):
+                raise HTTPException(status_code=404, detail="Portal receipt not found.")
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Receipt-bound drafts are immutable; prepare a new handoff snapshot "
+                    "to apply changes."
+                ),
+            )
+        if draft.owner is None:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Draft ownership could not be verified; create a new draft to apply changes."
+                ),
+            )
+        if not owner_matches(draft.owner, auth_context):
+            raise HTTPException(status_code=404, detail="Portal draft not found.")
+        manager_review = store.lookup_manager_review_for_draft(draft_id)
+        if manager_review is None or manager_review.status is not ReviewStatus.CHANGES_REQUESTED:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Draft corrections are only allowed while a manager review is in "
+                    "changes_requested state."
+                ),
+            )
+        return draft, manager_review
+
+    @_serialized_store_operation
+    def authorize_editable_portal_draft(
+        self,
+        draft_id: str,
+        *,
+        auth_context: PlannerAuthContext,
+    ) -> tuple[PortalDraft, ReviewRequest]:
+        """Read and authorize an editable ordinary draft under the serialized lock."""
+
+        return self._require_editable_portal_draft(draft_id, auth_context=auth_context)
+
+    @_serialized_store_operation
+    def update_portal_draft_for_changes_requested(
+        self,
+        draft_id: str,
+        answers: dict[str, object],
+        *,
+        auth_context: PlannerAuthContext,
+        base_answers: dict[str, object] | None = None,
+    ) -> tuple[PortalDraft, ReviewRequest]:
+        """Atomically validate state and persist corrected answers, invalidating cached artifacts.
+
+        ``answers`` is the complete corrected answer set. When ``base_answers``
+        is given it must equal the stored answers the caller validated against,
+        so a concurrent correction cannot be overwritten with a stale merge.
+        """
+
+        store = cast("PlannerProposalStore", self)
+        draft, manager_review = self._require_editable_portal_draft(
+            draft_id, auth_context=auth_context
+        )
+        if base_answers is not None and draft.answers != base_answers:
+            raise HTTPException(
+                status_code=409,
+                detail="Portal draft changed while editing; reload the draft and retry.",
+            )
+        prior_draft = store.portal_drafts_by_id[draft_id]
+        prior_audit_count = len(store.security.audit_log.events)
+        updated = replace(
+            draft,
+            answers=dict(answers),
+            updated_at=datetime.now(UTC),
+            cached_artifacts={},
+        )
+        store.portal_drafts_by_id[draft_id] = updated
+        store.security.audit_log.record(
+            event_type=AuditEventType.REQUEST,
+            actor=auth_context.subject,
+            subject=draft_id,
+            outcome="draft_corrected",
+            metadata={
+                "surface": "workflow-portal",
+                "review_id": manager_review.review_id,
+            },
+        )
+        try:
+            store._persist_state(refresh=False)
+        except Exception:
+            store.portal_drafts_by_id[draft_id] = prior_draft
+            del store.security.audit_log.events[prior_audit_count:]
+            raise
+        return updated, manager_review

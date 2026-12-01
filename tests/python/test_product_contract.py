@@ -1,3 +1,4 @@
+import ast
 import re
 from itertools import takewhile
 from pathlib import Path
@@ -8,6 +9,7 @@ from fastapi.testclient import TestClient
 from travel_plan_permission.http_service import PlannerProposalStore, create_app
 
 CONTRACT = Path(__file__).resolve().parents[2] / "docs" / "PRODUCT_CONTRACT.md"
+HTTP_SERVICE_TESTS = Path(__file__).resolve().parent / "test_http_service.py"
 
 
 def _leading_whitespace(line: str) -> str:
@@ -52,12 +54,40 @@ def _assert_product_contract(text: str) -> None:
         "PP3": "WORKS",
         "PP4": "WORKS",
         "PP5": "WORKS",
-        "PP6": "PARTIAL",
+        "PP6": "WORKS",
         "PP7": "WORKS",
         "PP8": "WORKS",
         "PP9": "WORKS",
     }
     assert "`GET /portal/admin`" in rows[3][2]
+    correction = rows[5]
+    for route in (
+        "POST /portal/draft",
+        "GET /portal/draft/{draft_id}/edit",
+        "POST /portal/draft/{draft_id}/edit",
+        "POST /portal/review/{draft_id}/submit",
+    ):
+        assert f"`{route}`" in correction[2], f"PP6 must name the correction route: {route}"
+    assert "legacy ownerless" in correction[1].casefold()
+    assert "immutable receipt" in correction[1].casefold()
+    assert (
+        'pytest tests/python/test_http_service.py -k "draft_correction or test_manager_review_resubmit_refreshes_trip_plan"'
+        in correction[3]
+    ), "PP6 must name the focused supported-runtime HTTP regression command"
+    assert (
+        "`tests/python/test_http_service.py::test_manager_review_resubmit_refreshes_trip_plan`"
+        in correction[3]
+    ), "PP6 must name the HTTP correction lifecycle test"
+    assert (
+        "`tests/python/test_portal_receipt_api.py::test_receipt_bound_draft_rejects_in_place_correction_even_after_request_changes`"
+        in correction[3]
+    ), "PP6 must name the receipt-bound immutability test"
+    assert (
+        "without direct `portal_drafts_by_id` mutation" in correction[3]
+    ), "PP6 must document that lifecycle coverage avoids direct store injection"
+    gaps = text.split("## Known gaps at draft time", 1)[1]
+    assert "legacy ownerless" in gaps.casefold()
+    assert "immutable receipt-bound" in gaps.casefold()
     assert "`GET /api/planner/policy-snapshot`" in rows[7][2]
     expense = rows[8]
     for route in (
@@ -91,12 +121,39 @@ def test_product_contract_lists_pp1_through_pp9_with_current_statuses() -> None:
     _assert_product_contract(CONTRACT.read_text(encoding="utf-8"))
 
 
+def test_pp6_lifecycle_test_avoids_direct_portal_draft_store_mutation() -> None:
+    """Acceptance: correction lifecycle coverage must exercise HTTP routes, not store injection."""
+    module = ast.parse(HTTP_SERVICE_TESTS.read_text(encoding="utf-8"))
+    lifecycle = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "test_manager_review_resubmit_refreshes_trip_plan"
+    )
+    forbidden_assign_targets = [
+        node
+        for node in ast.walk(lifecycle)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Attribute)
+            and target.value.attr == "portal_drafts_by_id"
+            for target in node.targets
+        )
+    ]
+    assert not forbidden_assign_targets
+    source = HTTP_SERVICE_TESTS.read_text(encoding="utf-8")
+    lifecycle_source = ast.get_source_segment(source, lifecycle) or ""
+    assert "edit_url" in lifecycle_source
+    assert "client.post" in lifecycle_source and "edit_url" in lifecycle_source
+
+
 @pytest.mark.parametrize("function_id", [f"PP{number}" for number in range(1, 10)])
 def test_product_contract_rejects_changed_status(function_id: str) -> None:
     text = CONTRACT.read_text(encoding="utf-8")
     row = next(line for line in text.splitlines() if line.startswith(f"| {function_id} |"))
     cells = row.rsplit("|", 2)
-    cells[1] = " WORKS " if function_id == "PP6" else " PARTIAL "
+    cells[1] = " PARTIAL "
     broken = text.replace(row, "|".join(cells), 1)
 
     with pytest.raises(AssertionError):

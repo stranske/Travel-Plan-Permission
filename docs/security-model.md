@@ -23,6 +23,8 @@ and are omitted here.
 | `GET /portal/demo` | `unauthenticated` |
 | `GET /portal/draft/new` | `unauthenticated` |
 | `POST /portal/draft` | `unauthenticated` |
+| `GET /portal/draft/{draft_id}/edit` | `create` |
+| `POST /portal/draft/{draft_id}/edit` | `create` |
 | `POST /portal/handoff` | `unauthenticated` |
 | `POST /portal/handoff/draft` | `handoff` |
 | `POST /portal/handoff/receipt` | `handoff` |
@@ -51,6 +53,9 @@ and are omitted here.
 Bearer checks use those permissions. `GET /portal/review/{draft_id}` and
 `GET /portal/review/{draft_id}/artifacts/{artifact_name}` also accept the draft
 handoff view capability described under Trip-planner handoff capability.
+`POST /portal/draft` remains usable without authentication for unowned direct
+drafts, or accepts an individual bearer token with `create` permission to record
+verified ownership required by `GET`/`POST /portal/draft/{draft_id}/edit`.
 `unauthenticated` rows do not require a bearer token. `handoff` rows require
 the signed handoff cookie or token instead of a role permission.
 

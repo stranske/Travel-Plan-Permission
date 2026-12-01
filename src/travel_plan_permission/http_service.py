@@ -51,6 +51,7 @@ from .http_contract_models import (
     PlannerRuntimeConfig,
     PlannerRuntimeConfigError,
     PortalDraft,
+    PortalDraftOwner,
     PortalReceiptBinding,
     RoleView,
     StoredProposal,
@@ -99,6 +100,7 @@ from .policy_api import (
 from .policy_api import (
     submit_proposal as submit_proposal,
 )
+from .portal_draft_correction import register_portal_draft_edit_routes
 from .portal_handoff import (
     HANDOFF_COOKIE_MAX_AGE_SECONDS,
     HANDOFF_COOKIE_NAME,
@@ -111,6 +113,8 @@ from .portal_handoff import (
 from .portal_receipt_store import PortalReceiptStoreMixin
 from .portal_receipts import (
     authorize_draft_owner,
+    can_edit_portal_draft,
+    draft_owner_for,
     register_portal_receipt_routes,
     register_portal_submission_route,
     review_visible,
@@ -642,6 +646,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         answers: dict[str, object],
         *,
         receipt_binding: PortalReceiptBinding | None = None,
+        owner: PortalDraftOwner | None = None,
     ) -> PortalDraft:
         """Persist portal answers so a review route can be revisited."""
 
@@ -664,11 +669,16 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             answers=dict(answers),
             updated_at=datetime.now(UTC),
             receipt_binding=receipt_binding,
+            owner=owner,
         )
         self.portal_drafts_by_id[draft.draft_id] = draft
         self.security.audit_log.record(
             event_type=AuditEventType.REQUEST,
-            actor=str(answers.get("traveler_name") or "portal-traveler"),
+            actor=(
+                owner.owner_subject
+                if owner is not None
+                else str(answers.get("traveler_name") or "portal-traveler")
+            ),
             subject=draft.draft_id,
             outcome="draft_saved",
             metadata={"surface": "workflow-portal"},
@@ -726,6 +736,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         return PortalDraft(
             draft_id=draft.draft_id,
             receipt_binding=draft.receipt_binding,
+            owner=draft.owner,
             answers=dict(draft.answers),
             updated_at=draft.updated_at,
             cached_artifacts=dict(draft.cached_artifacts),
@@ -1552,6 +1563,8 @@ def _portal_template_context(
     error_message: str | None = None,
     form_action: str = "/portal/draft",
     handoff_active: bool = False,
+    can_edit_draft: bool = False,
+    editing_draft: bool = False,
 ) -> dict[str, object]:
     answers = review.answers if review is not None else {}
     viewer_permissions = (
@@ -1585,6 +1598,8 @@ def _portal_template_context(
         "error_message": error_message,
         "form_action": form_action,
         "handoff_active": handoff_active,
+        "can_edit_draft": can_edit_draft,
+        "editing_draft": editing_draft,
         "viewer": auth_context,
         "viewer_permissions": viewer_permissions,
         "viewer_can_view": (
@@ -1797,7 +1812,18 @@ def register_portal_routes(
         return response
 
     @app.post("/portal/draft")
-    async def portal_draft_review(request: Request) -> Response:
+    async def portal_draft_review(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> Response:
+        owner: PortalDraftOwner | None = None
+        if authorization is not None:
+            auth_context = _authorize_request(
+                authorization,
+                required_permission=Permission.CREATE,
+                route=_route_identifier(request),
+            )
+            owner = draft_owner_for(auth_context)
         answers = _portal_answers_from_encoded_body(await request.body())
         review = portal_validation_state(
             answers,
@@ -1811,34 +1837,37 @@ def register_portal_routes(
                 context=_portal_template_context(request, review, exceptions=[]),
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        # Resolve signing configuration before persistence: every saved direct draft
-        # must be reachable by its creator through the existing view-only capability.
+        # Resolve signing configuration before persistence for unauthenticated direct drafts
+        # so their creator can still reach the review page through the view-only capability.
+        secret: str | None = None
         try:
             secret = resolve_handoff_signing_secret()
         except ValueError:
-            context = _portal_template_context(request, review)
-            context["session_error"] = (
-                "Review sessions are temporarily unavailable. Your draft has not been saved. "
-                "Your details are still in this form; try saving again shortly."
-            )
-            return _TEMPLATES.TemplateResponse(
-                request=request,
-                name="draft_entry.html",
-                context=context,
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
-        draft = proposal_store.save_portal_draft(answers)
+            if owner is None:
+                context = _portal_template_context(request, review)
+                context["session_error"] = (
+                    "Review sessions are temporarily unavailable. Your draft has not been saved. "
+                    "Your details are still in this form; try saving again shortly."
+                )
+                return _TEMPLATES.TemplateResponse(
+                    request=request,
+                    name="draft_entry.html",
+                    context=context,
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+        draft = proposal_store.save_portal_draft(answers, owner=owner)
         if review.artifacts:
             proposal_store.cache_portal_artifacts(draft.draft_id, review.artifacts)
         response = RedirectResponse(
             url=request.url_for("portal_review_detail", draft_id=draft.draft_id),
             status_code=status.HTTP_303_SEE_OTHER,
         )
-        _set_handoff_cookie(
-            response,
-            request,
-            issue_handoff_token(draft.draft_id, secret=secret),
-        )
+        if secret is not None:
+            _set_handoff_cookie(
+                response,
+                request,
+                issue_handoff_token(draft.draft_id, secret=secret),
+            )
         return response
 
     @app.post("/portal/expenses/review")
@@ -1911,7 +1940,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
             canonical_payload_builder=_canonical_payload_from_answers,
         )
         if review.artifacts and not draft.cached_artifacts:
-            proposal_store.cache_portal_artifacts(draft.draft_id, review.artifacts)
+            proposal_store.cache_draft_artifacts(draft, review.artifacts)
         return _TEMPLATES.TemplateResponse(
             request=request,
             name="review_summary.html",
@@ -1920,6 +1949,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
                 review,
                 auth_context=auth_context,
                 exceptions=proposal_store.list_exception_requests(draft_id),
+                can_edit_draft=can_edit_portal_draft(draft, review.manager_review, auth_context),
             ),
         )
 
@@ -1996,7 +2026,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
             canonical_payload_builder=_canonical_payload_from_answers,
         )
         if review.artifacts and not draft.cached_artifacts:
-            proposal_store.cache_portal_artifacts(draft.draft_id, review.artifacts)
+            proposal_store.cache_draft_artifacts(draft, review.artifacts)
         try:
             parsed_amount = Decimal(amount_text) if amount_text else None
         except InvalidOperation:
@@ -2283,7 +2313,7 @@ def register_artifact_routes(app: FastAPI, proposal_store: PlannerProposalStore)
         if not artifacts:
             artifacts = review.artifacts
             if artifacts:
-                proposal_store.cache_portal_artifacts(draft.draft_id, artifacts)
+                proposal_store.cache_draft_artifacts(draft, artifacts)
         artifact = artifacts.get(artifact_name)
         if artifact is None:
             raise HTTPException(
@@ -2383,6 +2413,7 @@ def create_app(
 
     register_portal_routes(app, proposal_store, demo_mode=demo_mode)
     register_review_routes(app, proposal_store)
+    register_portal_draft_edit_routes(app, proposal_store)
     register_portal_submission_route(app, proposal_store)
     register_manager_routes(app, proposal_store)
     register_admin_routes(app, proposal_store)

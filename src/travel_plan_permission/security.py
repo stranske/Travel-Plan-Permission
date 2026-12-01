@@ -101,6 +101,8 @@ API_ENDPOINT_PERMISSIONS: dict[str, Permission] = {
     "GET /api/planner/portal-handoffs/{handoff_id}": Permission.VIEW,
     "POST /api/planner/portal-handoffs/{handoff_id}/browser-session": Permission.VIEW,
     "POST /portal/expenses/review": Permission.CREATE,
+    "GET /portal/draft/{draft_id}/edit": Permission.CREATE,
+    "POST /portal/draft/{draft_id}/edit": Permission.CREATE,
     "GET /portal/review/{draft_id}": Permission.VIEW,
     "POST /portal/review/{draft_id}/submit": Permission.CREATE,
     "POST /portal/review/{draft_id}/exceptions": Permission.CREATE,

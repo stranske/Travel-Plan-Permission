@@ -7,14 +7,19 @@
     <section class="panel">
       <div class="intro">
         <h1>
-          {% if handoff_active %}
+          {% if editing_draft %}
+            Correct this travel request draft.
+          {% elif handoff_active %}
             Complete the organization details for this planned business trip.
           {% else %}
             Draft a travel request through the real service runtime.
           {% endif %}
         </h1>
         <p>
-          {% if handoff_active %}
+          {% if editing_draft %}
+            Update the requested fields, return to the review summary to verify the refreshed
+            posture and artifacts, and resubmit while keeping the same manager review.
+          {% elif handoff_active %}
             Trip-planner supplied the trip details it knows. Complete the remaining workplace
             fields, review the generated workbook, and stop before submission.
           {% else %}
@@ -23,6 +28,13 @@
           {% endif %}
         </p>
       </div>
+
+      {% if editing_draft and review and review.manager_review and review.manager_review.trip_plan.approval_history %}
+        <div class="callout" style="margin-bottom: 18px;">
+          <h2>Requested changes</h2>
+          <p>{{ review.manager_review.trip_plan.approval_history[-1].justification }}</p>
+        </div>
+      {% endif %}
 
       {% if session_error %}
         <div class="callout" role="alert" style="margin-bottom: 18px;">
@@ -34,8 +46,14 @@
       <form method="post" action="{{ form_action }}">
         {% include "_portal_form_fields.html" %}
         <div class="actions">
-          <button class="primary" type="submit">Save draft and review</button>
-          <a class="button secondary" href="/portal">Back to portal home</a>
+          <button class="primary" type="submit">
+            {% if editing_draft %}Save corrections and review{% else %}Save draft and review{% endif %}
+          </button>
+          {% if editing_draft and review and review.draft_id %}
+            <a class="button secondary" href="/portal/review/{{ review.draft_id }}">Back to draft review</a>
+          {% else %}
+            <a class="button secondary" href="/portal">Back to portal home</a>
+          {% endif %}
         </div>
       </form>
     </section>
@@ -49,6 +67,7 @@
             <li><code>POST /portal/handoff</code> accepts a prefilled trip-planner form without placing trip details in the URL.</li>
             <li><code>GET /portal/draft/new</code> renders this entry template.</li>
             <li><code>POST /portal/draft</code> validates before any draft save.</li>
+            <li><code>GET /portal/draft/{draft_id}/edit</code> and <code>POST /portal/draft/{draft_id}/edit</code> correct an owned draft while changes are requested.</li>
             <li><code>GET /portal/review/{draft_id}</code> renders the review summary.</li>
           </ul>
         </div>
