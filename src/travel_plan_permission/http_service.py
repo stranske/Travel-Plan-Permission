@@ -1940,7 +1940,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
             canonical_payload_builder=_canonical_payload_from_answers,
         )
         if review.artifacts and not draft.cached_artifacts:
-            proposal_store.cache_portal_artifacts(draft.draft_id, review.artifacts)
+            proposal_store.cache_draft_artifacts(draft, review.artifacts)
         return _TEMPLATES.TemplateResponse(
             request=request,
             name="review_summary.html",
@@ -2026,7 +2026,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
             canonical_payload_builder=_canonical_payload_from_answers,
         )
         if review.artifacts and not draft.cached_artifacts:
-            proposal_store.cache_portal_artifacts(draft.draft_id, review.artifacts)
+            proposal_store.cache_draft_artifacts(draft, review.artifacts)
         try:
             parsed_amount = Decimal(amount_text) if amount_text else None
         except InvalidOperation:
@@ -2313,7 +2313,7 @@ def register_artifact_routes(app: FastAPI, proposal_store: PlannerProposalStore)
         if not artifacts:
             artifacts = review.artifacts
             if artifacts:
-                proposal_store.cache_portal_artifacts(draft.draft_id, artifacts)
+                proposal_store.cache_draft_artifacts(draft, artifacts)
         artifact = artifacts.get(artifact_name)
         if artifact is None:
             raise HTTPException(

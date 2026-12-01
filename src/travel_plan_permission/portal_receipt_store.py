@@ -19,7 +19,7 @@ from .policy_api import (
     PlannerProposalSubmissionRequest,
 )
 from .portal_receipts import PortalReceipt, authorize_draft_owner, owner_matches, receipt_for
-from .portal_review import PortalReviewState
+from .portal_review import PortalArtifact, PortalReviewState
 from .review_workflow import ReviewRequest, ReviewStatus
 from .security import AuditEventType, Permission
 
@@ -190,6 +190,22 @@ class PortalReceiptStoreMixin:
         return receipt_for(draft, store.lookup_manager_review_for_draft(draft.draft_id))
 
     @_serialized_store_operation
+    def cache_draft_artifacts(
+        self, source: PortalDraft, artifacts: dict[str, PortalArtifact]
+    ) -> PortalDraft | None:
+        """Cache artifacts rendered from ``source`` only if its answers are still stored.
+
+        A correction that commits while artifacts render clears the cache; the
+        stale render must not repopulate it.
+        """
+
+        store = cast("PlannerProposalStore", self)
+        current = store.portal_drafts_by_id.get(source.draft_id)
+        if current is None or current.answers != source.answers:
+            return None
+        return store.cache_portal_artifacts(source.draft_id, artifacts)
+
+    @_serialized_store_operation
     def complete_portal_submission(
         self,
         review: PortalReviewState,
@@ -229,6 +245,13 @@ class PortalReceiptStoreMixin:
             and draft.submission_response is not None
         ):
             return draft.submission_response, manager_review
+        if draft.answers != review.answers:
+            # A correction committed after the caller built ``review``; submitting
+            # it would send the manager a plan the stored draft no longer holds.
+            raise HTTPException(
+                status_code=409,
+                detail="Portal draft changed while submitting; review the draft and resubmit.",
+            )
         if resubmitting_changes and draft.cached_artifacts:
             draft = replace(
                 draft,
@@ -325,13 +348,24 @@ class PortalReceiptStoreMixin:
         answers: dict[str, object],
         *,
         auth_context: PlannerAuthContext,
+        base_answers: dict[str, object] | None = None,
     ) -> tuple[PortalDraft, ReviewRequest]:
-        """Atomically validate state and persist corrected answers, invalidating cached artifacts."""
+        """Atomically validate state and persist corrected answers, invalidating cached artifacts.
+
+        ``answers`` is the complete corrected answer set. When ``base_answers``
+        is given it must equal the stored answers the caller validated against,
+        so a concurrent correction cannot be overwritten with a stale merge.
+        """
 
         store = cast("PlannerProposalStore", self)
         draft, manager_review = self._require_editable_portal_draft(
             draft_id, auth_context=auth_context
         )
+        if base_answers is not None and draft.answers != base_answers:
+            raise HTTPException(
+                status_code=409,
+                detail="Portal draft changed while editing; reload the draft and retry.",
+            )
         prior_draft = store.portal_drafts_by_id[draft_id]
         prior_audit_count = len(store.security.audit_log.events)
         updated = replace(

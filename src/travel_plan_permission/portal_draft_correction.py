@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -85,11 +86,18 @@ def register_portal_draft_edit_routes(app: FastAPI, proposal_store: PlannerPropo
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="An individual traveler identity is required.",
             )
-        proposal_store.authorize_editable_portal_draft(
+        draft, _ = proposal_store.authorize_editable_portal_draft(
             draft_id,
             auth_context=auth_context,
         )
-        answers = service._portal_answers_from_encoded_body(await request.body())
+        body = await request.body()
+        # Fields the form did not post keep their stored values; posted fields,
+        # including ones cleared to blank, replace them.
+        posted_fields = set(parse_qs(body.decode("utf-8"), keep_blank_values=True))
+        answers = {
+            **{name: value for name, value in draft.answers.items() if name not in posted_fields},
+            **service._portal_answers_from_encoded_body(body),
+        }
         review = portal_validation_state(
             answers,
             required_fields=service._PORTAL_REQUIRED_FIELDS,
@@ -127,6 +135,7 @@ def register_portal_draft_edit_routes(app: FastAPI, proposal_store: PlannerPropo
             draft_id,
             answers,
             auth_context=auth_context,
+            base_answers=draft.answers,
         )
         redirect = RedirectResponse(
             url=request.url_for("portal_review_detail", draft_id=draft_id),
