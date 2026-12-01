@@ -34,7 +34,6 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
 from . import audit, demo_seed
-from .canonical import canonical_trip_plan_to_model
 from .exception_authority import authorize_exception_tier
 from .exception_decisions import (
     EscalationPersistenceError,
@@ -126,8 +125,6 @@ from .portal_receipts import (
 from .portal_review import (
     PortalArtifact,
     PortalReviewState,
-    _apply_policy_answers,
-    _review_validation_errors,
     portal_validation_state,
 )
 from .portal_review import (
