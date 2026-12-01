@@ -3859,15 +3859,15 @@ def test_operator_docs_do_not_reference_legacy_portal_requests_paths() -> None:
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
     local_plan = (repo_root / "docs" / "local-testing-plan.md").read_text(encoding="utf-8")
     for label, text in (("README.md", readme), ("docs/local-testing-plan.md", local_plan)):
-        assert "/portal/requests" not in text, (
-            f"{label} still references removed /portal/requests paths"
-        )
-        assert "/portal/draft/new" in text, (
-            f"{label} must document /portal/draft/new for draft creation"
-        )
-        assert "/portal/review/{draft_id}" in text, (
-            f"{label} must document /portal/review/{{draft_id}} for review"
-        )
+        assert (
+            "/portal/requests" not in text
+        ), f"{label} still references removed /portal/requests paths"
+        assert (
+            "/portal/draft/new" in text
+        ), f"{label} must document /portal/draft/new for draft creation"
+        assert (
+            "/portal/review/{draft_id}" in text
+        ), f"{label} must document /portal/review/{{draft_id}} for review"
 
 
 def test_portal_artifacts_raise_runtime_error_without_bundle_mappings(
@@ -5462,9 +5462,7 @@ def test_manager_decision_http_process_restart(
         assert evaluation["outcome"] == (
             "exception_required"
             if with_exception
-            else "non_compliant"
-            if action == "reject"
-            else evaluation_before["outcome"]
+            else "non_compliant" if action == "reject" else evaluation_before["outcome"]
         )
         assert evaluation["exception_requirements"] == evaluation_before["exception_requirements"]
         assert evaluation["policy_result"] == evaluation_before["policy_result"]
@@ -5568,9 +5566,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
         and re.search(r"\.\[[^\]]*\borchestration\b[^\]]*\]", step["run"]) is not None
         for step in orchestration_steps
     )
-    assert installs_orchestration_extra, (
-        "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
-    )
+    assert (
+        installs_orchestration_extra
+    ), "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
 
     lines = issues_txt_path.read_text(encoding="utf-8").splitlines()
     orchestration_task_window = "\n".join(lines[111:114])
@@ -5597,9 +5595,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
     ]
     assert len(orchestration_checkbox_lines) >= 2
     for line in orchestration_checkbox_lines:
-        assert line.startswith("- [x] "), (
-            f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
-        )
+        assert line.startswith(
+            "- [x] "
+        ), f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
         assert "(needs-human)" not in line
         assert ".github/workflows/ci.yml:62-88" in line
 
