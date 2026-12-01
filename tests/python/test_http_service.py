@@ -4456,6 +4456,48 @@ def test_draft_correction_policy_blocking_change_invalidates_stale_artifacts(
     store.close()
 
 
+def test_draft_correction_rejects_invalid_policy_field_answers(monkeypatch, tmp_path) -> None:
+    """POST correction revalidates merged policy answers and rejects schema violations."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore(state_path=tmp_path / "policy-field-edit.sqlite3")
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(
+        subject="traveler", permissions=(Permission.VIEW, Permission.CREATE)
+    )
+    manager = _bootstrap_auth_header(
+        subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
+    )
+    payload = _portal_form_payload()
+    draft_id, _ = _create_portal_draft(client, payload=payload, headers=traveler)
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=traveler).status_code == 200
+    review = store.lookup_manager_review_for_draft(draft_id)
+    assert review is not None
+    assert (
+        client.post(
+            f"/portal/manager/reviews/{review.review_id}/decision",
+            headers=manager,
+            data={"action": "request_changes", "rationale": "Fix duration."},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+    edit_url = f"/portal/draft/{draft_id}/edit"
+    before_state = store._serialize_state()
+    invalid_policy_payload = {**payload, "flight_duration_hours": "not-a-number"}
+    response = client.post(
+        edit_url,
+        headers=traveler,
+        data=invalid_policy_payload,
+        follow_redirects=False,
+    )
+    assert response.status_code == 400
+    assert 'data-template="validation-feedback"' in response.text
+    assert "flight_duration_hours" in response.text
+    assert store._serialize_state() == before_state
+    store.close()
+
+
 def test_draft_correction_denies_unauthorized_foreign_handoff_legacy_and_static_token(
     monkeypatch, tmp_path
 ) -> None:

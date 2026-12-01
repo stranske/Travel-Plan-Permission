@@ -68,6 +68,10 @@ def _assert_product_contract(text: str) -> None:
         assert f"`{route}`" in correction[2], f"PP6 must name the correction route: {route}"
     assert "legacy ownerless" in correction[1].casefold()
     assert "immutable receipt" in correction[1].casefold()
+    assert (
+        'pytest tests/python/test_http_service.py -k "draft_correction or test_manager_review_resubmit_refreshes_trip_plan"'
+        in correction[3]
+    ), "PP6 must name the focused supported-runtime HTTP regression command"
     assert "`GET /api/planner/policy-snapshot`" in rows[7][2]
     expense = rows[8]
     for route in (
