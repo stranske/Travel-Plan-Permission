@@ -248,6 +248,19 @@
         </section>
       {% endif %}
 
+      {% if can_edit_draft and review and review.draft_id %}
+        <section class="panel">
+          <h2>Changes requested</h2>
+          <p style="margin-top: 10px;">
+            A manager requested changes on this draft. Edit your answers and resubmit to keep the
+            existing manager review and decision history.
+          </p>
+          <div class="actions" style="margin-top: 16px;">
+            <a class="button primary" href="/portal/draft/{{ review.draft_id }}/edit">Edit draft</a>
+          </div>
+        </section>
+      {% endif %}
+
       {% if review and review.submission_response %}
         <section class="panel">
           <h2>Submission result</h2>

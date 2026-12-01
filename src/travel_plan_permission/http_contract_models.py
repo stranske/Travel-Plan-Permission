@@ -33,6 +33,16 @@ class PortalReceiptBinding(BaseModel):
     prepared_at: datetime
 
 
+class PortalDraftOwner(BaseModel):
+    """Verified authenticated owner identity for an ordinary portal draft."""
+
+    model_config = {"frozen": True}
+    owner_mode: str
+    owner_provider: str
+    owner_subject: str
+    owner_namespace: str
+
+
 @dataclass(frozen=True)
 class PortalDraft:
     """Stored portal draft answers for request review and submission."""
@@ -43,6 +53,7 @@ class PortalDraft:
     cached_artifacts: dict[str, PortalArtifact] = field(default_factory=dict)
     submission_response: PlannerProposalOperationResponse | None = None
     receipt_binding: PortalReceiptBinding | None = None
+    owner: PortalDraftOwner | None = None
 
 
 @dataclass(frozen=True)

@@ -18,9 +18,9 @@ def _assert_table_line_not_indented_code_block(line: str) -> None:
     if not line.lstrip().startswith("|"):
         return
     leading = _leading_whitespace(line)
-    assert (
-        "\t" not in leading and len(leading) < 4
-    ), "Core functions table lines must not be indented as a Markdown code block"
+    assert "\t" not in leading and len(leading) < 4, (
+        "Core functions table lines must not be indented as a Markdown code block"
+    )
 
 
 def _assert_product_contract(text: str) -> None:
@@ -34,17 +34,17 @@ def _assert_product_contract(text: str) -> None:
     delimiter = [cell.strip() for cell in table_lines[1].strip().strip("|").split("|")]
     assert len(header) == len(delimiter) == 5, "Core functions table needs five columns"
     assert header[0] == "id", "Core functions table must start with the id column"
-    assert all(
-        re.fullmatch(r":?-+:?", cell) for cell in delimiter
-    ), "Core functions table delimiter must contain hyphens and optional colons"
+    assert all(re.fullmatch(r":?-+:?", cell) for cell in delimiter), (
+        "Core functions table delimiter must contain hyphens and optional colons"
+    )
     rows = [
         [cell.strip() for cell in line.strip().strip("|").split("|")]
         for line in table_lines
         if line.lstrip().startswith("| PP")
     ]
-    assert [cells[0] for cells in rows] == [
-        f"PP{number}" for number in range(1, 10)
-    ], "Core functions must list PP1 through PP9 exactly once, in order"
+    assert [cells[0] for cells in rows] == [f"PP{number}" for number in range(1, 10)], (
+        "Core functions must list PP1 through PP9 exactly once, in order"
+    )
     assert all(len(cells) == 5 for cells in rows)
     assert {cells[0]: cells[-1] for cells in rows} == {
         "PP1": "WORKS",
@@ -52,12 +52,22 @@ def _assert_product_contract(text: str) -> None:
         "PP3": "WORKS",
         "PP4": "WORKS",
         "PP5": "WORKS",
-        "PP6": "PARTIAL",
+        "PP6": "WORKS",
         "PP7": "WORKS",
         "PP8": "WORKS",
         "PP9": "WORKS",
     }
     assert "`GET /portal/admin`" in rows[3][2]
+    correction = rows[5]
+    for route in (
+        "POST /portal/draft",
+        "GET /portal/draft/{draft_id}/edit",
+        "POST /portal/draft/{draft_id}/edit",
+        "POST /portal/review/{draft_id}/submit",
+    ):
+        assert f"`{route}`" in correction[2], f"PP6 must name the correction route: {route}"
+    assert "legacy ownerless" in correction[1].casefold()
+    assert "immutable receipt" in correction[1].casefold()
     assert "`GET /api/planner/policy-snapshot`" in rows[7][2]
     expense = rows[8]
     for route in (
@@ -69,22 +79,22 @@ def _assert_product_contract(text: str) -> None:
         assert f"`{route}`" in expense[2], f"PP9 must name the expense route: {route}"
     for outcome in ("CSV", "XLSX"):
         assert outcome in expense[1], f"PP9 must describe the {outcome} artifact outcome"
-    assert (
-        "approved versus rejected/changes_requested manager-review linkage" in expense[3]
-    ), "PP9 must vary approved and unapproved manager-review linkage"
-    assert (
-        ": approved yields CSV/XLSX artifacts" in expense[3]
-    ), "PP9 must describe the approved-linkage outcome"
-    assert (
-        "unapproved returns 400 without saving an expense draft" in expense[3]
-    ), "PP9 must describe the rejected-linkage outcome"
+    assert "approved versus rejected/changes_requested manager-review linkage" in expense[3], (
+        "PP9 must vary approved and unapproved manager-review linkage"
+    )
+    assert ": approved yields CSV/XLSX artifacts" in expense[3], (
+        "PP9 must describe the approved-linkage outcome"
+    )
+    assert "unapproved returns 400 without saving an expense draft" in expense[3], (
+        "PP9 must describe the rejected-linkage outcome"
+    )
     for test_name in (
         "test_expense_portal_generates_exports_and_policy_warning",
         "test_expense_portal_blocks_export_when_linkage_not_approved",
     ):
-        assert (
-            f"`tests/python/test_http_service.py::{test_name}`" in expense[3]
-        ), f"PP9 must name its runtime evidence: {test_name}"
+        assert f"`tests/python/test_http_service.py::{test_name}`" in expense[3], (
+            f"PP9 must name its runtime evidence: {test_name}"
+        )
 
 
 def test_product_contract_lists_pp1_through_pp9_with_current_statuses() -> None:
@@ -96,7 +106,7 @@ def test_product_contract_rejects_changed_status(function_id: str) -> None:
     text = CONTRACT.read_text(encoding="utf-8")
     row = next(line for line in text.splitlines() if line.startswith(f"| {function_id} |"))
     cells = row.rsplit("|", 2)
-    cells[1] = " WORKS " if function_id == "PP6" else " PARTIAL "
+    cells[1] = " PARTIAL "
     broken = text.replace(row, "|".join(cells), 1)
 
     with pytest.raises(AssertionError):

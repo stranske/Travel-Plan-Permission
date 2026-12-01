@@ -110,20 +110,23 @@ def authorize_exception_namespace(
     draft_id: str,
     auth_context: PlannerAuthContext,
 ) -> None:
-    """Reject callers outside the draft's bound identity namespace."""
+    """Reject callers outside the draft's bound or owned identity namespace."""
 
     draft = proposal_store.lookup_portal_draft(draft_id)
-    if draft is not None and draft.receipt_binding is not None:
-        binding = draft.receipt_binding
-        if (binding.owner_mode, binding.owner_provider, binding.owner_namespace) != (
-            auth_context.auth_mode.value,
-            auth_context.provider,
-            identity_namespace(auth_context),
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Exception request not found.",
-            )
+    owner_record = (draft.receipt_binding or draft.owner) if draft is not None else None
+    if owner_record is not None and (
+        owner_record.owner_mode,
+        owner_record.owner_provider,
+        owner_record.owner_namespace,
+    ) != (
+        auth_context.auth_mode.value,
+        auth_context.provider,
+        identity_namespace(auth_context),
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Exception request not found.",
+        )
 
 
 def decide_portal_exception(

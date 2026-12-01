@@ -12,7 +12,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, st
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .http_contract_models import PortalDraft, PortalReceiptBinding
+from .http_contract_models import PortalDraft, PortalDraftOwner, PortalReceiptBinding
 from .planner_auth import (
     PlannerAuthConfig,
     PlannerAuthContext,
@@ -80,14 +80,16 @@ def identity_namespace(context: PlannerAuthContext) -> str:
     return context.provider
 
 
-def owner_matches(binding: PortalReceiptBinding, context: PlannerAuthContext) -> bool:
+def owner_matches(
+    owner: PortalReceiptBinding | PortalDraftOwner, context: PlannerAuthContext
+) -> bool:
     """Never derive request ownership from a display name or a correlation ID."""
 
     return (
-        binding.owner_mode,
-        binding.owner_provider,
-        binding.owner_subject,
-        binding.owner_namespace,
+        owner.owner_mode,
+        owner.owner_provider,
+        owner.owner_subject,
+        owner.owner_namespace,
     ) == (
         context.auth_mode.value,
         context.provider,
@@ -96,26 +98,69 @@ def owner_matches(binding: PortalReceiptBinding, context: PlannerAuthContext) ->
     )
 
 
+def _same_owner_namespace(
+    owner: PortalReceiptBinding | PortalDraftOwner, context: PlannerAuthContext
+) -> bool:
+    return (
+        owner.owner_mode,
+        owner.owner_provider,
+        owner.owner_namespace,
+    ) == (context.auth_mode.value, context.provider, identity_namespace(context))
+
+
+def draft_owner_for(context: PlannerAuthContext) -> PortalDraftOwner:
+    """Capture verified individual traveler identity for an ordinary portal draft."""
+
+    if context.auth_mode == PlannerAuthMode.STATIC_TOKEN:
+        raise HTTPException(status_code=403, detail="An individual traveler identity is required.")
+    return PortalDraftOwner(
+        owner_mode=context.auth_mode.value,
+        owner_provider=context.provider,
+        owner_subject=context.subject,
+        owner_namespace=identity_namespace(context),
+    )
+
+
+def can_edit_portal_draft(
+    draft: PortalDraft,
+    manager_review: ReviewRequest | None,
+    auth_context: PlannerAuthContext | None,
+) -> bool:
+    """Return whether the caller may open or submit an in-place correction."""
+
+    return (
+        auth_context is not None
+        and auth_context.auth_mode != PlannerAuthMode.STATIC_TOKEN
+        and auth_context.can(Permission.CREATE)
+        and draft.receipt_binding is None
+        and draft.owner is not None
+        and owner_matches(draft.owner, auth_context)
+        and manager_review is not None
+        and manager_review.status is ReviewStatus.CHANGES_REQUESTED
+    )
+
+
 def authorize_draft_owner(draft: PortalDraft, context: PlannerAuthContext) -> None:
-    """Preserve legacy portal behavior while protecting newly bound drafts."""
+    """Preserve legacy portal behavior while protecting bound and owned drafts."""
 
     if draft.receipt_binding is not None and not owner_matches(draft.receipt_binding, context):
         raise HTTPException(status_code=404, detail="Portal receipt not found.")
+    if draft.owner is not None and not owner_matches(draft.owner, context):
+        raise HTTPException(status_code=404, detail="Portal draft not found.")
 
 
 def review_visible(store: Any, review: ReviewRequest, context: PlannerAuthContext) -> bool:
-    """Bound review pages must not become an alternate cross-owner read path."""
+    """Bound and owned review pages must not become an alternate cross-owner read path."""
 
     draft = store.lookup_portal_draft(review.draft_id)
-    if draft is None or draft.receipt_binding is None:
-        return True  # Legacy, unbound review behavior is unchanged.
-    binding = draft.receipt_binding
-    same_namespace = (
-        binding.owner_mode,
-        binding.owner_provider,
-        binding.owner_namespace,
-    ) == (context.auth_mode.value, context.provider, identity_namespace(context))
-    return owner_matches(binding, context) or (same_namespace and context.can(Permission.APPROVE))
+    if draft is None:
+        return True
+    owner_record = draft.receipt_binding or draft.owner
+    if owner_record is None:
+        return True  # Legacy, unbound/unowned review behavior is unchanged.
+    return owner_matches(owner_record, context) or (
+        _same_owner_namespace(owner_record, context) and context.can(Permission.APPROVE)
+    )
 
 
 def receipt_for(draft: PortalDraft, review: ReviewRequest | None) -> PortalReceipt:
@@ -350,6 +395,7 @@ def register_portal_submission_route(app: FastAPI, proposal_store: PlannerPropos
                 review,
                 auth_context=auth_context,
                 exceptions=proposal_store.list_exception_requests(draft_id),
+                can_edit_draft=can_edit_portal_draft(draft, manager_review, auth_context),
             ),
         )
 
@@ -373,5 +419,11 @@ def authorize_portal_view(
     )
     draft = request.app.state.proposal_store.lookup_portal_draft(draft_id)
     if draft is not None:
-        authorize_draft_owner(draft, context)
+        if draft.receipt_binding is not None:
+            authorize_draft_owner(draft, context)
+        elif draft.owner is not None and not (
+            owner_matches(draft.owner, context)
+            or (_same_owner_namespace(draft.owner, context) and context.can(Permission.APPROVE))
+        ):
+            raise HTTPException(status_code=404, detail="Portal draft not found.")
     return context

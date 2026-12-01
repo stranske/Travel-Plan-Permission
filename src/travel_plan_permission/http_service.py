@@ -34,6 +34,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
 from . import audit, demo_seed
+from .canonical import canonical_trip_plan_to_model
 from .exception_authority import authorize_exception_tier
 from .exception_decisions import (
     EscalationPersistenceError,
@@ -51,6 +52,7 @@ from .http_contract_models import (
     PlannerRuntimeConfig,
     PlannerRuntimeConfigError,
     PortalDraft,
+    PortalDraftOwner,
     PortalReceiptBinding,
     RoleView,
     StoredProposal,
@@ -111,6 +113,8 @@ from .portal_handoff import (
 from .portal_receipt_store import PortalReceiptStoreMixin
 from .portal_receipts import (
     authorize_draft_owner,
+    can_edit_portal_draft,
+    draft_owner_for,
     register_portal_receipt_routes,
     register_portal_submission_route,
     review_visible,
@@ -121,6 +125,8 @@ from .portal_receipts import (
 from .portal_review import (
     PortalArtifact,
     PortalReviewState,
+    _apply_policy_answers,
+    _review_validation_errors,
     portal_validation_state,
 )
 from .portal_review import (
@@ -642,6 +648,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         answers: dict[str, object],
         *,
         receipt_binding: PortalReceiptBinding | None = None,
+        owner: PortalDraftOwner | None = None,
     ) -> PortalDraft:
         """Persist portal answers so a review route can be revisited."""
 
@@ -664,11 +671,16 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             answers=dict(answers),
             updated_at=datetime.now(UTC),
             receipt_binding=receipt_binding,
+            owner=owner,
         )
         self.portal_drafts_by_id[draft.draft_id] = draft
         self.security.audit_log.record(
             event_type=AuditEventType.REQUEST,
-            actor=str(answers.get("traveler_name") or "portal-traveler"),
+            actor=(
+                owner.owner_subject
+                if owner is not None
+                else str(answers.get("traveler_name") or "portal-traveler")
+            ),
             subject=draft.draft_id,
             outcome="draft_saved",
             metadata={"surface": "workflow-portal"},
@@ -726,6 +738,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         return PortalDraft(
             draft_id=draft.draft_id,
             receipt_binding=draft.receipt_binding,
+            owner=draft.owner,
             answers=dict(draft.answers),
             updated_at=draft.updated_at,
             cached_artifacts=dict(draft.cached_artifacts),
@@ -1552,6 +1565,8 @@ def _portal_template_context(
     error_message: str | None = None,
     form_action: str = "/portal/draft",
     handoff_active: bool = False,
+    can_edit_draft: bool = False,
+    editing_draft: bool = False,
 ) -> dict[str, object]:
     answers = review.answers if review is not None else {}
     viewer_permissions = (
@@ -1585,6 +1600,8 @@ def _portal_template_context(
         "error_message": error_message,
         "form_action": form_action,
         "handoff_active": handoff_active,
+        "can_edit_draft": can_edit_draft,
+        "editing_draft": editing_draft,
         "viewer": auth_context,
         "viewer_permissions": viewer_permissions,
         "viewer_can_view": (
@@ -1797,7 +1814,18 @@ def register_portal_routes(
         return response
 
     @app.post("/portal/draft")
-    async def portal_draft_review(request: Request) -> Response:
+    async def portal_draft_review(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> Response:
+        owner: PortalDraftOwner | None = None
+        if authorization is not None:
+            auth_context = _authorize_request(
+                authorization,
+                required_permission=Permission.CREATE,
+                route=_route_identifier(request),
+            )
+            owner = draft_owner_for(auth_context)
         answers = _portal_answers_from_encoded_body(await request.body())
         review = portal_validation_state(
             answers,
@@ -1811,35 +1839,152 @@ def register_portal_routes(
                 context=_portal_template_context(request, review, exceptions=[]),
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        # Resolve signing configuration before persistence: every saved direct draft
-        # must be reachable by its creator through the existing view-only capability.
+        # Resolve signing configuration before persistence for unauthenticated direct drafts
+        # so their creator can still reach the review page through the view-only capability.
+        secret: str | None = None
         try:
             secret = resolve_handoff_signing_secret()
         except ValueError:
-            context = _portal_template_context(request, review)
-            context["session_error"] = (
-                "Review sessions are temporarily unavailable. Your draft has not been saved. "
-                "Your details are still in this form; try saving again shortly."
-            )
-            return _TEMPLATES.TemplateResponse(
-                request=request,
-                name="draft_entry.html",
-                context=context,
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
-        draft = proposal_store.save_portal_draft(answers)
+            if owner is None:
+                context = _portal_template_context(request, review)
+                context["session_error"] = (
+                    "Review sessions are temporarily unavailable. Your draft has not been saved. "
+                    "Your details are still in this form; try saving again shortly."
+                )
+                return _TEMPLATES.TemplateResponse(
+                    request=request,
+                    name="draft_entry.html",
+                    context=context,
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+        draft = proposal_store.save_portal_draft(answers, owner=owner)
         if review.artifacts:
             proposal_store.cache_portal_artifacts(draft.draft_id, review.artifacts)
         response = RedirectResponse(
             url=request.url_for("portal_review_detail", draft_id=draft.draft_id),
             status_code=status.HTTP_303_SEE_OTHER,
         )
-        _set_handoff_cookie(
-            response,
-            request,
-            issue_handoff_token(draft.draft_id, secret=secret),
-        )
+        if secret is not None:
+            _set_handoff_cookie(
+                response,
+                request,
+                issue_handoff_token(draft.draft_id, secret=secret),
+            )
         return response
+
+    @app.get(
+        "/portal/draft/{draft_id}/edit",
+        response_class=HTMLResponse,
+        name="portal_draft_edit_form",
+    )
+    def portal_draft_edit_form(
+        request: Request,
+        draft_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> HTMLResponse:
+        auth_context = _authorize_request(
+            authorization,
+            required_permission=Permission.CREATE,
+            route=_route_identifier(request),
+        )
+        if auth_context.auth_mode == PlannerAuthMode.STATIC_TOKEN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="An individual traveler identity is required.",
+            )
+        draft, manager_review = proposal_store.authorize_editable_portal_draft(
+            draft_id,
+            auth_context=auth_context,
+        )
+        review = portal_review_state_for_persisted_draft(
+            draft,
+            proposal_store,
+            required_fields=_PORTAL_REQUIRED_FIELDS,
+            canonical_payload_builder=_canonical_payload_from_answers,
+            generate_artifacts=False,
+            manager_review=manager_review,
+        )
+        response = _TEMPLATES.TemplateResponse(
+            request=request,
+            name="draft_entry.html",
+            context=_portal_template_context(
+                request,
+                review,
+                auth_context=auth_context,
+                form_action=f"/portal/draft/{draft_id}/edit",
+                editing_draft=True,
+            ),
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.post("/portal/draft/{draft_id}/edit")
+    async def portal_draft_edit_submit(
+        request: Request,
+        draft_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> Response:
+        auth_context = _authorize_request(
+            authorization,
+            required_permission=Permission.CREATE,
+            route=_route_identifier(request),
+        )
+        if auth_context.auth_mode == PlannerAuthMode.STATIC_TOKEN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="An individual traveler identity is required.",
+            )
+        # Reject unauthorized, receipt-bound, ownerless, or non-CHANGES_REQUESTED callers
+        # before form validation so denied callers cannot probe or bypass state guards.
+        proposal_store.authorize_editable_portal_draft(
+            draft_id,
+            auth_context=auth_context,
+        )
+        answers = _portal_answers_from_encoded_body(await request.body())
+        review = portal_validation_state(
+            answers,
+            required_fields=_PORTAL_REQUIRED_FIELDS,
+            canonical_payload_builder=_canonical_payload_from_answers,
+        )
+        if (
+            not review.missing_fields
+            and not review.validation_errors
+            and review.canonical_plan is not None
+        ):
+            try:
+                _apply_policy_answers(
+                    canonical_trip_plan_to_model(review.canonical_plan),
+                    answers,
+                )
+            except ValidationError as exc:
+                review = replace(review, validation_errors=_review_validation_errors(exc))
+        if review.missing_fields or review.validation_errors:
+            response = _TEMPLATES.TemplateResponse(
+                request=request,
+                name="validation_feedback.html",
+                context=_portal_template_context(
+                    request,
+                    review,
+                    auth_context=auth_context,
+                    exceptions=[],
+                    form_action=f"/portal/draft/{draft_id}/edit",
+                    editing_draft=True,
+                ),
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        proposal_store.update_portal_draft_for_changes_requested(
+            draft_id,
+            answers,
+            auth_context=auth_context,
+        )
+        redirect = RedirectResponse(
+            url=request.url_for("portal_review_detail", draft_id=draft_id),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+        redirect.headers["Cache-Control"] = "no-store"
+        return redirect
 
     @app.post("/portal/expenses/review")
     async def portal_expense_review(
@@ -1920,6 +2065,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
                 review,
                 auth_context=auth_context,
                 exceptions=proposal_store.list_exception_requests(draft_id),
+                can_edit_draft=can_edit_portal_draft(draft, review.manager_review, auth_context),
             ),
         )
 
