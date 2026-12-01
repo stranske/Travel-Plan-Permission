@@ -4291,6 +4291,18 @@ def test_manager_review_resubmit_refreshes_trip_plan(monkeypatch, tmp_path) -> N
         client.get(f"/portal/review/{draft_id}", headers=manager).text
     )
 
+    # Reload after request_changes so correction runs against persisted CHANGES_REQUESTED state.
+    store.close()
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    reloaded_review = store.lookup_manager_review_for_draft(draft_id)
+    assert reloaded_review is not None
+    assert reloaded_review.review_id == first.review_id
+    assert reloaded_review.status is http_service.ReviewStatus.CHANGES_REQUESTED
+    assert (
+        reloaded_review.trip_plan.approval_history[-1].justification == "Correct the traveler name."
+    )
+
     # Prefilled GET correction route renders current answers and manager rationale.
     edit_url = f"/portal/draft/{draft_id}/edit"
     edit_form = client.get(edit_url, headers=traveler)
@@ -4384,7 +4396,13 @@ def test_manager_review_resubmit_refreshes_trip_plan(monkeypatch, tmp_path) -> N
     assert refreshed.history[-1].event_type == "resubmitted"
     reloaded = PlannerProposalStore(state_path=state_path)
     try:
-        assert reloaded.lookup_manager_review_for_draft(draft_id) == refreshed
+        persisted_after_resubmit = reloaded.lookup_manager_review_for_draft(draft_id)
+        assert persisted_after_resubmit == refreshed
+        assert persisted_after_resubmit is not None
+        assert persisted_after_resubmit.status is http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+        assert [event.event_type for event in persisted_after_resubmit.history].count(
+            "resubmitted"
+        ) == 1
         restarted = TestClient(create_app(reloaded))
         for url in ["/portal/manager/reviews", f"/portal/manager/reviews/{first.review_id}"]:
             response = restarted.get(url, headers=manager)
