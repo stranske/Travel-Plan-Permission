@@ -386,7 +386,7 @@ class PortalReceiptStoreMixin:
             },
         )
         try:
-            store._persist_state()
+            store._persist_state(refresh=False)
         except Exception:
             store.portal_drafts_by_id[draft_id] = prior_draft
             del store.security.audit_log.events[prior_audit_count:]

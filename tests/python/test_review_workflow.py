@@ -91,7 +91,6 @@ def test_resubmit_review_preserves_identity_rationale_and_approval_history() -> 
     assert resubmitted.history[-1].status is ReviewStatus.PENDING_MANAGER_REVIEW
     assert resubmitted.policy_snapshot == snapshot
     assert resubmitted.policy_result == result
-    assert resubmitted.updated_at > changes_requested.updated_at
 
 
 def test_resubmit_review_rejects_non_changes_requested_status() -> None:

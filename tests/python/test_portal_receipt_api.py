@@ -216,9 +216,9 @@ def test_retries_snapshot_conflicts_and_same_trip_new_snapshot(app_client):
     assert first["snapshot_sha256"] == retry["snapshot_sha256"]
     changed = payload()
     changed["answers"]["notes"] = "Changed after preparation"
-    assert (
-        client.post(BASE, json=changed, headers=auth()).status_code == 409
-    ), "changed snapshot must conflict"
+    assert client.post(BASE, json=changed, headers=auth()).status_code == 409, (
+        "changed snapshot must conflict"
+    )
     assert (
         client.post(BASE, json=payload(snapshot_version="trip-v8"), headers=auth()).status_code
         == 409
@@ -882,9 +882,9 @@ def test_exception_decision_rejects_foreign_namespace(
             )
         # Inspect raw state; listing exceptions would itself apply overdue escalation.
         after = store.exception_requests_by_draft_id[draft_id][0]
-        assert (
-            denied.status_code == 404
-        ), f"foreign {namespace}: HTTP {denied.status_code}, exception {after.status.value}"
+        assert denied.status_code == 404, (
+            f"foreign {namespace}: HTTP {denied.status_code}, exception {after.status.value}"
+        )
         assert denied.json() == {"detail": "Exception request not found."}
         for call in downstream.values():
             call.assert_not_called()
@@ -1127,6 +1127,7 @@ def test_receipt_bound_draft_rejects_in_place_correction_even_after_request_chan
         before_lookup = lookup(restarted)
         assert before_lookup.status_code == 200
         before_receipt = before_lookup.json()
+        assert before_receipt["decision"] == "changes_requested"
 
         edited_payload = {**_portal_form_payload(), "traveler_name": "MUTATED-RECEIPT"}
         assert restarted.get(edit_url, headers=auth()).status_code == 409

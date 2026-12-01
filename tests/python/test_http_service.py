@@ -100,7 +100,7 @@ def _build_oidc_token_and_jwks(*, audience: str = "trip-planner") -> tuple[str, 
 
 
 def _oidc_auth_header(monkeypatch, *, audience: str = "trip-planner") -> dict[str, str]:
-    planner_auth._JWKS_CACHE.clear()
+    monkeypatch.setattr(planner_auth, "_JWKS_CACHE", {})
     token, jwks = _build_oidc_token_and_jwks(audience=audience)
     monkeypatch.setattr(
         planner_auth,
@@ -513,7 +513,7 @@ def test_oidc_token_allows_planner_routes(monkeypatch) -> None:
 
 def test_oidc_token_fetches_jwks_over_http(monkeypatch) -> None:
     _set_oidc_runtime_env(monkeypatch)
-    planner_auth._JWKS_CACHE.clear()
+    monkeypatch.setattr(planner_auth, "_JWKS_CACHE", {})
     token, jwks = _build_oidc_token_and_jwks()
     with _serve_jwks(jwks) as jwks_url:
         monkeypatch.setenv("TPP_OIDC_JWKS_URL", jwks_url)
@@ -553,7 +553,7 @@ def test_oidc_unsupported_algorithm_returns_structured_bearer_error(
     monkeypatch,
 ) -> None:
     _set_oidc_runtime_env(monkeypatch)
-    planner_auth._JWKS_CACHE.clear()
+    monkeypatch.setattr(planner_auth, "_JWKS_CACHE", {})
     token = jwt.encode(
         {
             "iss": "https://accounts.google.com",
@@ -589,7 +589,7 @@ def test_oidc_unsupported_algorithm_returns_structured_bearer_error(
 
 def test_oidc_jwks_fetch_failure_returns_structured_bearer_error(monkeypatch) -> None:
     _set_oidc_runtime_env(monkeypatch)
-    planner_auth._JWKS_CACHE.clear()
+    monkeypatch.setattr(planner_auth, "_JWKS_CACHE", {})
     token, _jwks = _build_oidc_token_and_jwks()
     monkeypatch.setenv("TPP_OIDC_JWKS_URL", "http://127.0.0.1:1/jwks.json")
     client = TestClient(create_app())
@@ -610,7 +610,7 @@ def test_oidc_jwks_fetch_failure_returns_structured_bearer_error(monkeypatch) ->
 
 def test_oidc_malformed_jwk_returns_structured_bearer_error(monkeypatch) -> None:
     _set_oidc_runtime_env(monkeypatch)
-    planner_auth._JWKS_CACHE.clear()
+    monkeypatch.setattr(planner_auth, "_JWKS_CACHE", {})
     token, _jwks = _build_oidc_token_and_jwks()
     monkeypatch.setattr(
         planner_auth,
@@ -3859,15 +3859,15 @@ def test_operator_docs_do_not_reference_legacy_portal_requests_paths() -> None:
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
     local_plan = (repo_root / "docs" / "local-testing-plan.md").read_text(encoding="utf-8")
     for label, text in (("README.md", readme), ("docs/local-testing-plan.md", local_plan)):
-        assert (
-            "/portal/requests" not in text
-        ), f"{label} still references removed /portal/requests paths"
-        assert (
-            "/portal/draft/new" in text
-        ), f"{label} must document /portal/draft/new for draft creation"
-        assert (
-            "/portal/review/{draft_id}" in text
-        ), f"{label} must document /portal/review/{{draft_id}} for review"
+        assert "/portal/requests" not in text, (
+            f"{label} still references removed /portal/requests paths"
+        )
+        assert "/portal/draft/new" in text, (
+            f"{label} must document /portal/draft/new for draft creation"
+        )
+        assert "/portal/review/{draft_id}" in text, (
+            f"{label} must document /portal/review/{{draft_id}} for review"
+        )
 
 
 def test_portal_artifacts_raise_runtime_error_without_bundle_mappings(
@@ -4664,30 +4664,104 @@ def test_draft_correction_drops_stale_artifact_cache_write(monkeypatch, tmp_path
     )
     payload = _portal_form_payload()
     draft_id = _draft_in_changes_requested(client, store, payload, traveler, manager)
+    assert store.lookup_portal_draft(draft_id).cached_artifacts == {}
     traveler_context = http_service._authorize_request(
         traveler["Authorization"], required_permission=Permission.CREATE, route="test"
     )
-    stale = store.lookup_portal_draft(draft_id)
-    stale_review = http_service.portal_review_state_for_persisted_draft(
-        stale,
-        store,
-        required_fields=http_service._PORTAL_REQUIRED_FIELDS,
-        canonical_payload_builder=http_service._canonical_payload_from_answers,
-    )
-    assert stale_review.artifacts
-    store.update_portal_draft_for_changes_requested(
-        draft_id,
-        {**stale.answers, "traveler_name": "CHANGED-TRAVELER"},
-        auth_context=traveler_context,
-    )
+    render_started = threading.Event()
+    release_render = threading.Event()
+    original_artifacts = portal_review._portal_artifacts
 
-    assert store.cache_draft_artifacts(stale, stale_review.artifacts) is None
+    def paused_artifacts(*args, **kwargs):
+        artifacts = original_artifacts(*args, **kwargs)
+        render_started.set()
+        assert release_render.wait(timeout=30)
+        return artifacts
+
+    monkeypatch.setattr(portal_review, "_portal_artifacts", paused_artifacts)
+    outcome: dict[str, object] = {}
+
+    def download_stale() -> None:
+        bg_client = TestClient(create_app(store))
+        try:
+            outcome["response"] = bg_client.get(
+                f"/portal/review/{draft_id}/artifacts/itinerary", headers=traveler
+            )
+        except BaseException as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=download_stale)
+    thread.start()
+    try:
+        assert render_started.wait(timeout=30)
+        store.update_portal_draft_for_changes_requested(
+            draft_id,
+            {**store.lookup_portal_draft(draft_id).answers, "traveler_name": "CHANGED-TRAVELER"},
+            auth_context=traveler_context,
+        )
+    finally:
+        release_render.set()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    assert "error" not in outcome, outcome.get("error")
+    assert outcome["response"].status_code == 200
     assert store.lookup_portal_draft(draft_id).cached_artifacts == {}
     itinerary = client.get(f"/portal/review/{draft_id}/artifacts/itinerary", headers=traveler)
     assert itinerary.status_code == 200
     xml = _workbook_xml_text(itinerary.content)
     assert "CHANGED-TRAVELER" in xml
     assert "Alex Rivera" not in xml
+    store.close()
+
+
+def test_draft_correction_survives_post_commit_snapshot_reload_failure(
+    monkeypatch, tmp_path
+) -> None:
+    """A failed snapshot reload after save must not fail a committed correction."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "refresh-failure.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(
+        subject="traveler", permissions=(Permission.VIEW, Permission.CREATE)
+    )
+    manager = _bootstrap_auth_header(
+        subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
+    )
+    draft_id = _draft_in_changes_requested(client, store, _portal_form_payload(), traveler, manager)
+    assert store.store is not None
+    real_load = store.store.load_snapshot
+    real_save = store.store.save_snapshot
+    saved: dict[str, bool] = {"done": False}
+
+    def save_and_mark(snapshot, replace=True):
+        result = real_save(snapshot, replace=replace)
+        saved["done"] = True
+        return result
+
+    def load_or_fail():
+        if saved["done"]:
+            raise RuntimeError("snapshot reload failed after commit")
+        return real_load()
+
+    monkeypatch.setattr(store.store, "save_snapshot", save_and_mark)
+    monkeypatch.setattr(store.store, "load_snapshot", load_or_fail)
+    edited = client.post(
+        f"/portal/draft/{draft_id}/edit",
+        headers=traveler,
+        data={**_portal_form_payload(), "traveler_name": "COMMITTED-TRAVELER"},
+        follow_redirects=False,
+    )
+    assert edited.status_code == 303
+    monkeypatch.setattr(store.store, "load_snapshot", real_load)
+    monkeypatch.setattr(store.store, "save_snapshot", real_save)
+    reloaded = PlannerProposalStore(state_path=state_path)
+    try:
+        persisted = reloaded.lookup_portal_draft(draft_id)
+        assert persisted is not None
+        assert persisted.answers["traveler_name"] == "COMMITTED-TRAVELER"
+    finally:
+        reloaded.close()
     store.close()
 
 
@@ -4852,7 +4926,7 @@ def test_draft_correction_rejects_foreign_identity_namespace_after_reload(
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
     jwk.update({"kid": "edit-ns-key", "alg": "RS256", "use": "sig"})
-    planner_auth._JWKS_CACHE.clear()
+    monkeypatch.setattr(planner_auth, "_JWKS_CACHE", {})
     monkeypatch.setattr(planner_auth, "_fetch_jwks_document", lambda _url: {"keys": [jwk]})
 
     def oidc_headers(
@@ -4918,6 +4992,7 @@ def test_draft_correction_rejects_foreign_identity_namespace_after_reload(
     store.close()
     reloaded = PlannerProposalStore(state_path=state_path)
     restarted = TestClient(create_app(reloaded))
+    assert restarted.get(f"/portal/draft/{draft_id}/edit", headers=owner_headers).status_code == 200
     before_state = reloaded._serialize_state()
     before_persisted = reloaded.store.load_snapshot()
 
@@ -4977,6 +5052,20 @@ def test_draft_correction_rejects_non_editable_review_states(
                 ).status_code
                 == 303
             )
+
+    _review_after_setup = store.lookup_manager_review_for_draft(draft_id)
+    if state == "unsubmitted":
+        assert _review_after_setup is None
+    else:
+        assert _review_after_setup is not None
+        assert (
+            _review_after_setup.status
+            is {
+                "pending_manager_review": http_service.ReviewStatus.PENDING_MANAGER_REVIEW,
+                "approved": http_service.ReviewStatus.APPROVED,
+                "rejected": http_service.ReviewStatus.REJECTED,
+            }[state]
+        )
 
     edit_url = f"/portal/draft/{draft_id}/edit"
     review_page = client.get(f"/portal/review/{draft_id}", headers=traveler)
@@ -5707,7 +5796,9 @@ def test_manager_decision_http_process_restart(
         assert evaluation["outcome"] == (
             "exception_required"
             if with_exception
-            else "non_compliant" if action == "reject" else evaluation_before["outcome"]
+            else "non_compliant"
+            if action == "reject"
+            else evaluation_before["outcome"]
         )
         assert evaluation["exception_requirements"] == evaluation_before["exception_requirements"]
         assert evaluation["policy_result"] == evaluation_before["policy_result"]
@@ -5811,9 +5902,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
         and re.search(r"\.\[[^\]]*\borchestration\b[^\]]*\]", step["run"]) is not None
         for step in orchestration_steps
     )
-    assert (
-        installs_orchestration_extra
-    ), "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
+    assert installs_orchestration_extra, (
+        "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
+    )
 
     lines = issues_txt_path.read_text(encoding="utf-8").splitlines()
     orchestration_task_window = "\n".join(lines[111:114])
@@ -5840,9 +5931,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
     ]
     assert len(orchestration_checkbox_lines) >= 2
     for line in orchestration_checkbox_lines:
-        assert line.startswith(
-            "- [x] "
-        ), f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
+        assert line.startswith("- [x] "), (
+            f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
+        )
         assert "(needs-human)" not in line
         assert ".github/workflows/ci.yml:62-88" in line
 
