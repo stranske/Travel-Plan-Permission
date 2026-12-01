@@ -4745,6 +4745,12 @@ def test_draft_correction_denies_unauthorized_foreign_handoff_legacy_and_static_
 
     before_state = reloaded._serialize_state()
     before_persisted = reloaded.store.load_snapshot()
+    before_owned_draft = reloaded.lookup_portal_draft(draft_id)
+    before_owned_review = reloaded.lookup_manager_review_for_draft(draft_id)
+    before_legacy_draft = reloaded.lookup_portal_draft(legacy_id)
+    before_legacy_review = reloaded.lookup_manager_review_for_draft(legacy_id)
+    assert before_owned_draft is not None and before_owned_review is not None
+    assert before_legacy_draft is not None and before_legacy_review is not None
     edited_payload = {**_portal_form_payload(), "traveler_name": "UNAUTHORIZED-EDIT"}
     edit_url = f"/portal/draft/{draft_id}/edit"
 
@@ -4793,6 +4799,10 @@ def test_draft_correction_denies_unauthorized_foreign_handoff_legacy_and_static_
 
     assert reloaded._serialize_state() == before_state
     assert reloaded.store.load_snapshot() == before_persisted
+    assert reloaded.lookup_portal_draft(draft_id) == before_owned_draft
+    assert reloaded.lookup_manager_review_for_draft(draft_id) == before_owned_review
+    assert reloaded.lookup_portal_draft(legacy_id) == before_legacy_draft
+    assert reloaded.lookup_manager_review_for_draft(legacy_id) == before_legacy_review
     reloaded.close()
 
 
