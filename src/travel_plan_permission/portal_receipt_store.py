@@ -220,12 +220,22 @@ class PortalReceiptStoreMixin:
         manager_review = store.lookup_manager_review_for_draft(review.draft_id)
         if draft.receipt_binding and draft.submission_response and manager_review:
             return draft.submission_response, manager_review
+        resubmitting_changes = (
+            manager_review is not None and manager_review.status is ReviewStatus.CHANGES_REQUESTED
+        )
         if (
             manager_review is not None
-            and manager_review.status is not ReviewStatus.CHANGES_REQUESTED
+            and not resubmitting_changes
             and draft.submission_response is not None
         ):
             return draft.submission_response, manager_review
+        if resubmitting_changes and draft.cached_artifacts:
+            draft = replace(
+                draft,
+                cached_artifacts={},
+                updated_at=datetime.now(UTC),
+            )
+            store.portal_drafts_by_id[review.draft_id] = draft
         response = service.submit_proposal(review.trip_plan, submission_request)
         if draft.receipt_binding and response.submission_status in {
             "failed",
