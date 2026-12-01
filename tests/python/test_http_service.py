@@ -4403,6 +4403,25 @@ def test_manager_review_resubmit_refreshes_trip_plan(monkeypatch, tmp_path) -> N
         assert [event.event_type for event in persisted_after_resubmit.history].count(
             "resubmitted"
         ) == 1
+        assert persisted_after_resubmit.review_id == first.review_id
+        assert (
+            persisted_after_resubmit.trip_plan.approval_history
+            == requested.trip_plan.approval_history
+        )
+        reloaded.close()
+        after_resubmit_reload = PlannerProposalStore(state_path=state_path)
+        try:
+            survived_reload = after_resubmit_reload.lookup_manager_review_for_draft(draft_id)
+            assert survived_reload is not None
+            assert survived_reload.review_id == first.review_id
+            assert survived_reload.status is http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+            assert (
+                survived_reload.trip_plan.approval_history == requested.trip_plan.approval_history
+            )
+            assert [event.event_type for event in survived_reload.history].count("resubmitted") == 1
+        finally:
+            after_resubmit_reload.close()
+        reloaded = PlannerProposalStore(state_path=state_path)
         restarted = TestClient(create_app(reloaded))
         for url in ["/portal/manager/reviews", f"/portal/manager/reviews/{first.review_id}"]:
             response = restarted.get(url, headers=manager)
