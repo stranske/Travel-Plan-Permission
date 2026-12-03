@@ -75,7 +75,7 @@ def test_workflow_python_pins_follow_standard() -> None:
         for step in integration_steps
         if "python-version" in step.get("with", {})
     ]
-    assert runtimes == ["3.14"]
+    assert runtimes == ["3.15"]
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
