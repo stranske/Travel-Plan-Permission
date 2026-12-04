@@ -421,6 +421,13 @@ def test_planner_distinct_identity_tuples_persist_and_replay_independently(
         assert legacy_status.status_code == 200
         assert legacy_status.json()["result_payload"]["execution_id"] == execution_id
 
+    other_proposal_id = identities[1]["proposal_id"]
+    mismatched_status = client.get(
+        f"/api/planner/proposals/{other_proposal_id}/executions/{execution_ids[0]}",
+        headers=AUTH_HEADER,
+    )
+    assert mismatched_status.status_code == 404
+
     repeat = client.post(
         "/api/planner/proposals",
         headers=AUTH_HEADER,
@@ -428,6 +435,14 @@ def test_planner_distinct_identity_tuples_persist_and_replay_independently(
     )
     assert repeat.status_code == 200
     assert str(repeat.json()["result_payload"]["execution_id"]) == execution_ids[0]
+
+    repeat_second = client.post(
+        "/api/planner/proposals",
+        headers=AUTH_HEADER,
+        json={"trip_plan": trip_plan, "request": identities[1]},
+    )
+    assert repeat_second.status_code == 200
+    assert str(repeat_second.json()["result_payload"]["execution_id"]) == execution_ids[1]
 
 
 def test_planner_legacy_execution_id_lookup_for_single_submission(monkeypatch) -> None:
