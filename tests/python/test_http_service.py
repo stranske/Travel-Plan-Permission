@@ -544,6 +544,17 @@ def test_planner_replays_persisted_legacy_submission_after_upgrade(monkeypatch, 
 
     upgraded_store = PlannerProposalStore(state_path=state_path)
     with TestClient(create_app(upgraded_store)) as client:
+        conflict = client.post(
+            "/api/planner/proposals",
+            headers=AUTH_HEADER,
+            json={
+                "trip_plan": trip_plan,
+                "request": original | {"payload": {"selected_options": ["flight-1"]}},
+            },
+        )
+        assert conflict.status_code == 409
+        assert set(upgraded_store.proposals_by_execution_id) == {legacy_id}
+
         second = client.post(
             "/api/planner/proposals",
             headers=AUTH_HEADER,
@@ -560,6 +571,14 @@ def test_planner_replays_persisted_legacy_submission_after_upgrade(monkeypatch, 
         )
         assert retry.status_code == 200
         assert retry.json() == first_response
+
+        second_retry = client.post(
+            "/api/planner/proposals",
+            headers=AUTH_HEADER,
+            json={"trip_plan": trip_plan, "request": distinct},
+        )
+        assert second_retry.status_code == 200
+        assert second_retry.json() == second.json()
         assert set(upgraded_store.proposals_by_execution_id) == {legacy_id, second_id}
 
         for execution_id, identity in ((legacy_id, original), (second_id, distinct)):

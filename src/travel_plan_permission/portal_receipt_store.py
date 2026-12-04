@@ -94,23 +94,29 @@ class PortalReceiptStoreMixin:
         request: PlannerProposalSubmissionRequest,
         auth_context: PlannerAuthContext | None,
     ) -> PlannerProposalOperationResponse | None:
-        """Replay an identical pre-upgrade submission with its original ownership checks."""
+        """Replay a pre-upgrade submission or reject changed content for its identity."""
 
         store = cast("PlannerProposalStore", self)
+        identity = (request.trip_id, request.proposal_id, request.proposal_version)
         legacy_ids = acceptable_proposal_execution_ids(
             trip_id=request.trip_id,
             proposal_id=request.proposal_id,
             proposal_version=request.proposal_version,
         ) - {execution_id}
         for legacy_id in legacy_ids:
+            prior = store.proposals_by_execution_id.get(legacy_id)
+            if prior is None:
+                continue
+            saved = prior.request
+            if (saved.trip_id, saved.proposal_id, saved.proposal_version) != identity:
+                continue
+            self.preserve_bound_submission(legacy_id, trip_plan, request, auth_context=auth_context)
             replayed = replay_stored_submission_response(
-                store.proposals_by_execution_id.get(legacy_id), trip_plan=trip_plan, request=request
+                prior, trip_plan=trip_plan, request=request
             )
-            if replayed is not None:
-                self.preserve_bound_submission(
-                    legacy_id, trip_plan, request, auth_context=auth_context
-                )
-                return replayed
+            if replayed is None:
+                raise HTTPException(status_code=409, detail="Stored proposal submission conflict.")
+            return replayed
         return None
 
     @_serialized_store_operation
