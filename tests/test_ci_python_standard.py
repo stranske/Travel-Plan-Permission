@@ -67,15 +67,19 @@ def test_workflow_python_pins_follow_standard() -> None:
         assert config["with"]["primary-python-version"] == "3.14"
         assert not config.get("continue-on-error", False)
 
-    integration_steps = workflows["portal-postgres-integration.yml"]["jobs"][
-        "postgres-integration"
-    ]["steps"]
-    runtimes = [
-        step["with"]["python-version"]
-        for step in integration_steps
-        if "python-version" in step.get("with", {})
-    ]
-    assert runtimes == ["3.15"]
+    for workflow_name, job_name in (
+        ("portal-postgres-integration.yml", "postgres-integration"),
+        ("pr-00-gate.yml", "postgres-integration"),
+    ):
+        integration_steps = workflows[workflow_name]["jobs"][job_name]["steps"]
+        runtimes = [
+            step["with"]["python-version"]
+            for step in integration_steps
+            if "python-version" in step.get("with", {})
+        ]
+        assert runtimes == ["3.15"], (
+            f"{workflow_name} {job_name} must run portal acceptance on Python 3.15"
+        )
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):

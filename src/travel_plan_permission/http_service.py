@@ -2389,6 +2389,7 @@ def create_app(
         title="Travel Plan Permission Planner Service",
         version="0.1.0",
         summary="Thin HTTP adapter over the planner-facing policy API builders.",
+        telemetry={"tracing": False, "metrics": False, "logs": False},
     )
     app.state.proposal_store = proposal_store
 
