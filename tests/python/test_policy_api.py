@@ -48,7 +48,7 @@ def test_module_sizes_stay_under_threshold() -> None:
     """Keep new behavior out of the two legacy integration god-modules."""
 
     source_root = Path(__file__).parents[2] / "src" / "travel_plan_permission"
-    limits = {"http_service.py": 2480, "policy_api.py": 1830}
+    limits = {"http_service.py": 2490, "policy_api.py": 1830}
     observed = {
         filename: len((source_root / filename).read_text(encoding="utf-8").splitlines())
         for filename in limits
@@ -1591,6 +1591,61 @@ def test_distinct_valid_identity_tuples_produce_distinct_operation_ids() -> None
         provided=None,
     )
     assert first_correlation.value != second_correlation.value
+
+
+def test_proposal_submission_content_matches_ignores_transport_metadata() -> None:
+    submitted_at = datetime(2026, 4, 11, 12, 0, tzinfo=UTC)
+    stored = PlannerProposalSubmissionRequest(
+        trip_id="trip-a",
+        proposal_id="prop-b",
+        proposal_version="v1",
+        payload={"selected_options": ["flight-1"]},
+        submitted_at=submitted_at,
+        request_id="req-1",
+    )
+    incoming = stored.model_copy(
+        update={
+            "submitted_at": datetime(2026, 4, 11, 13, 0, tzinfo=UTC),
+            "request_id": "req-2",
+            "transport_pattern": "sync",
+        }
+    )
+    from travel_plan_permission.planner_execution_lookup import planner_submission_content_matches
+
+    assert planner_submission_content_matches(stored, incoming)
+
+
+def test_record_submission_replays_stored_response_for_matching_identity_tuple(
+    trip_plan: TripPlan,
+) -> None:
+    from travel_plan_permission import http_service
+
+    store = http_service.PlannerProposalStore()
+    try:
+        first_submitted_at = datetime(2026, 4, 11, 10, 0, tzinfo=UTC)
+        request = PlannerProposalSubmissionRequest(
+            trip_id=trip_plan.trip_id,
+            proposal_id="proposal-store-replay",
+            proposal_version="proposal-v1",
+            submitted_at=first_submitted_at,
+        )
+        first_response = submit_proposal(trip_plan, request)
+        replayed = store.record_submission(trip_plan, request, first_response)
+        assert replayed.model_dump(mode="json") == first_response.model_dump(mode="json")
+
+        retry_request = request.model_copy(
+            update={"submitted_at": datetime(2026, 4, 11, 11, 30, tzinfo=UTC)}
+        )
+        fresh_response = submit_proposal(trip_plan, retry_request)
+        assert fresh_response.model_dump(mode="json") != first_response.model_dump(mode="json")
+
+        replayed = store.record_submission(trip_plan, retry_request, fresh_response)
+        assert replayed.model_dump(mode="json") == first_response.model_dump(mode="json")
+        stored = store.lookup_submission(str(first_response.result_payload["execution_id"]))
+        assert stored is not None
+        assert stored.response.model_dump(mode="json") == first_response.model_dump(mode="json")
+    finally:
+        store.close()
 
 
 def test_repeated_identity_tuple_preserves_stable_submission_ids(

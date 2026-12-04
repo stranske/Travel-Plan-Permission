@@ -143,13 +143,12 @@ def register_planner_api_routes(app: FastAPI, proposal_store: Any) -> None:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=str(exc),
             ) from exc
-        proposal_store.record_submission(
+        return proposal_store.record_submission(
             payload.trip_plan,
             payload.request,
             planner_response,
             auth_context=auth_context,
         )
-        return planner_response
 
     @app.get(
         "/api/planner/proposals/{proposal_id}/executions/{execution_id}",

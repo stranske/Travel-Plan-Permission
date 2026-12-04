@@ -5,7 +5,38 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from .http_contract_models import StoredProposal
-from .policy_api import acceptable_proposal_execution_ids
+from .models import TripPlan
+from .policy_api import PlannerProposalOperationResponse, acceptable_proposal_execution_ids
+from .policy_contract_models import PlannerProposalSubmissionRequest
+
+_PROPOSAL_SUBMISSION_CONTENT_FIELDS = ("trip_id", "proposal_id", "proposal_version", "payload")
+
+
+def planner_submission_content_matches(
+    stored: PlannerProposalSubmissionRequest,
+    incoming: PlannerProposalSubmissionRequest,
+) -> bool:
+    """Return whether two submissions share the same persisted proposal identity and payload."""
+
+    return all(
+        getattr(stored, field) == getattr(incoming, field)
+        for field in _PROPOSAL_SUBMISSION_CONTENT_FIELDS
+    )
+
+
+def replay_stored_submission_response(
+    prior: StoredProposal | None,
+    *,
+    trip_plan: TripPlan,
+    request: PlannerProposalSubmissionRequest,
+) -> PlannerProposalOperationResponse | None:
+    """Return the stored submission response when the incoming proposal content matches."""
+
+    if prior is None or prior.trip_plan != trip_plan:
+        return None
+    if not planner_submission_content_matches(prior.request, request):
+        return None
+    return prior.response.model_copy(deep=True)
 
 
 def resolve_proposal_submission(
