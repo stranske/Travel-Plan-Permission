@@ -1,5 +1,8 @@
 import ast
+import os
 import shlex
+import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -154,6 +157,48 @@ def test_gate_includes_postgres_integration_job() -> None:
         "tests/python/test_portal_postgres_integration.py" in command
         for command in test_commands
     ), "postgres-integration job must run test_portal_postgres_integration.py"
+
+
+def _gate_summarize_outputs(**overrides: str) -> dict[str, str]:
+    workflow = _workflow(GATE_WORKFLOW)
+    summarize_step = next(
+        step
+        for step in workflow["jobs"]["summary"]["steps"]
+        if step.get("id") == "summarize"
+    )
+    script = str(summarize_step["run"])
+    env = {
+        "DETECT_RESULT": "success",
+        "DELIVERY_SEAL_RESULT": "success",
+        "PYTHON_RESULT": "success",
+        "ORCHESTRATION_RESULT": "success",
+        "CROSS_REPO_SMOKE_RESULT": "success",
+        "POSTGRES_RESULT": "success",
+        **overrides,
+    }
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        output_path = Path(tmp_dir) / "github_output"
+        completed = subprocess.run(
+            ["bash", "-c", script],
+            env={**os.environ, **env, "GITHUB_OUTPUT": str(output_path)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+
+        parsed: dict[str, str] = {}
+        for line in output_path.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                parsed[key] = value
+        return parsed
+
+
+def test_gate_summary_fails_when_postgres_integration_fails() -> None:
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="failure")
+    assert outputs.get("state") == "failure"
+    assert "PostgreSQL portal acceptance failed" in outputs.get("description", "")
 
 
 def test_langgraph_target_validator_rejects_fallback_only_targets(tmp_path: Path) -> None:
