@@ -207,6 +207,7 @@ def register_planner_api_routes(
     def evaluation_result(
         request: Request,
         execution_id: str,
+        proposal_id: str | None = Query(default=None),
         authorization: str | None = Header(default=None),
     ) -> PlannerProposalEvaluationResult:
         auth_context = _authorize_request(
@@ -215,7 +216,9 @@ def register_planner_api_routes(
             route=_route_identifier(request),
         )
         projection = proposal_store.lookup_execution_projection(
-            execution_id, auth_context=auth_context
+            execution_id,
+            auth_context=auth_context,
+            proposal_id=proposal_id,
         )
         if projection is None:
             raise HTTPException(

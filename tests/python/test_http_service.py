@@ -423,6 +423,33 @@ def test_planner_distinct_identity_tuples_persist_and_replay_independently(
         assert legacy_status.status_code == 200
         assert legacy_status.json()["result_payload"]["execution_id"] == execution_id
 
+        legacy_evaluation = client.get(
+            f"/api/planner/executions/{legacy_execution_id}/evaluation-result",
+            headers=AUTH_HEADER,
+            params={"proposal_id": identity["proposal_id"]},
+        )
+        assert legacy_evaluation.status_code == 200
+        assert legacy_evaluation.json()["proposal_id"] == identity["proposal_id"]
+        assert legacy_evaluation.json()["proposal_version"] == identity["proposal_version"]
+
+    shared_legacy = policy_api_module._legacy_stable_operation_id(
+        "exec",
+        shared_trip_id,
+        identities[0]["proposal_id"],
+        identities[0]["proposal_version"],
+    )
+    assert shared_legacy == policy_api_module._legacy_stable_operation_id(
+        "exec",
+        shared_trip_id,
+        identities[1]["proposal_id"],
+        identities[1]["proposal_version"],
+    )
+    ambiguous_legacy_eval = client.get(
+        f"/api/planner/executions/{shared_legacy}/evaluation-result",
+        headers=AUTH_HEADER,
+    )
+    assert ambiguous_legacy_eval.status_code == 404
+
     other_proposal_id = identities[1]["proposal_id"]
     mismatched_status = client.get(
         f"/api/planner/proposals/{other_proposal_id}/executions/{execution_ids[0]}",
