@@ -1601,6 +1601,35 @@ def test_poll_execution_status_accepts_legacy_execution_id_encoding(
     assert response.result_payload["execution_id"] == submit_response.result_payload["execution_id"]
 
 
+def test_get_evaluation_result_accepts_legacy_execution_id_encoding(
+    trip_plan: TripPlan,
+) -> None:
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_plan.trip_id,
+        proposal_id="proposal-legacy-eval",
+        proposal_version="proposal-v4",
+    )
+    submit_response = submit_proposal(trip_plan, request)
+    legacy_execution_id = policy_api_module._legacy_stable_operation_id(
+        "exec",
+        request.trip_id,
+        request.proposal_id,
+        request.proposal_version,
+    )
+    evaluation_request = PlannerProposalEvaluationRequest(
+        trip_id=request.trip_id,
+        proposal_id=request.proposal_id,
+        proposal_version=request.proposal_version,
+        execution_id=legacy_execution_id,
+        requested_at=datetime(2026, 4, 11, 13, 25, tzinfo=UTC),
+    )
+
+    response = get_evaluation_result(trip_plan, evaluation_request)
+
+    assert response.proposal_id == request.proposal_id
+    assert legacy_execution_id != submit_response.result_payload["execution_id"]
+
+
 def test_get_evaluation_result_rejects_mismatched_execution_id(
     trip_plan: TripPlan,
 ) -> None:

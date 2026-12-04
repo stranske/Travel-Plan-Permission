@@ -167,7 +167,9 @@ def register_planner_api_routes(app: FastAPI, proposal_store: Any) -> None:
             route=_route_identifier(request),
         )
         projection = proposal_store.lookup_execution_projection(
-            execution_id, auth_context=auth_context
+            execution_id,
+            auth_context=auth_context,
+            proposal_id=proposal_id,
         )
         if projection is None:
             raise HTTPException(

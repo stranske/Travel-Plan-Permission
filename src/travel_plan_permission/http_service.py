@@ -86,6 +86,7 @@ from .planner_auth import (
     PlannerAuthMode,
     authenticate_request,
 )
+from .planner_execution_lookup import resolve_proposal_submission
 from .planner_http_routes import register_planner_api_routes
 from .policy_api import (
     PlannerPolicySnapshot,
@@ -635,16 +636,18 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             raise
 
     @_serialized_store_operation
-    def lookup_submission(self, execution_id: str) -> StoredProposal | None:
+    def lookup_submission(
+        self,
+        execution_id: str,
+        *,
+        proposal_id: str | None = None,
+    ) -> StoredProposal | None:
         """Return a previously stored proposal submission by execution identifier."""
 
-        stored = self.proposals_by_execution_id.get(execution_id)
-        if stored is None:
-            return None
-        return StoredProposal(
-            trip_plan=stored.trip_plan.model_copy(deep=True),
-            request=stored.request.model_copy(deep=True),
-            response=stored.response.model_copy(deep=True),
+        return resolve_proposal_submission(
+            execution_id,
+            self.proposals_by_execution_id,
+            proposal_id=proposal_id,
         )
 
     @_serialized_store_operation

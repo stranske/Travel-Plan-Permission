@@ -660,9 +660,11 @@ def _stable_operation_id(prefix: str, *parts: str) -> str:
     return f"{prefix}-{sha256(seed).hexdigest()[:12]}"
 
 
-def _acceptable_proposal_execution_ids(
+def acceptable_proposal_execution_ids(
     *, trip_id: str, proposal_id: str, proposal_version: str
 ) -> frozenset[str]:
+    """Return canonical and delimiter-joined legacy execution IDs for one proposal identity."""
+
     parts = (trip_id, proposal_id, proposal_version)
     return frozenset(
         {
@@ -680,7 +682,7 @@ def _require_known_proposal_execution_id(
     proposal_version: str,
     request_label: str,
 ) -> None:
-    acceptable = _acceptable_proposal_execution_ids(
+    acceptable = acceptable_proposal_execution_ids(
         trip_id=trip_id, proposal_id=proposal_id, proposal_version=proposal_version
     )
     if execution_id in acceptable:

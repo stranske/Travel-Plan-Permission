@@ -35,6 +35,9 @@ from travel_plan_permission import (
     planner_auth,
     portal_review,
 )
+from travel_plan_permission import (
+    policy_api as policy_api_module,
+)
 from travel_plan_permission.http_service import (
     PlannerProposalStore,
     PortalArtifact,
@@ -403,6 +406,21 @@ def test_planner_distinct_identity_tuples_persist_and_replay_independently(
         assert evaluation.status_code == 200
         assert evaluation.json()["proposal_id"] == identity["proposal_id"]
 
+        legacy_execution_id = policy_api_module._legacy_stable_operation_id(
+            "exec",
+            identity["trip_id"],
+            identity["proposal_id"],
+            identity["proposal_version"],
+        )
+        assert legacy_execution_id != execution_id
+
+        legacy_status = client.get(
+            f"/api/planner/proposals/{identity['proposal_id']}/executions/{legacy_execution_id}",
+            headers=AUTH_HEADER,
+        )
+        assert legacy_status.status_code == 200
+        assert legacy_status.json()["result_payload"]["execution_id"] == execution_id
+
     repeat = client.post(
         "/api/planner/proposals",
         headers=AUTH_HEADER,
@@ -410,6 +428,49 @@ def test_planner_distinct_identity_tuples_persist_and_replay_independently(
     )
     assert repeat.status_code == 200
     assert str(repeat.json()["result_payload"]["execution_id"]) == execution_ids[0]
+
+
+def test_planner_legacy_execution_id_lookup_for_single_submission(monkeypatch) -> None:
+    _set_runtime_env(monkeypatch)
+
+    client = TestClient(create_app(PlannerProposalStore()))
+    trip_plan = _load_fixture("proposal_submission.json")
+    request_payload = {
+        "trip_id": trip_plan["trip_id"],
+        "proposal_id": "legacy-lookup",
+        "proposal_version": "v1",
+    }
+    submit_response = client.post(
+        "/api/planner/proposals",
+        headers=AUTH_HEADER,
+        json={"trip_plan": trip_plan, "request": request_payload},
+    )
+    assert submit_response.status_code == 200
+    canonical_execution_id = str(submit_response.json()["result_payload"]["execution_id"])
+    legacy_execution_id = policy_api_module._legacy_stable_operation_id(
+        "exec",
+        request_payload["trip_id"],
+        request_payload["proposal_id"],
+        request_payload["proposal_version"],
+    )
+    assert legacy_execution_id != canonical_execution_id
+
+    legacy_status = client.get(
+        (
+            f"/api/planner/proposals/{request_payload['proposal_id']}"
+            f"/executions/{legacy_execution_id}"
+        ),
+        headers=AUTH_HEADER,
+    )
+    assert legacy_status.status_code == 200
+    assert legacy_status.json()["result_payload"]["execution_id"] == canonical_execution_id
+
+    legacy_evaluation = client.get(
+        f"/api/planner/executions/{legacy_execution_id}/evaluation-result",
+        headers=AUTH_HEADER,
+    )
+    assert legacy_evaluation.status_code == 200
+    assert legacy_evaluation.json()["proposal_id"] == request_payload["proposal_id"]
 
 
 def test_submission_status_and_evaluation_routes_round_trip(monkeypatch) -> None:

@@ -87,7 +87,11 @@ class PortalReceiptStoreMixin:
 
     @_serialized_store_operation
     def lookup_execution_projection(
-        self, execution_id: str, *, auth_context: PlannerAuthContext
+        self,
+        execution_id: str,
+        *,
+        auth_context: PlannerAuthContext,
+        proposal_id: str | None = None,
     ) -> tuple[StoredProposal, PortalDraft | None] | None:
         """Return a submission with the authoritative manager decision applied.
 
@@ -100,7 +104,7 @@ class PortalReceiptStoreMixin:
         """
 
         store = cast("PlannerProposalStore", self)
-        stored = store.lookup_submission(execution_id)
+        stored = store.lookup_submission(execution_id, proposal_id=proposal_id)
         if stored is None:
             return None
         draft = store.lookup_execution_draft(execution_id)
