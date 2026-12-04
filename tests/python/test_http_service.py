@@ -572,6 +572,30 @@ def test_planner_replays_persisted_legacy_submission_after_upgrade(monkeypatch, 
             assert evaluation.json()["proposal_id"] == identity["proposal_id"]
             assert evaluation.json()["proposal_version"] == identity["proposal_version"]
 
+        second_legacy_status = client.get(
+            f"/api/planner/proposals/{distinct['proposal_id']}/executions/{legacy_id}",
+            headers=AUTH_HEADER,
+        )
+        assert second_legacy_status.status_code == 200
+        assert second_legacy_status.json()["result_payload"]["execution_id"] == second_id
+
+        second_legacy_evaluation = client.get(
+            f"/api/planner/executions/{legacy_id}/evaluation-result",
+            headers=AUTH_HEADER,
+            params={"proposal_id": distinct["proposal_id"]},
+        )
+        assert second_legacy_evaluation.status_code == 200
+        assert second_legacy_evaluation.json()["proposal_id"] == distinct["proposal_id"]
+        assert second_legacy_evaluation.json()["proposal_version"] == distinct["proposal_version"]
+
+        original_legacy_evaluation = client.get(
+            f"/api/planner/executions/{legacy_id}/evaluation-result",
+            headers=AUTH_HEADER,
+        )
+        assert original_legacy_evaluation.status_code == 200
+        assert original_legacy_evaluation.json()["proposal_id"] == original["proposal_id"]
+        assert original_legacy_evaluation.json()["proposal_version"] == original["proposal_version"]
+
 
 def test_submission_status_and_evaluation_routes_round_trip(monkeypatch) -> None:
     _set_runtime_env(monkeypatch, provider="okta")

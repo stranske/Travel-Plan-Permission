@@ -17,6 +17,7 @@ from travel_plan_permission.planner_client import (
     PlannerJsonResponse,
     TravelPlanPermissionClient,
 )
+from travel_plan_permission.policy_api import acceptable_proposal_execution_ids
 from travel_plan_permission.security import Permission
 
 from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
@@ -571,16 +572,24 @@ def test_foreign_overwrite_cannot_replace_bound_execution(
 
 
 @pytest.mark.parametrize("payload_draft", [None, "another-draft"])
-def test_execution_reads_use_persisted_receipt_index(bound_execution, payload_draft):
+@pytest.mark.parametrize("use_legacy_id", [False, True])
+def test_execution_reads_use_persisted_receipt_index(bound_execution, payload_draft, use_legacy_id):
     client, store, receipt, original = bound_execution
-    stored = store.proposals_by_execution_id[receipt["execution_id"]]
+    execution_id = receipt["execution_id"]
+    stored = store.proposals_by_execution_id[execution_id]
     stored.request.payload.pop("draft_id", None)
     if payload_draft is not None:
         stored.request.payload["draft_id"] = payload_draft
     store._persist_state()
+    if use_legacy_id:
+        (execution_id,) = acceptable_proposal_execution_ids(
+            trip_id=original.request.trip_id,
+            proposal_id=original.request.proposal_id,
+            proposal_version=original.request.proposal_version,
+        ) - {execution_id}
     for url in (
-        f"/api/planner/proposals/{original.request.proposal_id}/executions/{receipt['execution_id']}",
-        f"/api/planner/executions/{receipt['execution_id']}/evaluation-result",
+        f"/api/planner/proposals/{original.request.proposal_id}/executions/{execution_id}",
+        f"/api/planner/executions/{execution_id}/evaluation-result",
     ):
         assert client.get(url, headers=auth("traveler-b")).status_code == 404
         assert client.get(url, headers=auth()).status_code == 200

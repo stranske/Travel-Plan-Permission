@@ -48,10 +48,9 @@ def resolve_proposal_submission(
     """Return the stored submission referenced by canonical or legacy execution ID."""
 
     direct = submissions.get(execution_id)
-    if direct is not None:
-        if proposal_id is not None and direct.request.proposal_id != proposal_id:
-            return None
+    if direct is not None and (proposal_id is None or direct.request.proposal_id == proposal_id):
         return _copy_submission(direct)
+    # A persisted legacy key can also be an alias for another proposal.
     matches = _matching_submissions(
         execution_id,
         submissions.values(),

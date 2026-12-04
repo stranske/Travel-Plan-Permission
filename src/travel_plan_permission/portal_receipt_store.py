@@ -135,13 +135,16 @@ class PortalReceiptStoreMixin:
         stored = store.lookup_submission(execution_id, proposal_id=proposal_id)
         if stored is None:
             return None
-        draft = store.lookup_execution_draft(execution_id)
+        stored_execution_id = stored.response.result_payload.get("execution_id")
+        if not isinstance(stored_execution_id, str):
+            return None
+        draft = store.lookup_execution_draft(stored_execution_id)
         if draft is None:
             return stored, None
         authorize_draft_owner(draft, auth_context)
         latest = draft.submission_response
         bound_execution = latest.result_payload.get("execution_id") if latest is not None else None
-        if bound_execution != execution_id:
+        if bound_execution != stored_execution_id:
             return stored, draft
         projected = stored.trip_plan.model_copy(deep=True)
         # Exception requests are keyed by draft, not carried by the snapshot.
