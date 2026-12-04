@@ -206,6 +206,32 @@ def test_gate_summary_fails_when_postgres_integration_fails() -> None:
     assert "PostgreSQL portal acceptance failed" in outputs.get("description", "")
 
 
+def test_gate_summary_job_enforces_failure_when_postgres_acceptance_fails() -> None:
+    """Mirror CI: summarize marks failure, then Enforce Gate success fails the job."""
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="failure")
+    assert outputs.get("state") == "failure"
+    description = outputs.get("description", "")
+    assert "PostgreSQL portal acceptance failed" in description
+
+    summary_job = _workflow(GATE_WORKFLOW)["jobs"]["summary"]
+    enforce_step = next(
+        step for step in summary_job["steps"] if step.get("name") == "Enforce Gate success"
+    )
+    assert enforce_step.get("if") == "${{ steps.summarize.outputs.state == 'failure' }}"
+    enforce_script = str(enforce_step["run"]).replace(
+        "${{ steps.summarize.outputs.description }}",
+        description,
+    )
+    completed = subprocess.run(
+        ["bash", "-c", enforce_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode != 0
+    assert "PostgreSQL portal acceptance failed" in completed.stderr
+
+
 def test_gate_summary_errors_when_postgres_integration_cancelled() -> None:
     outputs = _gate_summarize_outputs(POSTGRES_RESULT="cancelled")
     assert outputs.get("state") == "error"
