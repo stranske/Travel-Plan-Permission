@@ -218,6 +218,12 @@ def test_gate_summary_success_when_postgres_integration_succeeds() -> None:
     assert outputs.get("description") == "All checks passed"
 
 
+def test_gate_summary_success_when_postgres_integration_skipped() -> None:
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="skipped")
+    assert outputs.get("state") == "success"
+    assert outputs.get("description") == "All checks passed"
+
+
 def test_gate_summary_pending_when_postgres_integration_pending() -> None:
     outputs = _gate_summarize_outputs(POSTGRES_RESULT="pending")
     assert outputs.get("state") == "pending"
