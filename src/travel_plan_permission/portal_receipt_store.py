@@ -14,9 +14,11 @@ from .persistence.operations import (
     serialized_store_operation as _serialized_store_operation,
 )
 from .planner_auth import PlannerAuthContext, PlannerAuthMode
+from .planner_execution_lookup import replay_stored_submission_response
 from .policy_api import (
     PlannerProposalOperationResponse,
     PlannerProposalSubmissionRequest,
+    acceptable_proposal_execution_ids,
 )
 from .portal_receipts import PortalReceipt, authorize_draft_owner, owner_matches, receipt_for
 from .portal_review import PortalArtifact, PortalReviewState
@@ -84,6 +86,32 @@ class PortalReceiptStoreMixin:
                 raise HTTPException(status_code=409, detail="Submitted portal snapshot conflict.")
             return True
         return False
+
+    def replay_legacy_submission(
+        self,
+        execution_id: str,
+        trip_plan: TripPlan,
+        request: PlannerProposalSubmissionRequest,
+        auth_context: PlannerAuthContext | None,
+    ) -> PlannerProposalOperationResponse | None:
+        """Replay an identical pre-upgrade submission with its original ownership checks."""
+
+        store = cast("PlannerProposalStore", self)
+        legacy_ids = acceptable_proposal_execution_ids(
+            trip_id=request.trip_id,
+            proposal_id=request.proposal_id,
+            proposal_version=request.proposal_version,
+        ) - {execution_id}
+        for legacy_id in legacy_ids:
+            replayed = replay_stored_submission_response(
+                store.proposals_by_execution_id.get(legacy_id), trip_plan=trip_plan, request=request
+            )
+            if replayed is not None:
+                self.preserve_bound_submission(
+                    legacy_id, trip_plan, request, auth_context=auth_context
+                )
+                return replayed
+        return None
 
     @_serialized_store_operation
     def lookup_execution_projection(

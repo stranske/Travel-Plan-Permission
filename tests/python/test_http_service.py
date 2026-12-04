@@ -517,6 +517,62 @@ def test_planner_legacy_execution_id_lookup_for_single_submission(monkeypatch) -
     assert legacy_evaluation.json()["proposal_id"] == request_payload["proposal_id"]
 
 
+def test_planner_replays_persisted_legacy_submission_after_upgrade(monkeypatch, tmp_path) -> None:
+    _set_runtime_env(monkeypatch)
+    trip_plan = _load_fixture("proposal_submission.json")
+    original = {
+        "trip_id": trip_plan["trip_id"],
+        "proposal_id": "a:b",
+        "proposal_version": "c",
+    }
+    distinct = original | {"proposal_id": "a", "proposal_version": "b:c"}
+    state_path = tmp_path / "legacy-executions.sqlite3"
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            policy_api_module, "_stable_operation_id", policy_api_module._legacy_stable_operation_id
+        )
+        legacy_store = PlannerProposalStore(state_path=state_path)
+        with TestClient(create_app(legacy_store)) as client:
+            first = client.post(
+                "/api/planner/proposals",
+                headers=AUTH_HEADER,
+                json={"trip_plan": trip_plan, "request": original},
+            )
+            assert first.status_code == 200
+    first_response = first.json()
+    legacy_id = first_response["result_payload"]["execution_id"]
+
+    upgraded_store = PlannerProposalStore(state_path=state_path)
+    with TestClient(create_app(upgraded_store)) as client:
+        second = client.post(
+            "/api/planner/proposals",
+            headers=AUTH_HEADER,
+            json={"trip_plan": trip_plan, "request": distinct},
+        )
+        assert second.status_code == 200
+        second_id = second.json()["result_payload"]["execution_id"]
+        assert second_id != legacy_id
+
+        retry = client.post(
+            "/api/planner/proposals",
+            headers=AUTH_HEADER,
+            json={"trip_plan": trip_plan, "request": original},
+        )
+        assert retry.status_code == 200
+        assert retry.json() == first_response
+        assert set(upgraded_store.proposals_by_execution_id) == {legacy_id, second_id}
+
+        for execution_id, identity in ((legacy_id, original), (second_id, distinct)):
+            evaluation = client.get(
+                f"/api/planner/executions/{execution_id}/evaluation-result",
+                headers=AUTH_HEADER,
+                params={"proposal_id": identity["proposal_id"]},
+            )
+            assert evaluation.status_code == 200
+            assert evaluation.json()["proposal_id"] == identity["proposal_id"]
+            assert evaluation.json()["proposal_version"] == identity["proposal_version"]
+
+
 def test_submission_status_and_evaluation_routes_round_trip(monkeypatch) -> None:
     _set_runtime_env(monkeypatch, provider="okta")
 

@@ -572,6 +572,11 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         execution_id = response.result_payload.get("execution_id")
         if not isinstance(execution_id, str):
             raise ValueError("Planner proposal response missing required string execution_id")
+        prior_submission = self.proposals_by_execution_id.get(execution_id)
+        if prior_submission is None and not portal_resubmission:
+            replay = self.replay_legacy_submission(execution_id, trip_plan, request, auth_context)
+            if replay is not None:
+                return replay
         if self.preserve_bound_submission(
             execution_id,
             trip_plan,
@@ -579,13 +584,11 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             portal_resubmission=portal_resubmission,
             auth_context=auth_context,
         ):
-            prior = self.proposals_by_execution_id.get(execution_id)
             replayed = replay_stored_submission_response(
-                prior, trip_plan=trip_plan, request=request
+                prior_submission, trip_plan=trip_plan, request=request
             )
             return replayed if replayed is not None else response.model_copy(deep=True)
         prior_plan = self.plans_by_trip_id.get(trip_plan.trip_id)
-        prior_submission = self.proposals_by_execution_id.get(execution_id)
         if prior_submission is not None:
             assert_matching_proposal_execution_identity(
                 execution_id,
