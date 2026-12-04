@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING
 
 from fastapi import (
     Body,
@@ -37,10 +37,16 @@ from .policy_api import (
 )
 from .security import Permission
 
+if TYPE_CHECKING:
+    from .http_service import PlannerProposalStore
+
 _OPTIONAL_SNAPSHOT_BODY = Body(default=None)
 
 
-def register_planner_api_routes(app: FastAPI, proposal_store: Any) -> None:
+def register_planner_api_routes(
+    app: FastAPI,
+    proposal_store: PlannerProposalStore,
+) -> None:
     """Register readiness and planner API endpoints."""
 
     # Imported lazily to avoid a cycle while http_service assembles the app.
