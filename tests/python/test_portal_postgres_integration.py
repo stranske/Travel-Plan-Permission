@@ -149,3 +149,8 @@ def test_real_independent_services_preserve_concurrent_writers(service_factory):
     second.close()
     reopened = service_factory()
     assert len(ids) == 10 and set(reopened.portal_drafts_by_id) == set(ids)
+
+
+def test_gate_a2_deliberate_postgres_failure_probe() -> None:
+    if os.getenv("TPP_TEST_POSTGRES_ADMIN_URL"):
+        pytest.fail("A2 probe: Gate / gate must fail when postgres acceptance fails")
