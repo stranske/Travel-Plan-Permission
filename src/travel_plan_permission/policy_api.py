@@ -650,9 +650,50 @@ def _canonical_identity_tuple_bytes(*parts: str) -> bytes:
     return b"".join(chunks)
 
 
+def _legacy_stable_operation_id(prefix: str, *parts: str) -> str:
+    seed = ":".join(parts)
+    return f"{prefix}-{sha256(seed.encode('utf-8')).hexdigest()[:12]}"
+
+
 def _stable_operation_id(prefix: str, *parts: str) -> str:
     seed = _canonical_identity_tuple_bytes(*parts)
     return f"{prefix}-{sha256(seed).hexdigest()[:12]}"
+
+
+def _acceptable_proposal_execution_ids(
+    *, trip_id: str, proposal_id: str, proposal_version: str
+) -> frozenset[str]:
+    parts = (trip_id, proposal_id, proposal_version)
+    return frozenset(
+        {
+            _stable_operation_id("exec", *parts),
+            _legacy_stable_operation_id("exec", *parts),
+        }
+    )
+
+
+def _require_known_proposal_execution_id(
+    *,
+    execution_id: str,
+    trip_id: str,
+    proposal_id: str,
+    proposal_version: str,
+    request_label: str,
+) -> None:
+    acceptable = _acceptable_proposal_execution_ids(
+        trip_id=trip_id, proposal_id=proposal_id, proposal_version=proposal_version
+    )
+    if execution_id in acceptable:
+        return
+    expected = _proposal_execution_id(
+        trip_id=trip_id, proposal_id=proposal_id, proposal_version=proposal_version
+    )
+    raise ValueError(
+        f"{request_label}.execution_id does not match the stable "
+        "execution identifier for this trip/proposal/version: "
+        f"{execution_id!r} (expected one of {sorted(acceptable)!r}, "
+        f"current canonical {expected!r})"
+    )
 
 
 def assert_matching_proposal_execution_identity(
@@ -1375,17 +1416,13 @@ def poll_execution_status(
             f"{request.trip_id!r} != {plan.trip_id!r}"
         )
 
-    expected_execution_id = _proposal_execution_id(
+    _require_known_proposal_execution_id(
+        execution_id=request.execution_id,
         trip_id=request.trip_id,
         proposal_id=request.proposal_id,
         proposal_version=request.proposal_version,
+        request_label="PlannerProposalStatusRequest",
     )
-    if request.execution_id != expected_execution_id:
-        raise ValueError(
-            "PlannerProposalStatusRequest.execution_id does not match the stable "
-            "execution identifier for this trip/proposal/version: "
-            f"{request.execution_id!r} != {expected_execution_id!r}"
-        )
 
     requested_at = _coerce_utc(request.requested_at)
     request_id = _proposal_request_id(
@@ -1427,17 +1464,13 @@ def get_evaluation_result(
             f"{request.trip_id!r} != {plan.trip_id!r}"
         )
 
-    expected_execution_id = _proposal_execution_id(
+    _require_known_proposal_execution_id(
+        execution_id=request.execution_id,
         trip_id=request.trip_id,
         proposal_id=request.proposal_id,
         proposal_version=request.proposal_version,
+        request_label="PlannerProposalEvaluationRequest",
     )
-    if request.execution_id != expected_execution_id:
-        raise ValueError(
-            "PlannerProposalEvaluationRequest.execution_id does not match the stable "
-            "execution identifier for this trip/proposal/version: "
-            f"{request.execution_id!r} != {expected_execution_id!r}"
-        )
 
     requested_at = _coerce_utc(request.requested_at)
     request_id = _proposal_request_id(

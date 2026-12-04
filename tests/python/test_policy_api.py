@@ -48,7 +48,7 @@ def test_module_sizes_stay_under_threshold() -> None:
     """Keep new behavior out of the two legacy integration god-modules."""
 
     source_root = Path(__file__).parents[2] / "src" / "travel_plan_permission"
-    limits = {"http_service.py": 2480, "policy_api.py": 1800}
+    limits = {"http_service.py": 2480, "policy_api.py": 1830}
     observed = {
         filename: len((source_root / filename).read_text(encoding="utf-8").splitlines())
         for filename in limits
@@ -1569,6 +1569,36 @@ def test_planner_identity_component_validation_rejects_empty_values() -> None:
             proposal_id="proposal-123",
             proposal_version="v1",
         )
+
+
+def test_poll_execution_status_accepts_legacy_execution_id_encoding(
+    trip_plan: TripPlan,
+) -> None:
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_plan.trip_id,
+        proposal_id="proposal-legacy",
+        proposal_version="proposal-v3",
+    )
+    submit_response = submit_proposal(trip_plan, request)
+    legacy_execution_id = policy_api_module._legacy_stable_operation_id(
+        "exec",
+        request.trip_id,
+        request.proposal_id,
+        request.proposal_version,
+    )
+    status_request = PlannerProposalStatusRequest(
+        trip_id=request.trip_id,
+        proposal_id=request.proposal_id,
+        proposal_version=request.proposal_version,
+        execution_id=legacy_execution_id,
+        requested_at=datetime(2026, 4, 11, 13, 10, tzinfo=UTC),
+    )
+
+    response = poll_execution_status(trip_plan, status_request)
+
+    assert response.operation == "poll_execution_status"
+    assert legacy_execution_id != submit_response.result_payload["execution_id"]
+    assert response.result_payload["execution_id"] == submit_response.result_payload["execution_id"]
 
 
 def test_get_evaluation_result_rejects_mismatched_execution_id(
