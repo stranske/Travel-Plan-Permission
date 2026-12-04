@@ -149,22 +149,17 @@ def test_gate_includes_postgres_integration_job() -> None:
 
     postgres_job = workflow["jobs"]["postgres-integration"]
     test_commands = [
-        step["run"]
-        for step in postgres_job["steps"]
-        if isinstance(step.get("run"), str)
+        step["run"] for step in postgres_job["steps"] if isinstance(step.get("run"), str)
     ]
     assert any(
-        "tests/python/test_portal_postgres_integration.py" in command
-        for command in test_commands
+        "tests/python/test_portal_postgres_integration.py" in command for command in test_commands
     ), "postgres-integration job must run test_portal_postgres_integration.py"
 
 
 def _gate_summarize_outputs(**overrides: str) -> dict[str, str]:
     workflow = _workflow(GATE_WORKFLOW)
     summarize_step = next(
-        step
-        for step in workflow["jobs"]["summary"]["steps"]
-        if step.get("id") == "summarize"
+        step for step in workflow["jobs"]["summary"]["steps"] if step.get("id") == "summarize"
     )
     script = str(summarize_step["run"])
     env = {
@@ -199,6 +194,18 @@ def test_gate_summary_fails_when_postgres_integration_fails() -> None:
     outputs = _gate_summarize_outputs(POSTGRES_RESULT="failure")
     assert outputs.get("state") == "failure"
     assert "PostgreSQL portal acceptance failed" in outputs.get("description", "")
+
+
+def test_gate_summary_errors_when_postgres_integration_cancelled() -> None:
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="cancelled")
+    assert outputs.get("state") == "error"
+    assert "PostgreSQL portal acceptance cancelled" in outputs.get("description", "")
+
+
+def test_gate_summary_success_when_postgres_integration_succeeds() -> None:
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="success")
+    assert outputs.get("state") == "success"
+    assert outputs.get("description") == "All checks passed"
 
 
 def test_langgraph_target_validator_rejects_fallback_only_targets(tmp_path: Path) -> None:
