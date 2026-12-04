@@ -1578,6 +1578,20 @@ def test_distinct_valid_identity_tuples_produce_distinct_operation_ids() -> None
     )
     assert first_request != second_request
 
+    first_correlation = policy_api_module._proposal_correlation_id(
+        trip_id=first.trip_id,
+        proposal_id=first.proposal_id,
+        proposal_version=first.proposal_version,
+        provided=None,
+    )
+    second_correlation = policy_api_module._proposal_correlation_id(
+        trip_id=second.trip_id,
+        proposal_id=second.proposal_id,
+        proposal_version=second.proposal_version,
+        provided=None,
+    )
+    assert first_correlation.value != second_correlation.value
+
 
 def test_repeated_identity_tuple_preserves_stable_submission_ids(
     trip_plan: TripPlan,
