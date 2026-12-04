@@ -138,6 +138,24 @@ def test_gate_runs_langgraph_path_with_orchestration_extra() -> None:
     )
 
 
+def test_gate_includes_postgres_integration_job() -> None:
+    workflow = _workflow(GATE_WORKFLOW)
+    summary_job = workflow["jobs"]["summary"]
+    needs = summary_job["needs"]
+    assert "postgres-integration" in needs
+
+    postgres_job = workflow["jobs"]["postgres-integration"]
+    test_commands = [
+        step["run"]
+        for step in postgres_job["steps"]
+        if isinstance(step.get("run"), str)
+    ]
+    assert any(
+        "tests/python/test_portal_postgres_integration.py" in command
+        for command in test_commands
+    ), "postgres-integration job must run test_portal_postgres_integration.py"
+
+
 def test_langgraph_target_validator_rejects_fallback_only_targets(tmp_path: Path) -> None:
     test_file = tmp_path / "test_fallback_only.py"
     test_file.write_text(

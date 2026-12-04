@@ -369,9 +369,45 @@ jobs:
           path: ${{ github.workspace }}/_runtime/planner-service.log
           if-no-files-found: ignore
 
+  postgres-integration:
+    name: Real PostgreSQL portal acceptance
+    needs: detect
+    if: ${{ needs.detect.outputs.is_docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: portal_test
+          POSTGRES_PASSWORD: isolated_test_only
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U portal_test -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      TPP_TEST_POSTGRES_ADMIN_URL: postgresql://portal_test:isolated_test_only@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15"
+      - name: Install production PostgreSQL driver and test dependencies
+        run: python -m pip install -e ".[dev,postgres]"
+      - name: Run production service PostgreSQL acceptance and SQLite parity
+        run: |
+          test -n "${TPP_TEST_POSTGRES_ADMIN_URL:-}"
+          python -m pytest tests/python/test_portal_postgres_integration.py -q -rs --override-ini addopts=
+
   summary:
     name: gate-summary
-    needs: [detect, generated-delivery-seal, python-ci, orchestration-tests, cross-repo-smoke]
+    needs: [detect, generated-delivery-seal, python-ci, orchestration-tests, cross-repo-smoke, postgres-integration]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
@@ -397,6 +433,7 @@ jobs:
           PYTHON_RESULT: ${{ needs.python-ci.result || 'skipped' }}
           ORCHESTRATION_RESULT: ${{ needs.orchestration-tests.result || 'skipped' }}
           CROSS_REPO_SMOKE_RESULT: ${{ needs.cross-repo-smoke.result || 'skipped' }}
+          POSTGRES_RESULT: ${{ needs.postgres-integration.result || 'skipped' }}
         run: |
           set -euo pipefail
 
@@ -404,6 +441,7 @@ jobs:
           delivery_seal_result="${DELIVERY_SEAL_RESULT:-skipped}"
           orchestration_result="${ORCHESTRATION_RESULT:-skipped}"
           cross_repo_smoke_result="${CROSS_REPO_SMOKE_RESULT:-skipped}"
+          postgres_result="${POSTGRES_RESULT:-skipped}"
 
           # Collect failures and cancellations across all gate jobs.
           failed_desc=""
@@ -417,6 +455,8 @@ jobs:
             failed_desc="${failed_desc:+${failed_desc}; }orchestration tests failed"
           [[ "${cross_repo_smoke_result}" == "failure" ]] && \
             failed_desc="${failed_desc:+${failed_desc}; }cross-repo smoke failed"
+          [[ "${postgres_result}" == "failure" ]] && \
+            failed_desc="${failed_desc:+${failed_desc}; }PostgreSQL portal acceptance failed"
 
           [[ "${python_result}" == "cancelled" ]] && \
             cancelled_desc="${cancelled_desc:+${cancelled_desc}; }Python CI cancelled"
@@ -426,6 +466,8 @@ jobs:
             cancelled_desc="${cancelled_desc:+${cancelled_desc}; }orchestration tests cancelled"
           [[ "${cross_repo_smoke_result}" == "cancelled" ]] && \
             cancelled_desc="${cancelled_desc:+${cancelled_desc}; }cross-repo smoke cancelled"
+          [[ "${postgres_result}" == "cancelled" ]] && \
+            cancelled_desc="${cancelled_desc:+${cancelled_desc}; }PostgreSQL portal acceptance cancelled"
 
           if [[ -n "${failed_desc}" ]]; then
             state="failure"
@@ -436,12 +478,13 @@ jobs:
           elif [[ ("${python_result}" == "success" || "${python_result}" == "skipped") && \
                   ("${delivery_seal_result}" == "success" || "${delivery_seal_result}" == "skipped") && \
                   ("${orchestration_result}" == "success" || "${orchestration_result}" == "skipped") && \
-                  ("${cross_repo_smoke_result}" == "success" || "${cross_repo_smoke_result}" == "skipped") ]]; then
+                  ("${cross_repo_smoke_result}" == "success" || "${cross_repo_smoke_result}" == "skipped") && \
+                  ("${postgres_result}" == "success" || "${postgres_result}" == "skipped") ]]; then
             state="success"
             description="All checks passed"
           else
             state="pending"
-            description="Gate status pending (seal=${delivery_seal_result}, python=${python_result}, orchestration=${orchestration_result}, cross-repo-smoke=${cross_repo_smoke_result})"
+            description="Gate status pending (seal=${delivery_seal_result}, python=${python_result}, orchestration=${orchestration_result}, cross-repo-smoke=${cross_repo_smoke_result}, postgres=${postgres_result})"
           fi
 
           detect_result="${DETECT_RESULT:-skipped}"
