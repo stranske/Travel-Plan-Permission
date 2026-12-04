@@ -155,6 +155,16 @@ def test_gate_includes_postgres_integration_job() -> None:
         "tests/python/test_portal_postgres_integration.py" in command for command in test_commands
     ), "postgres-integration job must run test_portal_postgres_integration.py"
 
+    summarize_step = next(step for step in summary_job["steps"] if step.get("id") == "summarize")
+    postgres_result_env = summarize_step.get("env", {}).get("POSTGRES_RESULT", "")
+    assert (
+        "needs.postgres-integration.result" in postgres_result_env
+    ), "gate-summary must pass postgres-integration job result into POSTGRES_RESULT"
+
+    summarize_script = str(summarize_step["run"])
+    assert "postgres_result=" in summarize_script
+    assert "PostgreSQL portal acceptance failed" in summarize_script
+
 
 def _gate_summarize_outputs(**overrides: str) -> dict[str, str]:
     workflow = _workflow(GATE_WORKFLOW)
@@ -206,6 +216,12 @@ def test_gate_summary_success_when_postgres_integration_succeeds() -> None:
     outputs = _gate_summarize_outputs(POSTGRES_RESULT="success")
     assert outputs.get("state") == "success"
     assert outputs.get("description") == "All checks passed"
+
+
+def test_gate_summary_pending_when_postgres_integration_pending() -> None:
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="pending")
+    assert outputs.get("state") == "pending"
+    assert "postgres=pending" in outputs.get("description", "")
 
 
 def test_langgraph_target_validator_rejects_fallback_only_targets(tmp_path: Path) -> None:
