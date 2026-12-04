@@ -1501,6 +1501,40 @@ def test_colon_delimited_identity_components_no_longer_collide_in_stable_ids() -
     )
 
 
+def test_canonical_identity_tuple_bytes_length_prefix_avoids_join_collisions() -> None:
+    left = ("x", "a:b", "c")
+    right = ("x:a", "b", "c")
+    assert ":".join(left) == ":".join(right)
+    assert policy_api_module._canonical_identity_tuple_bytes(
+        *left
+    ) != policy_api_module._canonical_identity_tuple_bytes(*right)
+
+
+def test_assert_matching_proposal_execution_identity_rejects_identity_change() -> None:
+    stored = PlannerProposalSubmissionRequest(
+        trip_id="trip-a",
+        proposal_id="prop-b",
+        proposal_version="v1",
+    )
+    incoming = PlannerProposalSubmissionRequest(
+        trip_id="trip-a",
+        proposal_id="prop-b-swapped",
+        proposal_version="v1",
+    )
+    execution_id = policy_api_module._proposal_execution_id(
+        trip_id=stored.trip_id,
+        proposal_id=stored.proposal_id,
+        proposal_version=stored.proposal_version,
+    )
+
+    with pytest.raises(ValueError, match="Cannot replace an existing proposal execution"):
+        policy_api_module.assert_matching_proposal_execution_identity(
+            execution_id,
+            stored=stored,
+            incoming=incoming,
+        )
+
+
 def test_distinct_valid_identity_tuples_produce_distinct_operation_ids() -> None:
     first = PlannerProposalSubmissionRequest(
         trip_id="trip:one",
@@ -1566,6 +1600,15 @@ def test_planner_identity_component_validation_rejects_empty_values() -> None:
     with pytest.raises(ValidationError, match="non-empty"):
         PlannerProposalSubmissionRequest(
             trip_id="",
+            proposal_id="proposal-123",
+            proposal_version="v1",
+        )
+
+
+def test_planner_identity_component_validation_rejects_nul_characters() -> None:
+    with pytest.raises(ValidationError, match="NUL"):
+        PlannerProposalSubmissionRequest(
+            trip_id="trip\x00id",
             proposal_id="proposal-123",
             proposal_version="v1",
         )
