@@ -28,7 +28,13 @@ import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
-from travel_plan_permission import audit, canonical, http_service, planner_auth, portal_review
+from travel_plan_permission import (
+    audit,
+    canonical,
+    http_service,
+    planner_auth,
+    portal_review,
+)
 from travel_plan_permission.http_service import (
     PlannerProposalStore,
     PortalArtifact,
@@ -341,6 +347,69 @@ def test_snapshot_route_returns_planner_contract(monkeypatch) -> None:
     assert payload["trip_id"] == snapshot_request["trip_id"]
     assert payload["auth"]["endpoint"] == "GET /api/planner/policy-snapshot"
     assert payload["versioning"]["planner_known_policy_version"] == "d7a6d25a"
+
+
+def test_planner_distinct_identity_tuples_persist_and_replay_independently(
+    monkeypatch,
+) -> None:
+    _set_runtime_env(monkeypatch)
+
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+    trip_plan = _load_fixture("proposal_submission.json")
+    shared_trip_id = str(trip_plan["trip_id"])
+    identities = (
+        {
+            "trip_id": shared_trip_id,
+            "proposal_id": "a:b",
+            "proposal_version": "c",
+        },
+        {
+            "trip_id": shared_trip_id,
+            "proposal_id": "a",
+            "proposal_version": "b:c",
+        },
+    )
+    execution_ids: list[str] = []
+    for identity in identities:
+        response = client.post(
+            "/api/planner/proposals",
+            headers=AUTH_HEADER,
+            json={"trip_plan": trip_plan, "request": identity},
+        )
+        assert response.status_code == 200
+        execution_ids.append(str(response.json()["result_payload"]["execution_id"]))
+
+    assert len(set(execution_ids)) == 2
+
+    for identity, execution_id in zip(identities, execution_ids, strict=True):
+        stored = store.lookup_submission(execution_id)
+        assert stored is not None
+        assert stored.request.proposal_id == identity["proposal_id"]
+        assert stored.request.trip_id == identity["trip_id"]
+        assert stored.request.proposal_version == identity["proposal_version"]
+
+        status = client.get(
+            f"/api/planner/proposals/{identity['proposal_id']}/executions/{execution_id}",
+            headers=AUTH_HEADER,
+        )
+        assert status.status_code == 200
+        assert status.json()["result_payload"]["execution_id"] == execution_id
+
+        evaluation = client.get(
+            f"/api/planner/executions/{execution_id}/evaluation-result",
+            headers=AUTH_HEADER,
+        )
+        assert evaluation.status_code == 200
+        assert evaluation.json()["proposal_id"] == identity["proposal_id"]
+
+    repeat = client.post(
+        "/api/planner/proposals",
+        headers=AUTH_HEADER,
+        json={"trip_plan": trip_plan, "request": identities[0]},
+    )
+    assert repeat.status_code == 200
+    assert str(repeat.json()["result_payload"]["execution_id"]) == execution_ids[0]
 
 
 def test_submission_status_and_evaluation_routes_round_trip(monkeypatch) -> None:
@@ -658,7 +727,10 @@ def test_readyz_reports_conflicting_oidc_role_map_sources(monkeypatch, tmp_path:
     payload = response.json()
     assert payload["status"] == "misconfigured"
     assert payload["config"]["missing_config"] == []
-    assert payload["config"]["invalid_config"] == ["TPP_OIDC_ROLE_MAP", "TPP_OIDC_ROLE_MAP_FILE"]
+    assert payload["config"]["invalid_config"] == [
+        "TPP_OIDC_ROLE_MAP",
+        "TPP_OIDC_ROLE_MAP_FILE",
+    ]
     assert payload["config"]["oidc_role_map_configured"] is True
 
 
@@ -840,7 +912,9 @@ def test_trip_planner_handoff_prefills_form_without_url_data(monkeypatch) -> Non
     assert "SameSite=lax" in cookie
 
 
-def test_trip_planner_handoff_can_review_and_download_but_not_submit(monkeypatch) -> None:
+def test_trip_planner_handoff_can_review_and_download_but_not_submit(
+    monkeypatch,
+) -> None:
     _set_runtime_env(monkeypatch)
     store = PlannerProposalStore()
     client = TestClient(create_app(store))
@@ -934,7 +1008,11 @@ def test_direct_draft_scoped_review_session(monkeypatch, scheme) -> None:
     for decision in ("approve", "reject"):
         decide_exception = client.post(
             f"/portal/admin/exceptions/{draft_id}/0/decision?actor_role=approver",
-            data={"actor_id": "forged-approver", "decision": decision, "notes": "Cookie only."},
+            data={
+                "actor_id": "forged-approver",
+                "decision": decision,
+                "notes": "Cookie only.",
+            },
             follow_redirects=False,
         )
         assert decide_exception.status_code == 401
@@ -994,7 +1072,13 @@ def expense_auth_header(monkeypatch, tmp_path) -> dict[str, str]:
 
 @pytest.mark.parametrize(
     "permissions",
-    [None, (Permission.VIEW,), (Permission.CREATE,), (Permission.EXPORT,), tuple(Permission)],
+    [
+        None,
+        (Permission.VIEW,),
+        (Permission.CREATE,),
+        (Permission.EXPORT,),
+        tuple(Permission),
+    ],
     ids=["anonymous", "view-only", "create-only", "export-only", "all-permissions"],
 )
 @pytest.mark.usefixtures("expense_auth_header")
@@ -1082,7 +1166,8 @@ def test_expense_routes_enforce_permissions(monkeypatch, permissions) -> None:
         events_before = list(store.security.audit_log.events)
         for artifact_name in ("expense-csv", "expense-xlsx"):
             response = client.get(
-                f"/portal/expenses/{draft.draft_id}/artifacts/{artifact_name}", headers=headers
+                f"/portal/expenses/{draft.draft_id}/artifacts/{artifact_name}",
+                headers=headers,
             )
             assert response.status_code == 403
             assert "not approved" in response.json()["detail"]
@@ -1099,7 +1184,9 @@ def test_expense_portal_form_renders() -> None:
     assert "Receipt intake" in response.text
 
 
-def test_expense_portal_review_surfaces_missing_receipt_warning(expense_auth_header) -> None:
+def test_expense_portal_review_surfaces_missing_receipt_warning(
+    expense_auth_header,
+) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store)
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -1126,7 +1213,9 @@ def test_expense_portal_review_surfaces_missing_receipt_warning(expense_auth_hea
     assert store.expense_drafts_by_id
 
 
-def test_expense_portal_generates_exports_and_policy_warning(expense_auth_header) -> None:
+def test_expense_portal_generates_exports_and_policy_warning(
+    expense_auth_header,
+) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store)
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -1162,7 +1251,9 @@ def test_expense_portal_generates_exports_and_policy_warning(expense_auth_header
     assert f"{draft_id}.xlsx" in excel_export.headers["content-disposition"]
 
 
-def test_expense_portal_invalid_amount_returns_validation_error(expense_auth_header) -> None:
+def test_expense_portal_invalid_amount_returns_validation_error(
+    expense_auth_header,
+) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store)
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -1212,7 +1303,9 @@ def test_expense_portal_missing_approval_rules_returns_validation_error(
     )
 
 
-def test_expense_portal_caches_artifacts_with_persisted_draft_id(expense_auth_header) -> None:
+def test_expense_portal_caches_artifacts_with_persisted_draft_id(
+    expense_auth_header,
+) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store)
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -1237,7 +1330,9 @@ def test_expense_portal_caches_artifacts_with_persisted_draft_id(expense_auth_he
     assert b"EXP-PREVIEW" not in draft.cached_artifacts["expense-csv"].content
 
 
-def test_expense_artifact_download_revalidates_cached_linkage(expense_auth_header) -> None:
+def test_expense_artifact_download_revalidates_cached_linkage(
+    expense_auth_header,
+) -> None:
     store = PlannerProposalStore()
     review = _seed_manager_review(store)
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -1273,7 +1368,9 @@ def test_expense_artifact_download_revalidates_cached_linkage(expense_auth_heade
     assert excel_export.json() == csv_export.json()
 
 
-def test_expense_portal_rejects_invalid_decimal_input_without_saving(expense_auth_header) -> None:
+def test_expense_portal_rejects_invalid_decimal_input_without_saving(
+    expense_auth_header,
+) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store)
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -1291,7 +1388,9 @@ def test_expense_portal_rejects_invalid_decimal_input_without_saving(expense_aut
     assert not store.expense_drafts_by_id
 
 
-def test_expense_portal_blocks_export_when_approved_request_id_unknown(expense_auth_header) -> None:
+def test_expense_portal_blocks_export_when_approved_request_id_unknown(
+    expense_auth_header,
+) -> None:
     store = PlannerProposalStore()
     client = TestClient(create_app(store), headers=expense_auth_header)
     payload = _expense_form_payload()
@@ -1332,7 +1431,9 @@ def test_expense_portal_blocks_export_when_linkage_not_approved(
     assert not store.expense_drafts_by_id
 
 
-def test_expense_portal_blocks_export_when_traveler_name_mismatch(expense_auth_header) -> None:
+def test_expense_portal_blocks_export_when_traveler_name_mismatch(
+    expense_auth_header,
+) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store, traveler_name="Jamie Park")
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -1347,7 +1448,9 @@ def test_expense_portal_blocks_export_when_traveler_name_mismatch(expense_auth_h
     assert not store.expense_drafts_by_id
 
 
-def test_expense_portal_blocks_export_when_trip_id_mismatch(expense_auth_header) -> None:
+def test_expense_portal_blocks_export_when_trip_id_mismatch(
+    expense_auth_header,
+) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store, trip_id="TRIP-OTHER")
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -1362,7 +1465,9 @@ def test_expense_portal_blocks_export_when_trip_id_mismatch(expense_auth_header)
     assert not store.expense_drafts_by_id
 
 
-def test_expense_portal_bad_linkage_response_hides_export_actions(expense_auth_header) -> None:
+def test_expense_portal_bad_linkage_response_hides_export_actions(
+    expense_auth_header,
+) -> None:
     """Portal review route should not render export actions when linkage validation fails."""
     store = PlannerProposalStore()
     _seed_manager_review(store, traveler_name="Jamie Park")
@@ -1378,7 +1483,9 @@ def test_expense_portal_bad_linkage_response_hides_export_actions(expense_auth_h
     assert not store.expense_drafts_by_id
 
 
-def test_expense_portal_resolves_linkage_via_exception_request_store(expense_auth_header) -> None:
+def test_expense_portal_resolves_linkage_via_exception_request_store(
+    expense_auth_header,
+) -> None:
     store = PlannerProposalStore()
     portal_draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
     store.create_exception_request(
@@ -1688,7 +1795,9 @@ def test_expense_review_state_blocks_artifacts_on_trip_mismatch() -> None:
     assert state.artifacts == {}
 
 
-def test_expense_review_state_emits_artifacts_when_linkage_valid(receipt_hosted_delivery) -> None:
+def test_expense_review_state_emits_artifacts_when_linkage_valid(
+    receipt_hosted_delivery,
+) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store)
     answers = _expense_form_payload()
@@ -2602,7 +2711,9 @@ def test_portal_admin_console_surfaces_permissions_runtime_and_audit_history(
     assert "artifact_downloaded" in console.text
 
 
-def test_portal_admin_console_requires_authenticated_admin_permission(monkeypatch) -> None:
+def test_portal_admin_console_requires_authenticated_admin_permission(
+    monkeypatch,
+) -> None:
     _set_bootstrap_runtime_env(monkeypatch)
     store = PlannerProposalStore()
     client = TestClient(create_app(store))
@@ -2683,7 +2794,13 @@ def test_manager_review_detail_shows_debug_event_log_for_configure_permission(
 
 @pytest.mark.parametrize(
     ("credential", "expected_status"),
-    [("anonymous", 401), ("viewer", 403), ("handoff", 401), ("expired", 403), ("creator", 303)],
+    [
+        ("anonymous", 401),
+        ("viewer", 403),
+        ("handoff", 401),
+        ("expired", 403),
+        ("creator", 303),
+    ],
 )
 def test_exception_creation_requires_create_permission(
     monkeypatch, tmp_path: Path, credential: str, expected_status: int
@@ -2698,7 +2815,7 @@ def test_exception_creation_requires_create_permission(
     if credential in {"viewer", "creator"}:
         headers = _bootstrap_auth_header(
             subject="authenticated-creator",
-            permissions=(Permission.VIEW,) if credential == "viewer" else (Permission.CREATE,),
+            permissions=((Permission.VIEW,) if credential == "viewer" else (Permission.CREATE,)),
         )
     elif credential == "expired":
         token = mint_bootstrap_token(
@@ -2741,7 +2858,9 @@ def test_exception_creation_requires_create_permission(
         # Authorization must also precede draft lookup and malformed request parsing.
         assert (
             client.post(
-                "/portal/review/missing-draft/exceptions", headers=headers, content=b"invalid"
+                "/portal/review/missing-draft/exceptions",
+                headers=headers,
+                content=b"invalid",
             ).status_code
             == expected_status
         )
@@ -3115,7 +3234,8 @@ def test_expense_review_state_survives_restart(expense_auth_header, tmp_path) ->
     draft_id = match.group(1)
 
     second_client = TestClient(
-        create_app(PlannerProposalStore(state_path=state_path)), headers=expense_auth_header
+        create_app(PlannerProposalStore(state_path=state_path)),
+        headers=expense_auth_header,
     )
     restored = second_client.get(f"/portal/expenses/{draft_id}")
     csv_export = second_client.get(f"/portal/expenses/{draft_id}/artifacts/expense-csv")
@@ -3397,7 +3517,9 @@ def test_in_process_audit_log_survives_restart(tmp_path) -> None:
     )
 
 
-def test_audit_events_queryable_after_restart_for_auth_and_status_change(tmp_path) -> None:
+def test_audit_events_queryable_after_restart_for_auth_and_status_change(
+    tmp_path,
+) -> None:
     state_path = tmp_path / "portal-runtime-state.sqlite3"
 
     first_store = PlannerProposalStore(state_path=state_path)
@@ -3858,7 +3980,10 @@ def test_operator_docs_do_not_reference_legacy_portal_requests_paths() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
     local_plan = (repo_root / "docs" / "local-testing-plan.md").read_text(encoding="utf-8")
-    for label, text in (("README.md", readme), ("docs/local-testing-plan.md", local_plan)):
+    for label, text in (
+        ("README.md", readme),
+        ("docs/local-testing-plan.md", local_plan),
+    ):
         assert (
             "/portal/requests" not in text
         ), f"{label} still references removed /portal/requests paths"
@@ -4089,7 +4214,10 @@ def test_portal_receipt_delivery_configuration(
     assert "expires" not in local
 
     hosted = TestClient(
-        create_app(store, export_service=ExportService(receipt_delivery=receipt_hosted_delivery)),
+        create_app(
+            store,
+            export_service=ExportService(receipt_delivery=receipt_hosted_delivery),
+        ),
         headers=expense_auth_header,
     )
     hosted_review = hosted.post("/portal/expenses/review", data=_expense_form_payload())
@@ -4423,7 +4551,10 @@ def test_manager_review_resubmit_refreshes_trip_plan(monkeypatch, tmp_path) -> N
             after_resubmit_reload.close()
         reloaded = PlannerProposalStore(state_path=state_path)
         restarted = TestClient(create_app(reloaded))
-        for url in ["/portal/manager/reviews", f"/portal/manager/reviews/{first.review_id}"]:
+        for url in [
+            "/portal/manager/reviews",
+            f"/portal/manager/reviews/{first.review_id}",
+        ]:
             response = restarted.get(url, headers=manager)
             assert response.status_code == 200
             assert "CHANGED-TRAVELER" in response.text
@@ -4696,7 +4827,10 @@ def test_draft_correction_drops_stale_artifact_cache_write(monkeypatch, tmp_path
         assert render_started.wait(timeout=30)
         store.update_portal_draft_for_changes_requested(
             draft_id,
-            {**store.lookup_portal_draft(draft_id).answers, "traveler_name": "CHANGED-TRAVELER"},
+            {
+                **store.lookup_portal_draft(draft_id).answers,
+                "traveler_name": "CHANGED-TRAVELER",
+            },
             auth_context=traveler_context,
         )
     finally:
@@ -4819,7 +4953,10 @@ def test_draft_correction_denies_unauthorized_foreign_handoff_legacy_and_static_
         client.post(
             f"/portal/manager/reviews/{legacy_review.review_id}/decision",
             headers=manager,
-            data={"action": "request_changes", "rationale": "Legacy draft changes requested."},
+            data={
+                "action": "request_changes",
+                "rationale": "Legacy draft changes requested.",
+            },
             follow_redirects=False,
         ).status_code
         == 303
@@ -4967,7 +5104,9 @@ def test_draft_correction_rejects_foreign_identity_namespace_after_reload(
             provider="google",
         )
         manager_headers = _bootstrap_auth_header(
-            subject="manager", permissions=(Permission.VIEW, Permission.APPROVE), provider="google"
+            subject="manager",
+            permissions=(Permission.VIEW, Permission.APPROVE),
+            provider="google",
         )
     else:
         owner_headers = oidc_headers("traveler-a")
@@ -4999,7 +5138,9 @@ def test_draft_correction_rejects_foreign_identity_namespace_after_reload(
     if namespace == "provider":
         _set_bootstrap_runtime_env(monkeypatch, provider="okta")
         foreign_headers = _bootstrap_auth_header(
-            subject="traveler-a", permissions=(Permission.VIEW, Permission.CREATE), provider="okta"
+            subject="traveler-a",
+            permissions=(Permission.VIEW, Permission.CREATE),
+            provider="okta",
         )
     elif namespace == "auth_mode":
         _set_bootstrap_runtime_env(monkeypatch, provider="google")
@@ -5174,7 +5315,10 @@ def test_manager_review_refresh_only_after_changes_requested(status) -> None:
     snapshot.versioning.policy_version = "resubmitted-v2"
     result = before.policy_result.model_copy(update={"policy_version": "resubmitted-v2"})
     refreshed = store.manager_reviews.create_or_get(
-        draft_id=before.draft_id, trip_plan=plan, policy_snapshot=snapshot, policy_result=result
+        draft_id=before.draft_id,
+        trip_plan=plan,
+        policy_snapshot=snapshot,
+        policy_result=result,
     )
     if status is http_service.ReviewStatus.CHANGES_REQUESTED:
         assert refreshed.trip_plan.traveler_name == "UPDATED"
@@ -5801,7 +5945,13 @@ def test_manager_decision_http_process_restart(
         assert evaluation["exception_requirements"] == evaluation_before["exception_requirements"]
         assert evaluation["policy_result"] == evaluation_before["policy_result"]
         assert evaluation["policy_result"]["policy_version"]
-        for key in ("trip_id", "proposal_id", "proposal_version", "execution_id", "correlation_id"):
+        for key in (
+            "trip_id",
+            "proposal_id",
+            "proposal_version",
+            "execution_id",
+            "correlation_id",
+        ):
             assert evaluation[key] == evaluation_before[key], key
         assert status["proposal_status"]["proposal_id"] == evaluation["proposal_id"]
         for url in (receipt_url, status_url, evaluation_url):

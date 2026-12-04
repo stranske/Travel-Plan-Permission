@@ -572,7 +572,11 @@ def _issue_from_result(result: PolicyResult) -> PolicyIssue:
         code=result.rule_id,
         message=result.message,
         severity=_issue_severity(result),
-        context={"rule_id": result.rule_id, "severity": result.severity, "outcome": result.outcome},
+        context={
+            "rule_id": result.rule_id,
+            "severity": result.severity,
+            "outcome": result.outcome,
+        },
     )
 
 
@@ -636,9 +640,47 @@ def _planner_snapshot_etag(plan: TripPlan, *, policy_version: str) -> str:
     return f"{plan.trip_id}:{policy_version}:{_PLANNER_POLICY_CONTRACT_VERSION}:{plan_revision}"
 
 
+def _canonical_identity_tuple_bytes(*parts: str) -> bytes:
+    """Length-prefix UTF-8 components so delimiters inside a part cannot collide."""
+
+    chunks: list[bytes] = []
+    for part in parts:
+        encoded = part.encode("utf-8")
+        chunks.append(len(encoded).to_bytes(4, "big") + encoded)
+    return b"".join(chunks)
+
+
 def _stable_operation_id(prefix: str, *parts: str) -> str:
-    seed = ":".join(parts)
-    return f"{prefix}-{sha256(seed.encode('utf-8')).hexdigest()[:12]}"
+    seed = _canonical_identity_tuple_bytes(*parts)
+    return f"{prefix}-{sha256(seed).hexdigest()[:12]}"
+
+
+def assert_matching_proposal_execution_identity(
+    execution_id: str,
+    *,
+    stored: PlannerProposalSubmissionRequest,
+    incoming: PlannerProposalSubmissionRequest,
+) -> None:
+    """Reject replacing a persisted execution with a different proposal identity tuple."""
+
+    expected = _proposal_execution_id(
+        trip_id=stored.trip_id,
+        proposal_id=stored.proposal_id,
+        proposal_version=stored.proposal_version,
+    )
+    if execution_id != expected:
+        raise ValueError(
+            "Stored execution_id does not match the stable identifier for the saved proposal "
+            f"identity: {execution_id!r} != {expected!r}"
+        )
+    for field in ("trip_id", "proposal_id", "proposal_version"):
+        stored_value = getattr(stored, field)
+        incoming_value = getattr(incoming, field)
+        if stored_value != incoming_value:
+            raise ValueError(
+                "Cannot replace an existing proposal execution with a different identity "
+                f"component {field}: {incoming_value!r} != {stored_value!r}"
+            )
 
 
 def _proposal_request_id(

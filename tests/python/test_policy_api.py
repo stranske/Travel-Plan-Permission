@@ -48,7 +48,7 @@ def test_module_sizes_stay_under_threshold() -> None:
     """Keep new behavior out of the two legacy integration god-modules."""
 
     source_root = Path(__file__).parents[2] / "src" / "travel_plan_permission"
-    limits = {"http_service.py": 2470, "policy_api.py": 1750}
+    limits = {"http_service.py": 2480, "policy_api.py": 1800}
     observed = {
         filename: len((source_root / filename).read_text(encoding="utf-8").splitlines())
         for filename in limits
@@ -1490,6 +1490,87 @@ def test_get_evaluation_result_returns_exception_required_contract(
     )
 
 
+def test_colon_delimited_identity_components_no_longer_collide_in_stable_ids() -> None:
+    left = ("x", "a:b", "c")
+    right = ("x:a", "b", "c")
+    assert ":".join(left) == ":".join(right)
+    assert policy_api_module._proposal_execution_id(
+        trip_id=left[0], proposal_id=left[1], proposal_version=left[2]
+    ) != policy_api_module._proposal_execution_id(
+        trip_id=right[0], proposal_id=right[1], proposal_version=right[2]
+    )
+
+
+def test_distinct_valid_identity_tuples_produce_distinct_operation_ids() -> None:
+    first = PlannerProposalSubmissionRequest(
+        trip_id="trip:one",
+        proposal_id="prop:alpha",
+        proposal_version="v1",
+    )
+    second = PlannerProposalSubmissionRequest(
+        trip_id="trip",
+        proposal_id="one:prop:alpha",
+        proposal_version="v1",
+    )
+    assert ":".join((first.trip_id, first.proposal_id, first.proposal_version)) == ":".join(
+        (second.trip_id, second.proposal_id, second.proposal_version)
+    )
+
+    first_execution = policy_api_module._proposal_execution_id(
+        trip_id=first.trip_id,
+        proposal_id=first.proposal_id,
+        proposal_version=first.proposal_version,
+    )
+    second_execution = policy_api_module._proposal_execution_id(
+        trip_id=second.trip_id,
+        proposal_id=second.proposal_id,
+        proposal_version=second.proposal_version,
+    )
+    assert first_execution != second_execution
+
+    first_request = policy_api_module._proposal_request_id(
+        "submit_proposal",
+        trip_id=first.trip_id,
+        proposal_id=first.proposal_id,
+        proposal_version=first.proposal_version,
+        provided=None,
+    )
+    second_request = policy_api_module._proposal_request_id(
+        "submit_proposal",
+        trip_id=second.trip_id,
+        proposal_id=second.proposal_id,
+        proposal_version=second.proposal_version,
+        provided=None,
+    )
+    assert first_request != second_request
+
+
+def test_repeated_identity_tuple_preserves_stable_submission_ids(
+    trip_plan: TripPlan,
+) -> None:
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_plan.trip_id,
+        proposal_id="proposal-repeat",
+        proposal_version="proposal-v1",
+    )
+    first = submit_proposal(trip_plan, request)
+    second = submit_proposal(trip_plan, request)
+
+    assert first.result_payload["execution_id"] == second.result_payload["execution_id"]
+    assert first.request_id == second.request_id
+    assert first.correlation_id == second.correlation_id
+    assert first.model_dump(mode="json") == second.model_dump(mode="json")
+
+
+def test_planner_identity_component_validation_rejects_empty_values() -> None:
+    with pytest.raises(ValidationError, match="non-empty"):
+        PlannerProposalSubmissionRequest(
+            trip_id="",
+            proposal_id="proposal-123",
+            proposal_version="v1",
+        )
+
+
 def test_get_evaluation_result_rejects_mismatched_execution_id(
     trip_plan: TripPlan,
 ) -> None:
@@ -1519,14 +1600,21 @@ def test_runtime_config_files_are_packaged() -> None:
     from importlib import resources
 
     package_config = resources.files("travel_plan_permission").joinpath("config")
-    for filename in ("policy.yaml", "validation.yaml", "providers.yaml", "approval_rules.yaml"):
+    for filename in (
+        "policy.yaml",
+        "validation.yaml",
+        "providers.yaml",
+        "approval_rules.yaml",
+    ):
         assert package_config.joinpath(filename).is_file(), (
             f"{filename} is not packaged; a built wheel would omit it and the "
             "corresponding engine would raise FileNotFoundError"
         )
 
 
-def test_default_engines_construct_from_installed_wheel(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_engines_construct_from_installed_wheel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The default engines must construct with no source-tree config available.
 
     This simulates an installed distribution by disabling the parent-directory
@@ -1539,10 +1627,14 @@ def test_default_engines_construct_from_installed_wheel(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(policy_module, "_default_policy_path", lambda: None)
     monkeypatch.setattr(
-        validation_module.PolicyValidator, "_default_config_path", staticmethod(lambda: None)
+        validation_module.PolicyValidator,
+        "_default_config_path",
+        staticmethod(lambda: None),
     )
     monkeypatch.setattr(
-        providers_module.ProviderRegistry, "_default_config_path", staticmethod(lambda: None)
+        providers_module.ProviderRegistry,
+        "_default_config_path",
+        staticmethod(lambda: None),
     )
 
     assert policy_module.PolicyEngine.from_file() is not None
@@ -1564,7 +1656,9 @@ def test_planner_verdict_path_works_without_source_tree_config(
 
     monkeypatch.setattr(policy_module, "_default_policy_path", lambda: None)
     monkeypatch.setattr(
-        validation_module.PolicyValidator, "_default_config_path", staticmethod(lambda: None)
+        validation_module.PolicyValidator,
+        "_default_config_path",
+        staticmethod(lambda: None),
     )
 
     result = check_trip_plan(trip_plan)

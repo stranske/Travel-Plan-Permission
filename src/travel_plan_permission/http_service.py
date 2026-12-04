@@ -94,6 +94,7 @@ from .policy_api import (
     PlannerProposalStatusRequest,
     PlannerProposalSubmissionRequest,
     PolicyCheckResult,
+    assert_matching_proposal_execution_identity,
     check_trip_plan,
     get_policy_snapshot,
 )
@@ -580,6 +581,12 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             return
         prior_plan = self.plans_by_trip_id.get(trip_plan.trip_id)
         prior_submission = self.proposals_by_execution_id.get(execution_id)
+        if prior_submission is not None:
+            assert_matching_proposal_execution_identity(
+                execution_id,
+                stored=prior_submission.request,
+                incoming=request,
+            )
         prior_pending_count = len(self.pending_audit_events)
         self.plans_by_trip_id[trip_plan.trip_id] = trip_plan.model_copy(deep=True)
         self.proposals_by_execution_id[execution_id] = StoredProposal(
