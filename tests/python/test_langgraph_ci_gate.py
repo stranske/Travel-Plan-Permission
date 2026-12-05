@@ -353,6 +353,37 @@ def _gate_pr_git_fetch_specs() -> list[str]:
     return ordered
 
 
+def test_gate_pr_git_fetch_specs_uses_pr_number_from_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps({"pull_request": {"number": 1807}}), encoding="utf-8")
+    monkeypatch.delenv("GITHUB_HEAD_REF", raising=False)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+
+    assert _gate_pr_git_fetch_specs() == ["pull/1807/head"]
+
+
+def test_gate_pr_git_fetch_specs_keeps_head_ref_when_event_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_HEAD_REF", "feature-branch")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(tmp_path / "missing.json"))
+
+    assert _gate_pr_git_fetch_specs() == ["feature-branch"]
+
+
+def test_gate_pr_git_fetch_specs_deduplicates_matching_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps({"pull_request": {"number": 1807}}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_HEAD_REF", "pull/1807/head")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+
+    assert _gate_pr_git_fetch_specs() == ["pull/1807/head"]
+
+
 def _probe_is_ancestor_of_head(head: str | None = None) -> bool:
     """Return whether the recorded probe commit is an ancestor of the checkout HEAD.
 
