@@ -13,17 +13,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-class TestShellRedirectArtifacts:
-    """Tests for shell redirect artifacts at repository root."""
+def test_repository_root_has_no_shell_redirect_artifacts() -> None:
+    """Assert neither **Source:** nor = exists at the repository root."""
+    forbidden_paths = [
+        REPO_ROOT / "**Source:**",
+        REPO_ROOT / "=",
+    ]
 
-    def test_repository_root_has_no_shell_redirect_artifacts(self) -> None:
-        """Assert neither **Source:** nor = exists at the repository root."""
-        forbidden_paths = [
-            REPO_ROOT / "**Source:**",
-            REPO_ROOT / "=",
-        ]
-
-        for path in forbidden_paths:
-            assert not path.exists(), (
-                f"Shell redirect artifact found at repository root: {path}"
-            )
+    for path in forbidden_paths:
+        assert not path.exists(), (
+            f"Shell redirect artifact found at repository root: {path}"
+        )
