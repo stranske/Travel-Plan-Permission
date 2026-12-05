@@ -18,6 +18,5 @@ def test_test_modules_do_not_import_python_conftest() -> None:
         if any(snippet in text for snippet in _FORBIDDEN_SNIPPETS):
             offenders.append(path.name)
     assert not offenders, (
-        "Import portal helpers from portal_postgres_fixtures, not conftest: "
-        + ", ".join(offenders)
+        "Import portal helpers from portal_postgres_fixtures, not conftest: " + ", ".join(offenders)
     )
