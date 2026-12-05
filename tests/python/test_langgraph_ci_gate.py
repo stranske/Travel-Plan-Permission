@@ -4,6 +4,8 @@ import os
 import shlex
 import subprocess
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -23,22 +25,51 @@ GATE_POSTGRES_A2_GATE_DESCRIPTION = "PostgreSQL portal acceptance failed"
 GATE_POSTGRES_CHECK_RUN_NAME = "Real PostgreSQL portal acceptance"
 GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
 
+_COMMIT_CHECK_RUNS_CACHE: dict[str, list[dict[str, Any]]] = {}
+
+
+def _github_request_headers() -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
 
 def _github_api_get(path: str) -> dict[str, Any]:
+    """Fetch a GitHub REST payload; authenticate and retry when rate-limited."""
     url = f"https://api.github.com{path}"
-    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    assert isinstance(payload, dict)
-    return payload
+    last_error: urllib.error.HTTPError | None = None
+    for attempt in range(5):
+        request = urllib.request.Request(url, headers=_github_request_headers())
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            last_error = err
+            if err.code in {403, 429} and attempt < 4:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+        assert isinstance(payload, dict)
+        return payload
+    assert last_error is not None
+    raise last_error
 
 
 def _commit_check_runs(sha: str) -> list[dict[str, Any]]:
+    cached = _COMMIT_CHECK_RUNS_CACHE.get(sha)
+    if cached is not None:
+        return cached
     payload = _github_api_get(
         f"/repos/stranske/Travel-Plan-Permission/commits/{sha}/check-runs?per_page=100"
     )
     check_runs = payload.get("check_runs", [])
     assert isinstance(check_runs, list)
+    _COMMIT_CHECK_RUNS_CACHE[sha] = check_runs
     return check_runs
 
 
@@ -282,6 +313,7 @@ def test_gate_summary_fails_when_postgres_integration_fails() -> None:
     assert GATE_POSTGRES_A2_GATE_DESCRIPTION in outputs.get("description", "")
 
 
+@pytest.mark.xdist_group("gate_a2_github_api")
 def test_gate_a2_probe_commit_reported_postgres_failure_on_gate_context() -> None:
     """Issue #1804 acceptance: live Gate / gate failed on the deliberate postgres break."""
     payload = _github_api_get(
@@ -297,6 +329,7 @@ def test_gate_a2_probe_commit_reported_postgres_failure_on_gate_context() -> Non
     assert gate.get("description") == GATE_POSTGRES_A2_GATE_DESCRIPTION
 
 
+@pytest.mark.xdist_group("gate_a2_github_api")
 def test_gate_a2_probe_gate_summary_job_failed_in_actions() -> None:
     """PR test plan: Gate workflow gate-summary must fail when postgres acceptance breaks."""
     check_runs = _commit_check_runs(GATE_POSTGRES_A2_PROBE_SHA)
@@ -305,6 +338,7 @@ def test_gate_a2_probe_gate_summary_job_failed_in_actions() -> None:
     assert summary_runs[0].get("conclusion") == "failure"
 
 
+@pytest.mark.xdist_group("gate_a2_github_api")
 def test_gate_a2_probe_postgres_acceptance_jobs_failed_in_actions() -> None:
     """Deliberate postgres break must fail Real PostgreSQL portal acceptance (Gate and standalone)."""
     check_runs = _commit_check_runs(GATE_POSTGRES_A2_PROBE_SHA)
