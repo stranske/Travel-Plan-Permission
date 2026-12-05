@@ -200,6 +200,18 @@ def _gate_summarize_outputs(**overrides: str) -> dict[str, str]:
         return parsed
 
 
+def test_gate_summary_success_branch_requires_postgres_result() -> None:
+    """Success must not report green when postgres is still pending or failed."""
+    workflow = _workflow(GATE_WORKFLOW)
+    summarize_step = next(
+        step for step in workflow["jobs"]["summary"]["steps"] if step.get("id") == "summarize"
+    )
+    script = str(summarize_step["run"])
+    assert (
+        '("${postgres_result}" == "success" || "${postgres_result}" == "skipped")' in script
+    ), "gate-summary success branch must treat postgres-integration like other gate jobs"
+
+
 def test_gate_summary_fails_when_postgres_integration_fails() -> None:
     outputs = _gate_summarize_outputs(POSTGRES_RESULT="failure")
     assert outputs.get("state") == "failure"
