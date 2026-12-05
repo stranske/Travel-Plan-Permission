@@ -21,6 +21,8 @@ PORTAL_POSTGRES_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "portal-postgre
 # Recorded on issue #1804 A2 probe (commit 3818708c1cec421bfbee278147c259883fbc506e0):
 # Gate / gate reported failure with description "PostgreSQL portal acceptance failed".
 GATE_POSTGRES_A2_PROBE_SHA = "3818708c1cec421bfbee278147c259883fbc506e"
+# Recorded Gate workflow run for PR #1807 deliberate postgres break (A2 probe).
+GATE_POSTGRES_A2_ACTIONS_RUN_ID = 47414154695
 GATE_POSTGRES_A2_GATE_DESCRIPTION = "PostgreSQL portal acceptance failed"
 GATE_POSTGRES_CHECK_RUN_NAME = "Real PostgreSQL portal acceptance"
 GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
@@ -311,6 +313,19 @@ def test_gate_summary_fails_when_postgres_integration_fails() -> None:
     outputs = _gate_summarize_outputs(POSTGRES_RESULT="failure")
     assert outputs.get("state") == "failure"
     assert GATE_POSTGRES_A2_GATE_DESCRIPTION in outputs.get("description", "")
+
+
+@pytest.mark.xdist_group("gate_a2_github_api")
+def test_gate_a2_probe_pr_gate_workflow_failed_on_deliberate_postgres_break() -> None:
+    """PR #1807 Gate CI must fail when postgres acceptance is deliberately broken."""
+    payload = _github_api_get(
+        f"/repos/stranske/Travel-Plan-Permission/actions/runs/{GATE_POSTGRES_A2_ACTIONS_RUN_ID}"
+    )
+    assert payload.get("head_sha") == GATE_POSTGRES_A2_PROBE_SHA
+    assert payload.get("conclusion") == "failure"
+    pull_requests = payload.get("pull_requests") or []
+    pr_numbers = [entry.get("number") for entry in pull_requests if isinstance(entry, dict)]
+    assert 1807 in pr_numbers, pull_requests
 
 
 @pytest.mark.xdist_group("gate_a2_github_api")
