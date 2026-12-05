@@ -626,6 +626,68 @@ def test_planner_replays_persisted_legacy_submission_after_upgrade(monkeypatch, 
         assert original_legacy_evaluation.json()["proposal_version"] == original["proposal_version"]
 
 
+@pytest.mark.parametrize(
+    "proposal_version",
+    ["v1", "", "v\x001"],
+)
+def test_persisted_legacy_submissions_with_empty_and_nul_versions_survive_restart(
+    monkeypatch, tmp_path, proposal_version
+) -> None:
+    """Persisted submissions with empty or NUL-containing proposal versions survive restart."""
+    _set_runtime_env(monkeypatch)
+    trip_plan = _load_fixture("proposal_submission.json")
+    original = {
+        "trip_id": trip_plan["trip_id"],
+        "proposal_id": "proposal-normal",
+        "proposal_version": proposal_version,
+    }
+    state_path = tmp_path / "legacy-restart-test.sqlite3"
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            policy_api_module, "_stable_operation_id", policy_api_module._legacy_stable_operation_id
+        )
+        legacy_store = PlannerProposalStore(state_path=state_path)
+        with TestClient(create_app(legacy_store)) as client:
+            first = client.post(
+                "/api/planner/proposals",
+                headers=AUTH_HEADER,
+                json={"trip_plan": trip_plan, "request": original},
+            )
+            assert first.status_code == 200
+    first_response = first.json()
+    legacy_execution_id = first_response["result_payload"]["execution_id"]
+
+    upgraded_store = PlannerProposalStore(state_path=state_path)
+    with TestClient(create_app(upgraded_store)) as client:
+        retry = client.post(
+            "/api/planner/proposals",
+            headers=AUTH_HEADER,
+            json={"trip_plan": trip_plan, "request": original},
+        )
+        assert retry.status_code == 200
+        assert retry.json() == first_response
+        assert set(upgraded_store.proposals_by_execution_id) == {legacy_execution_id}
+
+        legacy_status = client.get(
+            f"/api/planner/proposals/{original['proposal_id']}/executions/{legacy_execution_id}",
+            headers=AUTH_HEADER,
+        )
+        assert legacy_status.status_code == 200
+        status_payload = legacy_status.json()["result_payload"]
+        assert status_payload["proposal_version"] == original["proposal_version"]
+        assert status_payload["execution_id"] == legacy_execution_id
+
+        legacy_evaluation = client.get(
+            f"/api/planner/executions/{legacy_execution_id}/evaluation-result",
+            headers=AUTH_HEADER,
+            params={"proposal_id": original["proposal_id"]},
+        )
+        assert legacy_evaluation.status_code == 200
+        eval_payload = legacy_evaluation.json()
+        assert eval_payload["proposal_version"] == original["proposal_version"]
+        assert eval_payload["execution_id"] == legacy_execution_id
+
+
 def test_submission_status_and_evaluation_routes_round_trip(monkeypatch) -> None:
     _set_runtime_env(monkeypatch, provider="okta")
 

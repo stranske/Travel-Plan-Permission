@@ -1665,22 +1665,28 @@ def test_repeated_identity_tuple_preserves_stable_submission_ids(
     assert first.model_dump(mode="json") == second.model_dump(mode="json")
 
 
-def test_planner_identity_component_validation_rejects_empty_values() -> None:
-    with pytest.raises(ValidationError, match="non-empty"):
-        PlannerProposalSubmissionRequest(
-            trip_id="",
-            proposal_id="proposal-123",
-            proposal_version="v1",
-        )
+def test_canonical_identity_tuple_bytes_encodes_empty_components() -> None:
+    """Length-prefixed encoding handles empty strings without collision."""
+    left = ("trip-a", "", "v1")
+    right = ("trip-a", "proposal-b", "")
+    assert policy_api_module._canonical_identity_tuple_bytes(*left) != policy_api_module._canonical_identity_tuple_bytes(
+        *right
+    )
+    assert policy_api_module._canonical_identity_tuple_bytes("trip-a", "", "v1") != policy_api_module._canonical_identity_tuple_bytes(
+        "trip-a", "proposal-b", "v1"
+    )
 
 
-def test_planner_identity_component_validation_rejects_nul_characters() -> None:
-    with pytest.raises(ValidationError, match="NUL"):
-        PlannerProposalSubmissionRequest(
-            trip_id="trip\x00id",
-            proposal_id="proposal-123",
-            proposal_version="v1",
-        )
+def test_canonical_identity_tuple_bytes_encodes_nul_components() -> None:
+    """Length-prefixed encoding handles NUL bytes in UTF-8 strings without collision."""
+    left = ("trip\x00id", "proposal-123", "v1")
+    right = ("trip-id", "proposal\x00123", "v1")
+    assert policy_api_module._canonical_identity_tuple_bytes(*left) != policy_api_module._canonical_identity_tuple_bytes(
+        *right
+    )
+    assert policy_api_module._canonical_identity_tuple_bytes("trip\x00id", "proposal-123", "v1") != policy_api_module._canonical_identity_tuple_bytes(
+        "trip-id", "proposal-123", "v1"
+    )
 
 
 def test_poll_execution_status_accepts_legacy_execution_id_encoding(
