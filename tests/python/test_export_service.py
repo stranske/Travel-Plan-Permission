@@ -160,13 +160,9 @@ def test_export_literal_text_without_lxml() -> None:
         "for text in ('\\r=1+1', ' \\t\\r\\n+1+1'):\n"
         '    test(text, "\'" + text)\n'
     )
-    src_root = test_file.resolve().parents[2] / "src"
-    pythonpath = os.pathsep.join(
-        part for part in (str(src_root), os.environ.get("PYTHONPATH", "")) if part
-    )
     result = subprocess.run(
         [sys.executable, "-c", code],
-        env={**os.environ, "OPENPYXL_LXML": "False", "PYTHONPATH": pythonpath},
+        env={**os.environ, "OPENPYXL_LXML": "False"},
         capture_output=True,
         text=True,
         timeout=30,
