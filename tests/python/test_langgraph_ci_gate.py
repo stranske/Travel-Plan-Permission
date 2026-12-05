@@ -29,9 +29,7 @@ GATE_POSTGRES_CHECK_RUN_NAME = "Real PostgreSQL portal acceptance"
 GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
 # Match ci.yml primary-python-version; live GitHub evidence runs on one matrix leg only.
 _PRIMARY_CI_PYTHON = (3, 14)
-_GATE_A2_FIXTURES = (
-    REPO_ROOT / "tests" / "fixtures" / "gate_a2_github_evidence"
-)
+_GATE_A2_FIXTURES = REPO_ROOT / "tests" / "fixtures" / "gate_a2_github_evidence"
 
 _COMMIT_CHECK_RUNS_CACHE: dict[str, list[dict[str, Any]]] = {}
 _ACTIONS_RUN_CACHE: dict[int, dict[str, Any]] = {}
@@ -101,7 +99,9 @@ def _github_api_get(path: str) -> dict[str, Any]:
     auth_modes = (False, True) if os.environ.get("GITHUB_ACTIONS") else (True, False)
     for attempt in range(5):
         for use_token in auth_modes:
-            request = urllib.request.Request(url, headers=_github_request_headers(use_token=use_token))
+            request = urllib.request.Request(
+                url, headers=_github_request_headers(use_token=use_token)
+            )
             try:
                 with urllib.request.urlopen(request, timeout=30) as response:
                     payload = json.loads(response.read().decode("utf-8"))
@@ -129,8 +129,7 @@ def _github_api_get(path: str) -> dict[str, Any]:
         if fixture_payload is not None:
             return fixture_payload
         pytest.skip(
-            "GitHub API rate limit exceeded and no offline fixture is configured for "
-            f"{path}"
+            "GitHub API rate limit exceeded and no offline fixture is configured for " f"{path}"
         )
     raise last_error
 
@@ -436,6 +435,51 @@ def _assert_a2_probe_postgres_acceptance_check_runs_failed() -> None:
         if run.get("name") == GATE_POSTGRES_CHECK_RUN_NAME and run.get("conclusion") == "failure"
     ]
     assert len(postgres_failures) >= 1, check_runs
+
+
+def _load_gate_a2_fixture(name: str) -> dict[str, Any]:
+    fixture_path = _GATE_A2_FIXTURES / name
+    assert fixture_path.is_file(), f"missing A2 probe fixture: {name}"
+    payload = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert isinstance(payload, dict)
+    return payload
+
+
+def test_recorded_a2_probe_fixtures_confirm_gate_gate_fails_on_deliberate_postgres_break() -> None:
+    """Recorded Gate CI evidence: deliberate postgres break must fail Gate / gate (offline)."""
+    run_payload = _load_gate_a2_fixture("actions_run.json")
+    assert run_payload.get("head_sha") == GATE_POSTGRES_A2_PROBE_SHA
+    assert run_payload.get("conclusion") == "failure"
+    assert "Gate" in str(run_payload.get("name") or "")
+    pr_numbers = [
+        entry.get("number")
+        for entry in (run_payload.get("pull_requests") or [])
+        if isinstance(entry, dict)
+    ]
+    assert 1807 in pr_numbers, pr_numbers
+
+    status_payload = _load_gate_a2_fixture("commit_status.json")
+    gate_statuses = [
+        status
+        for status in status_payload.get("statuses", [])
+        if status.get("context") == "Gate / gate"
+    ]
+    assert len(gate_statuses) == 1, gate_statuses
+    assert gate_statuses[0].get("state") == "failure"
+    assert gate_statuses[0].get("description") == GATE_POSTGRES_A2_GATE_DESCRIPTION
+
+    check_payload = _load_gate_a2_fixture("check_runs.json")
+    check_runs = check_payload.get("check_runs", [])
+    assert isinstance(check_runs, list)
+    summary_runs = [run for run in check_runs if run.get("name") == GATE_SUMMARY_CHECK_RUN_NAME]
+    assert len(summary_runs) == 1, summary_runs
+    assert summary_runs[0].get("conclusion") == "failure"
+    postgres_failures = [
+        run
+        for run in check_runs
+        if run.get("name") == GATE_POSTGRES_CHECK_RUN_NAME and run.get("conclusion") == "failure"
+    ]
+    assert postgres_failures, check_runs
 
 
 @pytest.mark.skipif(
