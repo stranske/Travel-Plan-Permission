@@ -1,6 +1,5 @@
 """Real ASGI/auth/persistence contract for owner-scoped portal receipts."""
 
-import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -21,7 +20,11 @@ from travel_plan_permission.planner_client import (
 from travel_plan_permission.policy_api import acceptable_proposal_execution_ids
 from travel_plan_permission.security import Permission
 
-from .portal_postgres_fixtures import configure_resolved_portal_backend, isolated_postgres_database
+from .portal_postgres_fixtures import (
+    configure_resolved_portal_backend,
+    isolated_postgres_database,
+    resolve_postgres_admin_url,
+)
 from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
 
 BASE = "/api/planner/portal-handoffs"
@@ -78,9 +81,7 @@ def portal_authority_client(request, tmp_path, monkeypatch):
     _set_bootstrap_runtime_env(monkeypatch)
     backend = request.param
     if backend == "postgres":
-        admin_url = os.getenv("TPP_TEST_POSTGRES_ADMIN_URL")
-        if not admin_url:
-            pytest.skip("Set TPP_TEST_POSTGRES_ADMIN_URL for the real-server arm")
+        admin_url = resolve_postgres_admin_url()
         with isolated_postgres_database(admin_url) as database_url:
             configure_resolved_portal_backend(monkeypatch, database_url)
             store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))

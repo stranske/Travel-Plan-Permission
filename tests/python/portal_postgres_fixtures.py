@@ -11,6 +11,27 @@ from uuid import uuid4
 import pytest
 
 
+def resolve_postgres_admin_url() -> str:
+    """Return the disposable-database admin URL or skip when Postgres is unavailable.
+
+    The full Python CI matrix does not start PostgreSQL. If the admin URL is present in
+    the environment but nothing is listening (for example a stray runner variable), pytest
+    must skip the postgres param arms instead of erroring during fixture setup.
+    """
+
+    admin_url = os.getenv("TPP_TEST_POSTGRES_ADMIN_URL")
+    if not admin_url:
+        pytest.skip("Set TPP_TEST_POSTGRES_ADMIN_URL for the real-server arm")
+    try:
+        import psycopg
+
+        with psycopg.connect(admin_url, autocommit=True, connect_timeout=3) as conn:
+            conn.execute("SELECT 1")
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL not reachable at {admin_url!r}: {exc}")
+    return admin_url
+
+
 @contextmanager
 def isolated_postgres_database(admin_url: str) -> Iterator[str]:
     """Mint a disposable database and drop it after the test arm completes."""
@@ -68,9 +89,7 @@ def portal_service_factory_impl(
         return service
 
     if request.param == "postgres":
-        admin_url = os.getenv("TPP_TEST_POSTGRES_ADMIN_URL")
-        if not admin_url:
-            pytest.skip("Set TPP_TEST_POSTGRES_ADMIN_URL for the real-server arm")
+        admin_url = resolve_postgres_admin_url()
         with isolated_postgres_database(admin_url) as url:
             database_url = url
             configure_resolved_portal_backend(monkeypatch, database_url)
