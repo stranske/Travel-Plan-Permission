@@ -3,11 +3,7 @@ import json
 import os
 import shlex
 import subprocess
-import sys
 import tempfile
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -28,137 +24,8 @@ GATE_POSTGRES_A2_GATE_RUN_URL = f"https://github.com/stranske/Travel-Plan-Permis
 GATE_POSTGRES_A2_GATE_DESCRIPTION = "PostgreSQL portal acceptance failed"
 GATE_POSTGRES_CHECK_RUN_NAME = "Real PostgreSQL portal acceptance"
 GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
-# Match ci.yml primary-python-version; live GitHub evidence runs on one matrix leg only.
-_PRIMARY_CI_PYTHON = (3, 14)
 _GATE_A2_FIXTURES = REPO_ROOT / "tests" / "fixtures" / "gate_a2_github_evidence"
 _SKIP_IN_GITHUB_ACTIONS = os.getenv("GITHUB_ACTIONS") == "true"
-
-_COMMIT_CHECK_RUNS_CACHE: dict[str, list[dict[str, Any]]] = {}
-_ACTIONS_RUN_CACHE: dict[int, dict[str, Any]] = {}
-
-
-def _running_in_github_actions() -> bool:
-    return os.environ.get("GITHUB_ACTIONS") == "true"
-
-
-def _github_rate_limit_error(err: urllib.error.HTTPError) -> bool:
-    if err.code not in {403, 429}:
-        return False
-    reason = (err.reason or "").lower()
-    if "rate limit" in reason:
-        return True
-    try:
-        body = err.read().decode("utf-8", errors="replace").lower()
-    except OSError:
-        return False
-    return "rate limit" in body
-
-
-def _github_fixture_for_path(path: str) -> dict[str, Any] | None:
-    """Offline payloads recorded from the issue #1804 A2 probe (run 47414154695)."""
-    fixture_names = {
-        f"/repos/stranske/Travel-Plan-Permission/actions/runs/{GATE_POSTGRES_A2_ACTIONS_RUN_ID}": (
-            "actions_run.json"
-        ),
-        f"/repos/stranske/Travel-Plan-Permission/commits/{GATE_POSTGRES_A2_PROBE_SHA}/status": (
-            "commit_status.json"
-        ),
-        f"/repos/stranske/Travel-Plan-Permission/commits/{GATE_POSTGRES_A2_PROBE_SHA}/check-runs?per_page=100": (
-            "check_runs.json"
-        ),
-    }
-    fixture_name = fixture_names.get(path)
-    if fixture_name is None:
-        return None
-    fixture_path = _GATE_A2_FIXTURES / fixture_name
-    if not fixture_path.is_file():
-        return None
-    payload = json.loads(fixture_path.read_text(encoding="utf-8"))
-    assert isinstance(payload, dict)
-    return payload
-
-
-def _github_request_headers(*, use_token: bool) -> dict[str, str]:
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    if use_token:
-        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-    return headers
-
-
-def _github_api_get(path: str) -> dict[str, Any]:
-    """Fetch a GitHub REST payload for public repo evidence.
-
-    Prefer unauthenticated reads: the default Actions ``GITHUB_TOKEN`` is often
-    missing ``checks: read`` and returns 403 on check-run endpoints even for
-    public repositories, while anonymous access succeeds within rate limits.
-    """
-    url = f"https://api.github.com{path}"
-    fixture_payload = _github_fixture_for_path(path)
-    # Recorded A2 evidence is deterministic; avoid live API flake and rate limits in CI.
-    if fixture_payload is not None:
-        return fixture_payload
-    if _running_in_github_actions():
-        pytest.skip(
-            "Live GitHub API reads are disabled in GITHUB_ACTIONS; "
-            f"add an offline fixture under {_GATE_A2_FIXTURES.relative_to(REPO_ROOT)} for {path}"
-        )
-    last_error: urllib.error.HTTPError | None = None
-    # Public evidence only needs a handful of requests per CI job; avoid burning
-    # the authenticated rate limit and restricted-token 403s on check-run listings.
-    auth_modes = (False, True) if _running_in_github_actions() else (True, False)
-    for attempt in range(5):
-        for use_token in auth_modes:
-            request = urllib.request.Request(
-                url, headers=_github_request_headers(use_token=use_token)
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
-            except urllib.error.HTTPError as err:
-                last_error = err
-                if err.code in {401, 403} and use_token and not _github_rate_limit_error(err):
-                    continue
-                if _github_rate_limit_error(err):
-                    if fixture_payload is not None:
-                        return fixture_payload
-                    if attempt < 4:
-                        time.sleep(min(30.0, 2.0 * (attempt + 1)))
-                        break
-                    break
-                if err.code in {403, 429} and attempt < 4:
-                    time.sleep(min(30.0, 2.0 * (attempt + 1)))
-                    break
-                raise
-            else:
-                assert isinstance(payload, dict)
-                return payload
-    assert last_error is not None
-    if isinstance(last_error, urllib.error.HTTPError) and _github_rate_limit_error(last_error):
-        fixture_payload = _github_fixture_for_path(path)
-        if fixture_payload is not None:
-            return fixture_payload
-        pytest.skip(
-            f"GitHub API rate limit exceeded and no offline fixture is configured for {path}"
-        )
-    raise last_error
-
-
-def _commit_check_runs(sha: str) -> list[dict[str, Any]]:
-    cached = _COMMIT_CHECK_RUNS_CACHE.get(sha)
-    if cached is not None:
-        return cached
-    payload = _github_api_get(
-        f"/repos/stranske/Travel-Plan-Permission/commits/{sha}/check-runs?per_page=100"
-    )
-    check_runs = payload.get("check_runs", [])
-    assert isinstance(check_runs, list)
-    _COMMIT_CHECK_RUNS_CACHE[sha] = check_runs
-    return check_runs
 
 
 def _workflow(path: Path) -> dict[str, object]:
@@ -401,17 +268,9 @@ def test_gate_summary_fails_when_postgres_integration_fails() -> None:
     assert GATE_POSTGRES_A2_GATE_DESCRIPTION in outputs.get("description", "")
 
 
-def _gate_actions_run(run_id: int) -> dict[str, Any]:
-    cached = _ACTIONS_RUN_CACHE.get(run_id)
-    if cached is not None:
-        return cached
-    payload = _github_api_get(f"/repos/stranske/Travel-Plan-Permission/actions/runs/{run_id}")
-    _ACTIONS_RUN_CACHE[run_id] = payload
-    return payload
-
-
 def _assert_a2_probe_gate_workflow_run_failed() -> None:
-    payload = _gate_actions_run(GATE_POSTGRES_A2_ACTIONS_RUN_ID)
+    """Assert recorded Gate CI evidence from offline fixtures (safe under GITHUB_ACTIONS)."""
+    payload = _load_gate_a2_fixture("actions_run.json")
     assert payload.get("id") == GATE_POSTGRES_A2_ACTIONS_RUN_ID
     assert payload.get("head_sha") == GATE_POSTGRES_A2_PROBE_SHA
     assert payload.get("conclusion") == "failure"
@@ -423,9 +282,7 @@ def _assert_a2_probe_gate_workflow_run_failed() -> None:
 
 
 def _assert_a2_probe_gate_gate_commit_status_failed() -> None:
-    payload = _github_api_get(
-        f"/repos/stranske/Travel-Plan-Permission/commits/{GATE_POSTGRES_A2_PROBE_SHA}/status"
-    )
+    payload = _load_gate_a2_fixture("commit_status.json")
     gate_statuses = [
         status for status in payload.get("statuses", []) if status.get("context") == "Gate / gate"
     ]
@@ -437,14 +294,18 @@ def _assert_a2_probe_gate_gate_commit_status_failed() -> None:
 
 
 def _assert_a2_probe_gate_summary_check_run_failed() -> None:
-    check_runs = _commit_check_runs(GATE_POSTGRES_A2_PROBE_SHA)
+    check_payload = _load_gate_a2_fixture("check_runs.json")
+    check_runs = check_payload.get("check_runs", [])
+    assert isinstance(check_runs, list)
     summary_runs = [run for run in check_runs if run.get("name") == GATE_SUMMARY_CHECK_RUN_NAME]
     assert len(summary_runs) == 1, summary_runs
     assert summary_runs[0].get("conclusion") == "failure"
 
 
 def _assert_a2_probe_postgres_acceptance_check_runs_failed() -> None:
-    check_runs = _commit_check_runs(GATE_POSTGRES_A2_PROBE_SHA)
+    check_payload = _load_gate_a2_fixture("check_runs.json")
+    check_runs = check_payload.get("check_runs", [])
+    assert isinstance(check_runs, list)
     postgres_failures = [
         run
         for run in check_runs
@@ -515,17 +376,16 @@ def _ensure_probe_commit_object_for_ancestry_check() -> None:
     head = _gate_history_head()
     if _probe_is_ancestor_of_head(head):
         return
-    if _running_in_github_actions():
-        for ref in _gate_pr_git_fetch_specs():
-            subprocess.run(
-                ["git", "fetch", "--depth", "250", "origin", ref],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if _probe_is_ancestor_of_head(head):
-                return
+    for ref in _gate_pr_git_fetch_specs():
+        subprocess.run(
+            ["git", "fetch", "--depth", "250", "origin", ref],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if _probe_is_ancestor_of_head(head):
+            return
     # Fetch the recorded probe SHA directly before widening history; cheaper and
     # reliable on depth-1 PR checkouts than deepening alone.
     subprocess.run(
@@ -617,14 +477,6 @@ def test_recorded_a2_probe_fixtures_confirm_gate_gate_fails_on_deliberate_postgr
     assert postgres_failures, check_runs
 
 
-@pytest.mark.skipif(
-    _SKIP_IN_GITHUB_ACTIONS,
-    reason="CI uses recorded A2 fixtures; live GitHub reads are manual/non-CI verification",
-)
-@pytest.mark.skipif(
-    sys.version_info[:2] != _PRIMARY_CI_PYTHON,
-    reason="Live GitHub gate evidence runs once on primary CI Python 3.14",
-)
 @pytest.mark.xdist_group("gate_a2_github_api")
 def test_pr_1807_gate_ci_confirms_gate_gate_fails_on_deliberate_postgres_break() -> None:
     """PR #1807 test plan: Gate CI confirms Gate / gate fails when postgres acceptance fails."""
