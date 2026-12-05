@@ -3,6 +3,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -26,6 +27,8 @@ GATE_POSTGRES_A2_ACTIONS_RUN_ID = 47414154695
 GATE_POSTGRES_A2_GATE_DESCRIPTION = "PostgreSQL portal acceptance failed"
 GATE_POSTGRES_CHECK_RUN_NAME = "Real PostgreSQL portal acceptance"
 GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
+# Match ci.yml primary-python-version; live GitHub evidence runs on one matrix leg only.
+_PRIMARY_CI_PYTHON = (3, 14)
 
 _COMMIT_CHECK_RUNS_CACHE: dict[str, list[dict[str, Any]]] = {}
 _ACTIONS_RUN_CACHE: dict[int, dict[str, Any]] = {}
@@ -66,7 +69,7 @@ def _github_api_get(path: str) -> dict[str, Any]:
                 if err.code in {401, 403} and use_token:
                     continue
                 if err.code in {403, 429} and attempt < 4:
-                    time.sleep(1.5 * (attempt + 1))
+                    time.sleep(min(30.0, 2.0 * (attempt + 1)))
                     break
                 raise
             else:
@@ -379,6 +382,10 @@ def _assert_a2_probe_postgres_acceptance_check_runs_failed() -> None:
     assert len(postgres_failures) >= 1, check_runs
 
 
+@pytest.mark.skipif(
+    sys.version_info[:2] != _PRIMARY_CI_PYTHON,
+    reason="Live GitHub gate evidence runs once on primary CI Python 3.14",
+)
 @pytest.mark.xdist_group("gate_a2_github_api")
 def test_pr_1807_gate_ci_confirms_gate_gate_fails_on_deliberate_postgres_break() -> None:
     """PR #1807 test plan: Gate CI confirms Gate / gate fails when postgres acceptance fails."""

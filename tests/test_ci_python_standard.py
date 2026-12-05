@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,18 @@ def _contains_old_runtime(value: Any) -> bool:
             if decoded != value:
                 return _contains_old_runtime(decoded)
     return str(value) == "3.12" or str(value).startswith("3.12.")
+
+
+def test_ci_coverage_payloads_are_not_tracked_in_git() -> None:
+    """Autofix must not commit pytest/coverage outputs; they confuse CI artifact caches."""
+    tracked = subprocess.run(
+        ["git", "ls-files", "coverage.json", "pytest-junit.xml"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    paths = [line for line in tracked.stdout.splitlines() if line.strip()]
+    assert not paths, f"Remove generated CI payloads from git tracking: {paths}"
 
 
 def test_workflow_python_pins_follow_standard() -> None:
