@@ -36,6 +36,7 @@ def _assert_product_contract(text: str) -> None:
     delimiter = [cell.strip() for cell in table_lines[1].strip().strip("|").split("|")]
     assert len(header) == len(delimiter) == 5, "Core functions table needs five columns"
     assert header[0] == "id", "Core functions table must start with the id column"
+    assert header[-1] == "status (live probe)", "Core functions status header must use the neutral live probe label"
     assert all(
         re.fullmatch(r":?-+:?", cell) for cell in delimiter
     ), "Core functions table delimiter must contain hyphens and optional colons"
@@ -119,6 +120,14 @@ def _assert_product_contract(text: str) -> None:
 
 def test_product_contract_lists_pp1_through_pp9_with_current_statuses() -> None:
     _assert_product_contract(CONTRACT.read_text(encoding="utf-8"))
+
+
+def test_product_contract_rejects_dated_status_header() -> None:
+    text = CONTRACT.read_text(encoding="utf-8")
+    dated_header = text.replace("| status (live probe) |", "| status 2026-09-20 |", 1)
+
+    with pytest.raises(AssertionError, match="Core functions status header must use the neutral"):
+        _assert_product_contract(dated_header)
 
 
 def test_pp6_lifecycle_test_avoids_direct_portal_draft_store_mutation() -> None:
