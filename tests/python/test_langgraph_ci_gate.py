@@ -448,10 +448,16 @@ def _load_gate_a2_fixture(name: str) -> dict[str, Any]:
     return payload
 
 
-def _probe_commit_object_available() -> bool:
+def _probe_is_ancestor_of_head() -> bool:
+    """Return whether the recorded probe commit is an ancestor of the checkout HEAD.
+
+    Shallow CI checkouts can contain the probe object (``git cat-file`` succeeds) without
+    wiring it into HEAD's history; only ``merge-base --is-ancestor`` reflects branch lineage.
+    """
     completed = subprocess.run(
-        ["git", "cat-file", "-e", f"{GATE_POSTGRES_A2_PROBE_SHA}^{{commit}}"],
+        ["git", "merge-base", "--is-ancestor", GATE_POSTGRES_A2_PROBE_SHA, "HEAD"],
         cwd=REPO_ROOT,
+        capture_output=True,
         check=False,
     )
     return completed.returncode == 0
@@ -459,32 +465,27 @@ def _probe_commit_object_available() -> bool:
 
 def _ensure_probe_commit_object_for_ancestry_check() -> None:
     """Shallow PR checkouts (depth 1) omit intermediate commits; deepen when needed."""
-    if _probe_commit_object_available():
+    if _probe_is_ancestor_of_head():
         return
     # Fetch the recorded probe SHA directly before widening history; cheaper and
     # reliable on depth-1 PR checkouts than deepening alone.
-    fetch_probe = subprocess.run(
+    subprocess.run(
         ["git", "fetch", "--depth", "1", "origin", GATE_POSTGRES_A2_PROBE_SHA],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         check=False,
     )
-    if fetch_probe.returncode != 0:
-        deepen = subprocess.run(
-            ["git", "fetch", "--deepen", "200", "origin"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if deepen.returncode != 0 or not _probe_commit_object_available():
-            pytest.skip(
-                "Cannot verify A2 probe ancestry without the probe commit locally; "
-                "offline fixtures still lock Gate / gate failure evidence"
-            )
-            return
-    if not _probe_commit_object_available():
+    if _probe_is_ancestor_of_head():
+        return
+    deepen = subprocess.run(
+        ["git", "fetch", "--deepen", "200", "origin"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if deepen.returncode != 0 or not _probe_is_ancestor_of_head():
         pytest.skip(
             "Cannot verify A2 probe ancestry without the probe commit locally; "
             "offline fixtures still lock Gate / gate failure evidence"
