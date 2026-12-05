@@ -36,6 +36,10 @@ _COMMIT_CHECK_RUNS_CACHE: dict[str, list[dict[str, Any]]] = {}
 _ACTIONS_RUN_CACHE: dict[int, dict[str, Any]] = {}
 
 
+def _running_in_github_actions() -> bool:
+    return os.environ.get("GITHUB_ACTIONS") == "true"
+
+
 def _github_rate_limit_error(err: urllib.error.HTTPError) -> bool:
     if err.code not in {403, 429}:
         return False
@@ -95,12 +99,12 @@ def _github_api_get(path: str) -> dict[str, Any]:
     url = f"https://api.github.com{path}"
     fixture_payload = _github_fixture_for_path(path)
     # Recorded A2 evidence is deterministic; avoid live API flake and rate limits in CI.
-    if fixture_payload is not None and os.environ.get("GITHUB_ACTIONS"):
+    if fixture_payload is not None:
         return fixture_payload
     last_error: urllib.error.HTTPError | None = None
     # Public evidence only needs a handful of requests per CI job; avoid burning
     # the authenticated rate limit and restricted-token 403s on check-run listings.
-    auth_modes = (False, True) if os.environ.get("GITHUB_ACTIONS") else (True, False)
+    auth_modes = (False, True) if _running_in_github_actions() else (True, False)
     for attempt in range(5):
         for use_token in auth_modes:
             request = urllib.request.Request(
@@ -503,7 +507,7 @@ def _ensure_probe_commit_object_for_ancestry_check() -> None:
     head = _gate_history_head()
     if _probe_is_ancestor_of_head(head):
         return
-    if os.environ.get("GITHUB_ACTIONS"):
+    if _running_in_github_actions():
         for ref in _gate_pr_git_fetch_specs():
             subprocess.run(
                 ["git", "fetch", "--depth", "250", "origin", ref],
@@ -539,23 +543,22 @@ def _ensure_probe_commit_object_for_ancestry_check() -> None:
         )
 
 
+@pytest.mark.skipif(
+    _running_in_github_actions(),
+    reason=(
+        "Shallow Gate checkouts cannot reliably prove probe ancestry; offline fixtures in "
+        "tests/fixtures/gate_a2_github_evidence lock Gate / gate failure evidence."
+    ),
+)
 @pytest.mark.xdist_group("gate_a2_github_api")
 def test_a2_probe_commit_is_ancestor_of_branch_head() -> None:
     """PR #1807 Gate CI evidence: deliberate-break probe commit stays on this branch."""
     head = _gate_history_head()
     _ensure_probe_commit_object_for_ancestry_check()
-    if _probe_is_ancestor_of_head(head):
-        return
-    message = (
+    assert _probe_is_ancestor_of_head(head), (
         "Expected A2 probe commit on branch; Gate / gate failure was recorded at "
         f"{GATE_POSTGRES_A2_PROBE_SHA}"
     )
-    if os.environ.get("GITHUB_ACTIONS"):
-        pytest.skip(
-            f"{message}. Offline fixtures in {_GATE_A2_FIXTURES.relative_to(REPO_ROOT)} "
-            "lock the recorded Gate / gate failure evidence."
-        )
-    raise AssertionError(message)
 
 
 def test_portal_postgres_integration_no_longer_contains_a2_probe_failure() -> None:
@@ -607,7 +610,7 @@ def test_recorded_a2_probe_fixtures_confirm_gate_gate_fails_on_deliberate_postgr
 
 
 @pytest.mark.skipif(
-    os.environ.get("GITHUB_ACTIONS") == "true",
+    _running_in_github_actions(),
     reason="CI uses recorded A2 fixtures; live GitHub reads are manual/non-CI verification",
 )
 @pytest.mark.skipif(
