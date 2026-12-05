@@ -315,26 +315,23 @@ def test_gate_summary_fails_when_postgres_integration_fails() -> None:
     assert GATE_POSTGRES_A2_GATE_DESCRIPTION in outputs.get("description", "")
 
 
-@pytest.mark.xdist_group("gate_a2_github_api")
-def test_gate_a2_probe_pr_gate_workflow_failed_on_deliberate_postgres_break() -> None:
-    """PR #1807 Gate CI must fail when postgres acceptance is deliberately broken."""
+def _assert_a2_probe_gate_workflow_run_failed() -> None:
     payload = _github_api_get(
         f"/repos/stranske/Travel-Plan-Permission/actions/runs/{GATE_POSTGRES_A2_ACTIONS_RUN_ID}"
     )
     assert payload.get("head_sha") == GATE_POSTGRES_A2_PROBE_SHA
     assert payload.get("conclusion") == "failure"
+    workflow_name = str(payload.get("name") or "")
+    assert "Gate" in workflow_name, workflow_name
     pull_requests = payload.get("pull_requests") or []
     pr_numbers = [entry.get("number") for entry in pull_requests if isinstance(entry, dict)]
     assert 1807 in pr_numbers, pull_requests
 
 
-@pytest.mark.xdist_group("gate_a2_github_api")
-def test_gate_a2_probe_commit_reported_postgres_failure_on_gate_context() -> None:
-    """Issue #1804 acceptance: live Gate / gate failed on the deliberate postgres break."""
+def _assert_a2_probe_gate_gate_commit_status_failed() -> None:
     payload = _github_api_get(
         f"/repos/stranske/Travel-Plan-Permission/commits/{GATE_POSTGRES_A2_PROBE_SHA}/status"
     )
-
     gate_statuses = [
         status for status in payload.get("statuses", []) if status.get("context") == "Gate / gate"
     ]
@@ -344,18 +341,14 @@ def test_gate_a2_probe_commit_reported_postgres_failure_on_gate_context() -> Non
     assert gate.get("description") == GATE_POSTGRES_A2_GATE_DESCRIPTION
 
 
-@pytest.mark.xdist_group("gate_a2_github_api")
-def test_gate_a2_probe_gate_summary_job_failed_in_actions() -> None:
-    """PR test plan: Gate workflow gate-summary must fail when postgres acceptance breaks."""
+def _assert_a2_probe_gate_summary_check_run_failed() -> None:
     check_runs = _commit_check_runs(GATE_POSTGRES_A2_PROBE_SHA)
     summary_runs = [run for run in check_runs if run.get("name") == GATE_SUMMARY_CHECK_RUN_NAME]
     assert len(summary_runs) == 1, summary_runs
     assert summary_runs[0].get("conclusion") == "failure"
 
 
-@pytest.mark.xdist_group("gate_a2_github_api")
-def test_gate_a2_probe_postgres_acceptance_jobs_failed_in_actions() -> None:
-    """Deliberate postgres break must fail Real PostgreSQL portal acceptance (Gate and standalone)."""
+def _assert_a2_probe_postgres_acceptance_check_runs_failed() -> None:
     check_runs = _commit_check_runs(GATE_POSTGRES_A2_PROBE_SHA)
     postgres_failures = [
         run
@@ -363,6 +356,39 @@ def test_gate_a2_probe_postgres_acceptance_jobs_failed_in_actions() -> None:
         if run.get("name") == GATE_POSTGRES_CHECK_RUN_NAME and run.get("conclusion") == "failure"
     ]
     assert len(postgres_failures) >= 1, check_runs
+
+
+@pytest.mark.xdist_group("gate_a2_github_api")
+def test_gate_a2_probe_pr_gate_workflow_failed_on_deliberate_postgres_break() -> None:
+    """PR #1807 Gate CI must fail when postgres acceptance is deliberately broken."""
+    _assert_a2_probe_gate_workflow_run_failed()
+
+
+@pytest.mark.xdist_group("gate_a2_github_api")
+def test_gate_a2_probe_commit_reported_postgres_failure_on_gate_context() -> None:
+    """Issue #1804 acceptance: live Gate / gate failed on the deliberate postgres break."""
+    _assert_a2_probe_gate_gate_commit_status_failed()
+
+
+@pytest.mark.xdist_group("gate_a2_github_api")
+def test_gate_a2_probe_gate_summary_job_failed_in_actions() -> None:
+    """PR test plan: Gate workflow gate-summary must fail when postgres acceptance breaks."""
+    _assert_a2_probe_gate_summary_check_run_failed()
+
+
+@pytest.mark.xdist_group("gate_a2_github_api")
+def test_gate_a2_probe_postgres_acceptance_jobs_failed_in_actions() -> None:
+    """Deliberate postgres break must fail Real PostgreSQL portal acceptance (Gate and standalone)."""
+    _assert_a2_probe_postgres_acceptance_check_runs_failed()
+
+
+@pytest.mark.xdist_group("gate_a2_github_api")
+def test_pr_1807_gate_ci_confirms_gate_gate_fails_on_deliberate_postgres_break() -> None:
+    """PR #1807 test plan: Gate CI confirms Gate / gate fails when postgres acceptance fails."""
+    _assert_a2_probe_gate_workflow_run_failed()
+    _assert_a2_probe_gate_gate_commit_status_failed()
+    _assert_a2_probe_gate_summary_check_run_failed()
+    _assert_a2_probe_postgres_acceptance_check_runs_failed()
 
 
 def test_gate_postgres_failure_surfaces_on_gate_gate_commit_status() -> None:
