@@ -102,6 +102,11 @@ def _github_api_get(path: str) -> dict[str, Any]:
     # Recorded A2 evidence is deterministic; avoid live API flake and rate limits in CI.
     if fixture_payload is not None:
         return fixture_payload
+    if _running_in_github_actions():
+        pytest.skip(
+            "Live GitHub API reads are disabled in GITHUB_ACTIONS; "
+            f"add an offline fixture under {_GATE_A2_FIXTURES.relative_to(REPO_ROOT)} for {path}"
+        )
     last_error: urllib.error.HTTPError | None = None
     # Public evidence only needs a handful of requests per CI job; avoid burning
     # the authenticated rate limit and restricted-token 403s on check-run listings.
@@ -138,7 +143,7 @@ def _github_api_get(path: str) -> dict[str, Any]:
         if fixture_payload is not None:
             return fixture_payload
         pytest.skip(
-            "GitHub API rate limit exceeded and no offline fixture is configured for " f"{path}"
+            f"GitHub API rate limit exceeded and no offline fixture is configured for {path}"
         )
     raise last_error
 
@@ -335,9 +340,9 @@ def test_gate_includes_postgres_integration_job() -> None:
 
     summarize_step = next(step for step in summary_job["steps"] if step.get("id") == "summarize")
     postgres_result_env = summarize_step.get("env", {}).get("POSTGRES_RESULT", "")
-    assert (
-        "needs.postgres-integration.result" in postgres_result_env
-    ), "gate-summary must pass postgres-integration job result into POSTGRES_RESULT"
+    assert "needs.postgres-integration.result" in postgres_result_env, (
+        "gate-summary must pass postgres-integration job result into POSTGRES_RESULT"
+    )
 
     summarize_script = str(summarize_step["run"])
     assert "postgres_result=" in summarize_script
@@ -385,9 +390,9 @@ def test_gate_summary_success_branch_requires_postgres_result() -> None:
         step for step in workflow["jobs"]["summary"]["steps"] if step.get("id") == "summarize"
     )
     script = str(summarize_step["run"])
-    assert (
-        '("${postgres_result}" == "success" || "${postgres_result}" == "skipped")' in script
-    ), "gate-summary success branch must treat postgres-integration like other gate jobs"
+    assert '("${postgres_result}" == "success" || "${postgres_result}" == "skipped")' in script, (
+        "gate-summary success branch must treat postgres-integration like other gate jobs"
+    )
 
 
 def test_gate_summary_fails_when_postgres_integration_fails() -> None:
@@ -505,6 +510,8 @@ def _probe_is_ancestor_of_head(head: str | None = None) -> bool:
 
 def _ensure_probe_commit_object_for_ancestry_check() -> None:
     """Shallow PR checkouts (depth 1) omit intermediate commits; deepen when needed."""
+    if _SKIP_IN_GITHUB_ACTIONS:
+        return
     head = _gate_history_head()
     if _probe_is_ancestor_of_head(head):
         return
@@ -554,10 +561,6 @@ def _ensure_probe_commit_object_for_ancestry_check() -> None:
 @pytest.mark.xdist_group("gate_a2_github_api")
 def test_a2_probe_commit_is_ancestor_of_branch_head() -> None:
     """PR #1807 Gate CI evidence: deliberate-break probe commit stays on this branch."""
-    if _SKIP_IN_GITHUB_ACTIONS:
-        pytest.skip(
-            "Offline fixtures in tests/fixtures/gate_a2_github_evidence lock Gate / gate evidence."
-        )
     head = _gate_history_head()
     _ensure_probe_commit_object_for_ancestry_check()
     assert _probe_is_ancestor_of_head(head), (
