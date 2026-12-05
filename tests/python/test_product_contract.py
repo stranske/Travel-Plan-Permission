@@ -122,6 +122,14 @@ def test_product_contract_lists_pp1_through_pp9_with_current_statuses() -> None:
     _assert_product_contract(CONTRACT.read_text(encoding="utf-8"))
 
 
+def test_product_contract_rejects_dated_status_header() -> None:
+    text = CONTRACT.read_text(encoding="utf-8")
+    dated_header = text.replace("| status (live probe) |", "| status 2026-09-20 |", 1)
+
+    with pytest.raises(AssertionError, match="Core functions status header must use the neutral"):
+        _assert_product_contract(dated_header)
+
+
 def test_pp6_lifecycle_test_avoids_direct_portal_draft_store_mutation() -> None:
     """Acceptance: correction lifecycle coverage must exercise HTTP routes, not store injection."""
     module = ast.parse(HTTP_SERVICE_TESTS.read_text(encoding="utf-8"))
