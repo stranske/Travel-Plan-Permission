@@ -606,6 +606,16 @@ def test_planner_replays_persisted_legacy_submission_after_upgrade(monkeypatch, 
         assert second_legacy_evaluation.status_code == 200
         assert second_legacy_evaluation.json()["proposal_id"] == distinct["proposal_id"]
         assert second_legacy_evaluation.json()["proposal_version"] == distinct["proposal_version"]
+        assert second_legacy_evaluation.json()["execution_id"] == second_id
+        result_endpoint = second_legacy_evaluation.json()["result_endpoint"]
+        assert result_endpoint == (f"GET /api/planner/executions/{second_id}/evaluation-result")
+        assert second_legacy_evaluation.json()["status_endpoint"].endswith(
+            f"/executions/{second_id}"
+        )
+        followed = client.get(result_endpoint.removeprefix("GET "), headers=AUTH_HEADER)
+        assert followed.status_code == 200
+        assert followed.json()["proposal_id"] == distinct["proposal_id"]
+        assert followed.json()["proposal_version"] == distinct["proposal_version"]
 
         original_legacy_evaluation = client.get(
             f"/api/planner/executions/{legacy_id}/evaluation-result",

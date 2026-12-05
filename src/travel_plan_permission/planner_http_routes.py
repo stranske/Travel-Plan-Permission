@@ -187,10 +187,13 @@ def register_planner_api_routes(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=(f"Execution '{execution_id}' does not belong to proposal '{proposal_id}'."),
             )
+        canonical_execution_id = stored.response.result_payload.get("execution_id")
         status_request = _submission_status_request(
             stored,
             proposal_id=proposal_id,
-            execution_id=execution_id,
+            execution_id=(
+                canonical_execution_id if isinstance(canonical_execution_id, str) else execution_id
+            ),
         )
         try:
             return poll_execution_status(stored.trip_plan, status_request)
@@ -226,7 +229,13 @@ def register_planner_api_routes(
                 detail=f"No stored proposal found for execution_id '{execution_id}'.",
             )
         stored, _ = projection
-        evaluation_request = _evaluation_request(stored, execution_id=execution_id)
+        canonical_execution_id = stored.response.result_payload.get("execution_id")
+        evaluation_request = _evaluation_request(
+            stored,
+            execution_id=(
+                canonical_execution_id if isinstance(canonical_execution_id, str) else execution_id
+            ),
+        )
         try:
             return get_evaluation_result(stored.trip_plan, evaluation_request)
         except ValueError as exc:

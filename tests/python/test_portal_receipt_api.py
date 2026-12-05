@@ -592,7 +592,14 @@ def test_execution_reads_use_persisted_receipt_index(bound_execution, payload_dr
         f"/api/planner/executions/{execution_id}/evaluation-result",
     ):
         assert client.get(url, headers=auth("traveler-b")).status_code == 404
-        assert client.get(url, headers=auth()).status_code == 200
+        response = client.get(url, headers=auth())
+        assert response.status_code == 200
+        body = response.json()
+        identity = body.get("result_payload", body)
+        assert identity["trip_id"] == original.request.trip_id
+        assert identity["proposal_id"] == original.request.proposal_id
+        assert identity["proposal_version"] == original.request.proposal_version
+        assert identity["execution_id"] == receipt["execution_id"]
 
 
 def test_missing_bound_state_fails_closed_after_restart(bound_execution, tmp_path):
