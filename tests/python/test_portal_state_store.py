@@ -734,6 +734,8 @@ class TestPostgresPortalStateStore:
 
         assert _coerce_jsonb(42) == 42
         assert _coerce_jsonb(None) is None
+        assert _coerce_jsonb("cf0febfd1933") == "cf0febfd1933"
+        assert _coerce_jsonb('{"draft": "ok"}') == {"draft": "ok"}
 
 
 def test_sqlite_replacement_works_with_small_variable_limit(tmp_path: Path) -> None:

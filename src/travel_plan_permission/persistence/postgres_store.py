@@ -217,8 +217,13 @@ def _now() -> datetime:
 def _coerce_jsonb(value: object) -> object:
     """Return ``value`` as a Python object regardless of psycopg's JSONB shape."""
 
-    if isinstance(value, (dict, list)):
+    if isinstance(value, (dict, list, int, float, bool)) or value is None:
         return value
     if isinstance(value, (str, bytes, bytearray)):
-        return json.loads(value)
+        text = value.decode() if isinstance(value, (bytes, bytearray)) else value
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            # JSONB string scalars (e.g. review IDs) are returned bare by psycopg.
+            return text
     return value
