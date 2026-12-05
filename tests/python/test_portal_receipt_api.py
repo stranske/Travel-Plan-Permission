@@ -20,9 +20,15 @@ from travel_plan_permission.planner_client import (
 from travel_plan_permission.policy_api import acceptable_proposal_execution_ids
 from travel_plan_permission.security import Permission
 
+from .portal_postgres_fixtures import (
+    configure_resolved_portal_backend,
+    isolated_postgres_database,
+    resolve_postgres_admin_url,
+)
 from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
 
 BASE = "/api/planner/portal-handoffs"
+RECEIPT_SQLITE_FILENAME = "receipts.sqlite3"
 
 
 def auth(
@@ -51,11 +57,47 @@ def _receipt_client(store, **kwargs):
     )
 
 
+def _receipt_store_path(tmp_path):
+    return tmp_path / RECEIPT_SQLITE_FILENAME
+
+
+def _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url):
+    configure_resolved_portal_backend(monkeypatch, database_url if backend == "postgres" else None)
+    return PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+
+
 @pytest.fixture
 def app_client(monkeypatch, tmp_path):
     _set_bootstrap_runtime_env(monkeypatch)
-    store = PlannerProposalStore(state_path=tmp_path / "receipts.sqlite3")
+    configure_resolved_portal_backend(monkeypatch, None)
+    store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
     return _receipt_client(store), store
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def portal_authority_client(request, tmp_path, monkeypatch):
+    """Receipt HTTP client resolved against SQLite or an isolated PostgreSQL database."""
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    backend = request.param
+    if backend == "postgres":
+        admin_url = resolve_postgres_admin_url()
+        with isolated_postgres_database(admin_url) as database_url:
+            configure_resolved_portal_backend(monkeypatch, database_url)
+            store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+            client = _receipt_client(store)
+            try:
+                yield client, store, backend, database_url
+            finally:
+                store.close()
+    else:
+        configure_resolved_portal_backend(monkeypatch, None)
+        store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+        client = _receipt_client(store)
+        try:
+            yield client, store, backend, None
+        finally:
+            store.close()
 
 
 def payload(**updates):
@@ -81,8 +123,10 @@ def lookup(client, headers=None, version="trip-v7", handoff="handoff-123"):
     )
 
 
-def test_real_submission_manager_decision_and_restart(app_client, tmp_path):
-    client, store = app_client
+def test_real_submission_manager_decision_and_restart(
+    portal_authority_client, tmp_path, monkeypatch
+):
+    client, store, backend, database_url = portal_authority_client
     prepared = prepare(client)
     assert prepared["state"] == "prepared"
     assert all(
@@ -109,11 +153,16 @@ def test_real_submission_manager_decision_and_restart(app_client, tmp_path):
     assert recorded["state"] == "decision_recorded" and recorded["decision"] == "approved"
     assert recorded["decision_at"]
     store.close()
-    reloaded = PlannerProposalStore(state_path=tmp_path / "receipts.sqlite3")
-    restarted = lookup(_receipt_client(reloaded)).json()
-    assert {k: v for k, v in restarted.items() if k != "observed_at"} == {
-        k: v for k, v in recorded.items() if k != "observed_at"
-    }
+    if backend == "sqlite":
+        assert store.state_path == _receipt_store_path(tmp_path)
+    reloaded = _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url)
+    try:
+        restarted = lookup(_receipt_client(reloaded)).json()
+        assert {k: v for k, v in restarted.items() if k != "observed_at"} == {
+            k: v for k, v in recorded.items() if k != "observed_at"
+        }
+    finally:
+        reloaded.close()
 
 
 @pytest.mark.parametrize("decision", ["reject", "request_changes"])
@@ -217,9 +266,9 @@ def test_retries_snapshot_conflicts_and_same_trip_new_snapshot(app_client):
     assert first["snapshot_sha256"] == retry["snapshot_sha256"]
     changed = payload()
     changed["answers"]["notes"] = "Changed after preparation"
-    assert (
-        client.post(BASE, json=changed, headers=auth()).status_code == 409
-    ), "changed snapshot must conflict"
+    assert client.post(BASE, json=changed, headers=auth()).status_code == 409, (
+        "changed snapshot must conflict"
+    )
     assert (
         client.post(BASE, json=payload(snapshot_version="trip-v8"), headers=auth()).status_code
         == 409
@@ -695,9 +744,15 @@ def test_projection_rejects_mismatched_review_snapshot(approved_submission, tmp_
     ],
 )
 def test_manager_decision_reaches_typed_planner_readback(
-    app_client, tmp_path, action, trip_status, submission_status, terminal
+    portal_authority_client,
+    tmp_path,
+    monkeypatch,
+    action,
+    trip_status,
+    submission_status,
+    terminal,
 ):
-    client, store = app_client
+    client, store, backend, database_url = portal_authority_client
     draft = prepare(client)
     submitted = client.post(f"/portal/review/{draft['draft_id']}/submit", headers=auth())
     assert submitted.status_code == 200, submitted.text
@@ -750,17 +805,20 @@ def test_manager_decision_reaches_typed_planner_readback(
     assert foreign.value.status_code == 404
 
     store.close()
-    reloaded = PlannerProposalStore(state_path=tmp_path / "receipts.sqlite3")
-    restarted_client = _receipt_client(reloaded)
-    restarted = assert_projected(_planner(restarted_client))
-    assert restarted.result_payload["execution_id"] == execution
-    assert restarted.proposal_status.proposal_id == recorded.proposal_status.proposal_id
-    # The submitted snapshot itself stays immutable; only the projection moves.
-    snapshot = reloaded.lookup_submission(execution).trip_plan
-    assert snapshot.approval_history == ()
-    with pytest.raises(PlannerHttpError) as foreign_after_restart:
-        _planner(restarted_client, "traveler-b").fetch_evaluation_result(execution_id=execution)
-    assert foreign_after_restart.value.status_code == 404
+    reloaded = _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url)
+    try:
+        restarted_client = _receipt_client(reloaded)
+        restarted = assert_projected(_planner(restarted_client))
+        assert restarted.result_payload["execution_id"] == execution
+        assert restarted.proposal_status.proposal_id == recorded.proposal_status.proposal_id
+        # The submitted snapshot itself stays immutable; only the projection moves.
+        snapshot = reloaded.lookup_submission(execution).trip_plan
+        assert snapshot.approval_history == ()
+        with pytest.raises(PlannerHttpError) as foreign_after_restart:
+            _planner(restarted_client, "traveler-b").fetch_evaluation_result(execution_id=execution)
+        assert foreign_after_restart.value.status_code == 404
+    finally:
+        reloaded.close()
 
 
 def _exception_form():
@@ -898,9 +956,9 @@ def test_exception_decision_rejects_foreign_namespace(
             )
         # Inspect raw state; listing exceptions would itself apply overdue escalation.
         after = store.exception_requests_by_draft_id[draft_id][0]
-        assert (
-            denied.status_code == 404
-        ), f"foreign {namespace}: HTTP {denied.status_code}, exception {after.status.value}"
+        assert denied.status_code == 404, (
+            f"foreign {namespace}: HTTP {denied.status_code}, exception {after.status.value}"
+        )
         assert denied.json() == {"detail": "Exception request not found."}
         for call in downstream.values():
             call.assert_not_called()
@@ -1035,10 +1093,15 @@ def test_evicted_unbound_portal_execution_remains_readable(app_client, monkeypat
     ],
 )
 def test_generic_snapshot_cache_cannot_replace_portal_authority(
-    app_client, tmp_path, action, expected_status, expected_decision
+    portal_authority_client,
+    tmp_path,
+    monkeypatch,
+    action,
+    expected_status,
+    expected_decision,
 ):
     """Audit both generic execution reads across a stale cache write and restart."""
-    client, store = app_client
+    client, store, backend, database_url = portal_authority_client
     prepared = prepare(client)
     assert (
         client.post(f"/portal/review/{prepared['draft_id']}/submit", headers=auth()).status_code
@@ -1105,7 +1168,7 @@ def test_generic_snapshot_cache_cannot_replace_portal_authority(
 
     assert_authoritative(client, store)
     store.close()
-    reloaded = PlannerProposalStore(state_path=tmp_path / "receipts.sqlite3")
+    reloaded = _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url)
     try:
         assert_authoritative(_receipt_client(reloaded), reloaded)
     finally:

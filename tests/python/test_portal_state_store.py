@@ -734,6 +734,11 @@ class TestPostgresPortalStateStore:
 
         assert _coerce_jsonb(42) == 42
         assert _coerce_jsonb(None) is None
+        assert _coerce_jsonb("cf0febfd1933") == "cf0febfd1933"
+        # Numeric-looking hex review IDs must stay strings.
+        assert _coerce_jsonb("483920571634") == "483920571634"
+        assert _coerce_jsonb("12345e678901") == "12345e678901"
+        assert _coerce_jsonb(b'{"draft": "ok"}') == {"draft": "ok"}
 
 
 def test_sqlite_replacement_works_with_small_variable_limit(tmp_path: Path) -> None:
