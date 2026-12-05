@@ -461,20 +461,37 @@ def _ensure_probe_commit_object_for_ancestry_check() -> None:
     """Shallow PR checkouts (depth 1) omit intermediate commits; deepen when needed."""
     if _probe_commit_object_available():
         return
-    deepen = subprocess.run(
-        ["git", "fetch", "--deepen", "100", "origin"],
+    # Fetch the recorded probe SHA directly before widening history; cheaper and
+    # reliable on depth-1 PR checkouts than deepening alone.
+    fetch_probe = subprocess.run(
+        ["git", "fetch", "--depth", "1", "origin", GATE_POSTGRES_A2_PROBE_SHA],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         check=False,
     )
-    if deepen.returncode != 0 or not _probe_commit_object_available():
+    if fetch_probe.returncode != 0:
+        deepen = subprocess.run(
+            ["git", "fetch", "--deepen", "200", "origin"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if deepen.returncode != 0 or not _probe_commit_object_available():
+            pytest.skip(
+                "Cannot verify A2 probe ancestry without the probe commit locally; "
+                "offline fixtures still lock Gate / gate failure evidence"
+            )
+            return
+    if not _probe_commit_object_available():
         pytest.skip(
             "Cannot verify A2 probe ancestry without the probe commit locally; "
             "offline fixtures still lock Gate / gate failure evidence"
         )
 
 
+@pytest.mark.xdist_group("gate_a2_github_api")
 def test_a2_probe_commit_is_ancestor_of_branch_head() -> None:
     """PR #1807 Gate CI evidence: deliberate-break probe commit stays on this branch."""
     _ensure_probe_commit_object_for_ancestry_check()
