@@ -60,6 +60,7 @@ def _assert_product_contract(text: str) -> None:
         "PP9": "WORKS",
     }
     assert "`GET /portal/admin`" in rows[3][2]
+    assert "`GET /portal/review/{draft_id}/artifacts/{artifact_name}`" in rows[6][2]
     correction = rows[5]
     for route in (
         "POST /portal/draft",
