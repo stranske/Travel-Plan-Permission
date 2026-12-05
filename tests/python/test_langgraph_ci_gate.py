@@ -24,6 +24,7 @@ PORTAL_POSTGRES_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "portal-postgre
 GATE_POSTGRES_A2_PROBE_SHA = "3818708c1cec421bfbee278147c259883fbc506e"
 # Recorded Gate workflow run for PR #1807 deliberate postgres break (A2 probe).
 GATE_POSTGRES_A2_ACTIONS_RUN_ID = 47414154695
+GATE_POSTGRES_A2_GATE_RUN_URL = f"https://github.com/stranske/Travel-Plan-Permission/actions/runs/{GATE_POSTGRES_A2_ACTIONS_RUN_ID}"
 GATE_POSTGRES_A2_GATE_DESCRIPTION = "PostgreSQL portal acceptance failed"
 GATE_POSTGRES_CHECK_RUN_NAME = "Real PostgreSQL portal acceptance"
 GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
@@ -398,6 +399,7 @@ def _gate_actions_run(run_id: int) -> dict[str, Any]:
 
 def _assert_a2_probe_gate_workflow_run_failed() -> None:
     payload = _gate_actions_run(GATE_POSTGRES_A2_ACTIONS_RUN_ID)
+    assert payload.get("id") == GATE_POSTGRES_A2_ACTIONS_RUN_ID
     assert payload.get("head_sha") == GATE_POSTGRES_A2_PROBE_SHA
     assert payload.get("conclusion") == "failure"
     workflow_name = str(payload.get("name") or "")
@@ -418,6 +420,7 @@ def _assert_a2_probe_gate_gate_commit_status_failed() -> None:
     gate = gate_statuses[0]
     assert gate.get("state") == "failure"
     assert gate.get("description") == GATE_POSTGRES_A2_GATE_DESCRIPTION
+    assert gate.get("target_url") == GATE_POSTGRES_A2_GATE_RUN_URL
 
 
 def _assert_a2_probe_gate_summary_check_run_failed() -> None:
@@ -470,6 +473,7 @@ def test_portal_postgres_integration_no_longer_contains_a2_probe_failure() -> No
 def test_recorded_a2_probe_fixtures_confirm_gate_gate_fails_on_deliberate_postgres_break() -> None:
     """Recorded Gate CI evidence: deliberate postgres break must fail Gate / gate (offline)."""
     run_payload = _load_gate_a2_fixture("actions_run.json")
+    assert run_payload.get("id") == GATE_POSTGRES_A2_ACTIONS_RUN_ID
     assert run_payload.get("head_sha") == GATE_POSTGRES_A2_PROBE_SHA
     assert run_payload.get("conclusion") == "failure"
     assert "Gate" in str(run_payload.get("name") or "")
@@ -489,6 +493,7 @@ def test_recorded_a2_probe_fixtures_confirm_gate_gate_fails_on_deliberate_postgr
     assert len(gate_statuses) == 1, gate_statuses
     assert gate_statuses[0].get("state") == "failure"
     assert gate_statuses[0].get("description") == GATE_POSTGRES_A2_GATE_DESCRIPTION
+    assert gate_statuses[0].get("target_url") == GATE_POSTGRES_A2_GATE_RUN_URL
 
     check_payload = _load_gate_a2_fixture("check_runs.json")
     check_runs = check_payload.get("check_runs", [])
