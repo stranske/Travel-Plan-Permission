@@ -265,9 +265,9 @@ def test_retries_snapshot_conflicts_and_same_trip_new_snapshot(app_client):
     assert first["snapshot_sha256"] == retry["snapshot_sha256"]
     changed = payload()
     changed["answers"]["notes"] = "Changed after preparation"
-    assert (
-        client.post(BASE, json=changed, headers=auth()).status_code == 409
-    ), "changed snapshot must conflict"
+    assert client.post(BASE, json=changed, headers=auth()).status_code == 409, (
+        "changed snapshot must conflict"
+    )
     assert (
         client.post(BASE, json=payload(snapshot_version="trip-v8"), headers=auth()).status_code
         == 409
@@ -955,9 +955,9 @@ def test_exception_decision_rejects_foreign_namespace(
             )
         # Inspect raw state; listing exceptions would itself apply overdue escalation.
         after = store.exception_requests_by_draft_id[draft_id][0]
-        assert (
-            denied.status_code == 404
-        ), f"foreign {namespace}: HTTP {denied.status_code}, exception {after.status.value}"
+        assert denied.status_code == 404, (
+            f"foreign {namespace}: HTTP {denied.status_code}, exception {after.status.value}"
+        )
         assert denied.json() == {"detail": "Exception request not found."}
         for call in downstream.values():
             call.assert_not_called()
