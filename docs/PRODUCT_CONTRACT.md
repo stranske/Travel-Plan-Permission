@@ -8,7 +8,7 @@ Evaluate employer travel-policy compliance and drive traveller, exception, manag
 Create draft → submit for policy evaluation → request exception if needed → manager decides → traveller corrects/resubmits if requested → export approved artifacts.
 
 ## Core functions
-| id | a user can … and sees … | entry point | probe (how to exercise it; vary these determinants) | status 2026-09-20 |
+| id | a user can … and sees … | entry point | probe (how to exercise it; vary these determinants) | status (live probe) |
 |---|---|---|---|---|
 | PP1 | a policy evaluator can evaluate a plan and sees compliant or non-compliant reasons | `POST /api/planner/proposals` → `GET /api/planner/executions/{id}/evaluation-result` | submit compliant vs fare/cabin/evidence-violating plans; diff verdicts and reasons | WORKS |
 | PP2 | a traveller can create, review and submit a draft and sees a queued execution | `/portal/draft/new` → `POST /portal/draft` → `GET /portal/review/{draft_id}` → `POST /portal/review/{draft_id}/submit` | submit compliant vs violating 58-field drafts; diff policy-lite posture | WORKS |
