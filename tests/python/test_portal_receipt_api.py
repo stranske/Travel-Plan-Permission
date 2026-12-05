@@ -790,6 +790,96 @@ def test_manager_decision_reaches_typed_planner_readback(
     assert foreign_after_restart.value.status_code == 404
 
 
+def test_conflicting_manager_decisions_serialize_across_service_instances(
+    monkeypatch, service_factory
+):
+    """Independent service instances racing approve/reject leave one durable decision."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    first_store = service_factory()
+    second_store = service_factory()
+    first_client = _receipt_client(first_store)
+    second_client = _receipt_client(second_store)
+    prepared = prepare(first_client)
+    assert (
+        first_client.post(
+            f"/portal/review/{prepared['draft_id']}/submit", headers=auth()
+        ).status_code
+        == 200
+    )
+    pending = lookup(first_client).json()
+    review_id = pending["review_id"]
+    execution = pending["execution_id"]
+    proposal_id = first_store.lookup_submission(execution).request.proposal_id
+    evaluation_before = _planner(first_client).fetch_evaluation_result(execution_id=execution)
+    url = f"/portal/manager/reviews/{review_id}/decision"
+    manager_headers = auth("manager", (Permission.APPROVE,))
+    barrier = Barrier(2)
+
+    def post_decision(client, action, rationale):
+        barrier.wait(timeout=10)
+        return client.post(
+            url,
+            headers=manager_headers,
+            data={"action": action, "rationale": rationale},
+            follow_redirects=False,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        approve_future = pool.submit(
+            post_decision, first_client, "approve", "Concurrent approve rationale."
+        )
+        reject_future = pool.submit(
+            post_decision, second_client, "reject", "Concurrent reject rationale."
+        )
+        results = {
+            "approve": approve_future.result(timeout=30),
+            "reject": reject_future.result(timeout=30),
+        }
+
+    status_by_action = {action: response.status_code for action, response in results.items()}
+    assert sorted(status_by_action.values()) == [303, 409]
+    winner = next(action for action, code in status_by_action.items() if code == 303)
+    loser = next(action for action, code in status_by_action.items() if code == 409)
+    assert "finalized reviews cannot be changed" in results[loser].text
+
+    expected_review_status = {"approve": "approved", "reject": "rejected"}[winner]
+    for store in (first_store, second_store):
+        review = store.lookup_manager_review(review_id)
+        assert review is not None
+        assert review.status.value == expected_review_status
+        manager_events = [event for event in review.history if event.event_type in results]
+        assert len(manager_events) == 1
+        assert manager_events[0].event_type == winner
+
+    first_store.close()
+    second_store.close()
+    reopened_store = service_factory()
+    reopened_client = _receipt_client(reopened_store)
+    try:
+        planner = _planner(reopened_client)
+        status_response = planner.poll_status(proposal_id=proposal_id, execution_id=execution)
+        expected = {
+            "approve": ("approved", "succeeded", True, "approved", "approved"),
+            "reject": ("rejected", "failed", True, "rejected", "rejected"),
+        }[winner]
+        trip_status, submission_status, terminal, history_outcome, receipt_decision = expected
+        assert status_response.proposal_status.status.value == trip_status
+        assert status_response.submission_status == submission_status
+        assert status_response.execution_status.terminal is terminal
+        history = status_response.proposal_status.approval_history
+        assert len(history) == 1
+        assert history[0].outcome == history_outcome
+        assert history[0].approver_id == "manager"
+        evaluation = planner.fetch_evaluation_result(execution_id=execution)
+        if winner == "reject":
+            assert evaluation.outcome == "non_compliant"
+        else:
+            assert evaluation.outcome == evaluation_before.outcome
+        assert lookup(reopened_client).json()["decision"] == receipt_decision
+    finally:
+        reopened_store.close()
+
+
 def _exception_form():
     return {
         "exception_type": "advance_booking",
