@@ -2403,7 +2403,6 @@ def create_app(
     export_service: ExportService | None = None,
 ) -> FastAPI:
     """Create the planner-facing ASGI application."""
-
     audit.install_store_from_env()
     proposal_store = store or PlannerProposalStore(state_path=_default_portal_state_path())
 

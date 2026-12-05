@@ -1,3 +1,6 @@
+# Standalone PR signal for portal PostgreSQL acceptance. The same job also runs
+# inside pr-00-gate.yml `postgres-integration` and is aggregated into `Gate / gate`;
+# keep this workflow for isolated re-runs without re-executing the full Gate graph.
 name: Portal PostgreSQL Integration
 
 on:

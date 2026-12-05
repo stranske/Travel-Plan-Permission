@@ -1,0 +1,10 @@
+{
+  "statuses": [
+    {
+      "context": "Gate / gate",
+      "state": "failure",
+      "description": "PostgreSQL portal acceptance failed",
+      "target_url": "https://github.com/stranske/Travel-Plan-Permission/actions/runs/47414154695"
+    }
+  ]
+}
