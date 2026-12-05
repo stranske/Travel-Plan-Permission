@@ -28,7 +28,9 @@ def resolve_postgres_admin_url() -> str:
         with psycopg.connect(admin_url, autocommit=True, connect_timeout=3) as conn:
             conn.execute("SELECT 1")
     except Exception as exc:
-        pytest.skip(f"PostgreSQL not reachable at {admin_url!r}: {exc}")
+        raise pytest.fail(
+            f"PostgreSQL connection failed: {type(exc).__name__}"
+        ) from exc
     return admin_url
 
 
