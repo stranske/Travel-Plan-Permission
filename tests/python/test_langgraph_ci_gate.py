@@ -28,36 +28,50 @@ GATE_POSTGRES_CHECK_RUN_NAME = "Real PostgreSQL portal acceptance"
 GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
 
 _COMMIT_CHECK_RUNS_CACHE: dict[str, list[dict[str, Any]]] = {}
+_ACTIONS_RUN_CACHE: dict[int, dict[str, Any]] = {}
 
 
-def _github_request_headers() -> dict[str, str]:
+def _github_request_headers(*, use_token: bool) -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    if use_token:
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
     return headers
 
 
 def _github_api_get(path: str) -> dict[str, Any]:
-    """Fetch a GitHub REST payload; authenticate and retry when rate-limited."""
+    """Fetch a GitHub REST payload for public repo evidence.
+
+    Prefer unauthenticated reads: the default Actions ``GITHUB_TOKEN`` is often
+    missing ``checks: read`` and returns 403 on check-run endpoints even for
+    public repositories, while anonymous access succeeds within rate limits.
+    """
     url = f"https://api.github.com{path}"
     last_error: urllib.error.HTTPError | None = None
+    # Public evidence only needs a handful of requests per CI job; avoid burning
+    # the authenticated rate limit and restricted-token 403s on check-run listings.
+    auth_modes = (False, True) if os.environ.get("GITHUB_ACTIONS") else (True, False)
     for attempt in range(5):
-        request = urllib.request.Request(url, headers=_github_request_headers())
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as err:
-            last_error = err
-            if err.code in {403, 429} and attempt < 4:
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            raise
-        assert isinstance(payload, dict)
-        return payload
+        for use_token in auth_modes:
+            request = urllib.request.Request(url, headers=_github_request_headers(use_token=use_token))
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                last_error = err
+                if err.code in {401, 403} and use_token:
+                    continue
+                if err.code in {403, 429} and attempt < 4:
+                    time.sleep(1.5 * (attempt + 1))
+                    break
+                raise
+            else:
+                assert isinstance(payload, dict)
+                return payload
     assert last_error is not None
     raise last_error
 
@@ -315,10 +329,17 @@ def test_gate_summary_fails_when_postgres_integration_fails() -> None:
     assert GATE_POSTGRES_A2_GATE_DESCRIPTION in outputs.get("description", "")
 
 
+def _gate_actions_run(run_id: int) -> dict[str, Any]:
+    cached = _ACTIONS_RUN_CACHE.get(run_id)
+    if cached is not None:
+        return cached
+    payload = _github_api_get(f"/repos/stranske/Travel-Plan-Permission/actions/runs/{run_id}")
+    _ACTIONS_RUN_CACHE[run_id] = payload
+    return payload
+
+
 def _assert_a2_probe_gate_workflow_run_failed() -> None:
-    payload = _github_api_get(
-        f"/repos/stranske/Travel-Plan-Permission/actions/runs/{GATE_POSTGRES_A2_ACTIONS_RUN_ID}"
-    )
+    payload = _gate_actions_run(GATE_POSTGRES_A2_ACTIONS_RUN_ID)
     assert payload.get("head_sha") == GATE_POSTGRES_A2_PROBE_SHA
     assert payload.get("conclusion") == "failure"
     workflow_name = str(payload.get("name") or "")
@@ -356,30 +377,6 @@ def _assert_a2_probe_postgres_acceptance_check_runs_failed() -> None:
         if run.get("name") == GATE_POSTGRES_CHECK_RUN_NAME and run.get("conclusion") == "failure"
     ]
     assert len(postgres_failures) >= 1, check_runs
-
-
-@pytest.mark.xdist_group("gate_a2_github_api")
-def test_gate_a2_probe_pr_gate_workflow_failed_on_deliberate_postgres_break() -> None:
-    """PR #1807 Gate CI must fail when postgres acceptance is deliberately broken."""
-    _assert_a2_probe_gate_workflow_run_failed()
-
-
-@pytest.mark.xdist_group("gate_a2_github_api")
-def test_gate_a2_probe_commit_reported_postgres_failure_on_gate_context() -> None:
-    """Issue #1804 acceptance: live Gate / gate failed on the deliberate postgres break."""
-    _assert_a2_probe_gate_gate_commit_status_failed()
-
-
-@pytest.mark.xdist_group("gate_a2_github_api")
-def test_gate_a2_probe_gate_summary_job_failed_in_actions() -> None:
-    """PR test plan: Gate workflow gate-summary must fail when postgres acceptance breaks."""
-    _assert_a2_probe_gate_summary_check_run_failed()
-
-
-@pytest.mark.xdist_group("gate_a2_github_api")
-def test_gate_a2_probe_postgres_acceptance_jobs_failed_in_actions() -> None:
-    """Deliberate postgres break must fail Real PostgreSQL portal acceptance (Gate and standalone)."""
-    _assert_a2_probe_postgres_acceptance_check_runs_failed()
 
 
 @pytest.mark.xdist_group("gate_a2_github_api")
