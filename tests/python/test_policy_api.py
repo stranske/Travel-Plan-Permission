@@ -1665,28 +1665,21 @@ def test_repeated_identity_tuple_preserves_stable_submission_ids(
     assert first.model_dump(mode="json") == second.model_dump(mode="json")
 
 
-def test_canonical_identity_tuple_bytes_encodes_empty_components() -> None:
-    """Length-prefixed encoding handles empty strings without collision."""
-    left = ("trip-a", "", "v1")
-    right = ("trip-a", "proposal-b", "")
-    assert policy_api_module._canonical_identity_tuple_bytes(*left) != policy_api_module._canonical_identity_tuple_bytes(
-        *right
+@pytest.mark.parametrize(
+    ("trip_id", "encoded_trip_id"),
+    [("", b"\x00\x00\x00\x00"), ("trip\x00id", b"\x00\x00\x00\x07trip\x00id")],
+    ids=["empty", "nul"],
+)
+def test_canonical_identity_tuple_bytes_preserves_legacy_components(
+    trip_id: str, encoded_trip_id: bytes
+) -> None:
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_id, proposal_id="proposal-123", proposal_version="v1"
     )
-    assert policy_api_module._canonical_identity_tuple_bytes("trip-a", "", "v1") != policy_api_module._canonical_identity_tuple_bytes(
-        "trip-a", "proposal-b", "v1"
+    encoded = policy_api_module._canonical_identity_tuple_bytes(
+        request.trip_id, request.proposal_id, request.proposal_version
     )
-
-
-def test_canonical_identity_tuple_bytes_encodes_nul_components() -> None:
-    """Length-prefixed encoding handles NUL bytes in UTF-8 strings without collision."""
-    left = ("trip\x00id", "proposal-123", "v1")
-    right = ("trip-id", "proposal\x00123", "v1")
-    assert policy_api_module._canonical_identity_tuple_bytes(*left) != policy_api_module._canonical_identity_tuple_bytes(
-        *right
-    )
-    assert policy_api_module._canonical_identity_tuple_bytes("trip\x00id", "proposal-123", "v1") != policy_api_module._canonical_identity_tuple_bytes(
-        "trip-id", "proposal-123", "v1"
-    )
+    assert encoded == encoded_trip_id + b"\x00\x00\x00\x0cproposal-123\x00\x00\x00\x02v1"
 
 
 def test_poll_execution_status_accepts_legacy_execution_id_encoding(

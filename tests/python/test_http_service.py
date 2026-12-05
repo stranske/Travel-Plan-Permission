@@ -44,9 +44,13 @@ from travel_plan_permission.http_service import (
     create_app,
     main,
 )
-from travel_plan_permission.models import ExceptionApprovalLevel, ExceptionStatus
+from travel_plan_permission.models import ExceptionApprovalLevel, ExceptionStatus, TripPlan
+from travel_plan_permission.persistence import SQLitePortalStateStore
 from travel_plan_permission.planner_auth import mint_bootstrap_token
-from travel_plan_permission.policy_api import PlannerProposalOperationResponse
+from travel_plan_permission.policy_api import (
+    PlannerProposalOperationResponse,
+    PlannerProposalSubmissionRequest,
+)
 from travel_plan_permission.security import (
     API_ENDPOINT_PERMISSIONS,
     EXCEPTION_TIER_ENTITLEMENT_ENV_VAR,
@@ -628,64 +632,71 @@ def test_planner_replays_persisted_legacy_submission_after_upgrade(monkeypatch, 
 
 @pytest.mark.parametrize(
     "proposal_version",
-    ["v1", "", "v\x001"],
+    ["", "v\x001"],
+    ids=["empty", "nul"],
 )
 def test_persisted_legacy_submissions_with_empty_and_nul_versions_survive_restart(
-    monkeypatch, tmp_path, proposal_version
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proposal_version: str
 ) -> None:
-    """Persisted submissions with empty or NUL-containing proposal versions survive restart."""
     _set_runtime_env(monkeypatch)
-    trip_plan = _load_fixture("proposal_submission.json")
-    original = {
-        "trip_id": trip_plan["trip_id"],
-        "proposal_id": "proposal-normal",
-        "proposal_version": proposal_version,
-    }
+    trip_plan = TripPlan.model_validate(_load_fixture("proposal_submission.json"))
+    proposal_id = "proposal-normal"
+    # Build the pre-upgrade request without applying current input validation.
+    original = PlannerProposalSubmissionRequest.model_construct(
+        trip_id=trip_plan.trip_id, proposal_id=proposal_id, proposal_version=proposal_version
+    )
     state_path = tmp_path / "legacy-restart-test.sqlite3"
     with monkeypatch.context() as legacy:
         legacy.setattr(
             policy_api_module, "_stable_operation_id", policy_api_module._legacy_stable_operation_id
         )
-        legacy_store = PlannerProposalStore(state_path=state_path)
-        with TestClient(create_app(legacy_store)) as client:
-            first = client.post(
-                "/api/planner/proposals",
-                headers=AUTH_HEADER,
-                json={"trip_plan": trip_plan, "request": original},
-            )
-            assert first.status_code == 200
-    first_response = first.json()
-    legacy_execution_id = first_response["result_payload"]["execution_id"]
+        response = policy_api_module.submit_proposal(trip_plan, original)
+    legacy_execution_id = policy_api_module._legacy_stable_operation_id(
+        "exec", trip_plan.trip_id, proposal_id, proposal_version
+    )
+    saved_response = response.model_dump(mode="json")
+    assert saved_response["result_payload"]["execution_id"] == legacy_execution_id
+    submission = {
+        "trip_plan": trip_plan.model_dump(mode="json"),
+        "request": original.model_dump(mode="json"),
+    }
+    legacy_records = {legacy_execution_id: submission | {"response": saved_response}}
+    legacy_store = SQLitePortalStateStore(state_path)
+    legacy_store.initialize()
+    legacy_store.save_snapshot({"proposals_by_execution_id": legacy_records})
+    legacy_store.close()
 
     upgraded_store = PlannerProposalStore(state_path=state_path)
     with TestClient(create_app(upgraded_store)) as client:
-        retry = client.post(
-            "/api/planner/proposals",
-            headers=AUTH_HEADER,
-            json={"trip_plan": trip_plan, "request": original},
-        )
-        assert retry.status_code == 200
-        assert retry.json() == first_response
-        assert set(upgraded_store.proposals_by_execution_id) == {legacy_execution_id}
-
         legacy_status = client.get(
-            f"/api/planner/proposals/{original['proposal_id']}/executions/{legacy_execution_id}",
+            f"/api/planner/proposals/{proposal_id}/executions/{legacy_execution_id}",
             headers=AUTH_HEADER,
         )
         assert legacy_status.status_code == 200
-        status_payload = legacy_status.json()["result_payload"]
-        assert status_payload["proposal_version"] == original["proposal_version"]
-        assert status_payload["execution_id"] == legacy_execution_id
+        status_payload = legacy_status.json()["proposal_status"]
+        assert status_payload["proposal_id"] == proposal_id
+        assert status_payload["proposal_version"] == proposal_version
+        assert status_payload["execution_id"] == policy_api_module._proposal_execution_id(
+            trip_id=trip_plan.trip_id, proposal_id=proposal_id, proposal_version=proposal_version
+        )
 
         legacy_evaluation = client.get(
             f"/api/planner/executions/{legacy_execution_id}/evaluation-result",
             headers=AUTH_HEADER,
-            params={"proposal_id": original["proposal_id"]},
+            params={"proposal_id": proposal_id},
         )
         assert legacy_evaluation.status_code == 200
         eval_payload = legacy_evaluation.json()
-        assert eval_payload["proposal_version"] == original["proposal_version"]
+        assert eval_payload["proposal_version"] == proposal_version
         assert eval_payload["execution_id"] == legacy_execution_id
+
+        retry = client.post("/api/planner/proposals", headers=AUTH_HEADER, json=submission)
+        assert retry.status_code == 200
+        assert retry.json() == saved_response
+        assert upgraded_store.store is not None
+        snapshot = upgraded_store.store.load_snapshot()
+        assert snapshot is not None
+        assert snapshot["proposals_by_execution_id"] == legacy_records
 
 
 def test_submission_status_and_evaluation_routes_round_trip(monkeypatch) -> None:
