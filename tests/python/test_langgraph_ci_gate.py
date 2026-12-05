@@ -31,6 +31,7 @@ GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
 # Match ci.yml primary-python-version; live GitHub evidence runs on one matrix leg only.
 _PRIMARY_CI_PYTHON = (3, 14)
 _GATE_A2_FIXTURES = REPO_ROOT / "tests" / "fixtures" / "gate_a2_github_evidence"
+_SKIP_IN_GITHUB_ACTIONS = os.getenv("GITHUB_ACTIONS") == "true"
 
 _COMMIT_CHECK_RUNS_CACHE: dict[str, list[dict[str, Any]]] = {}
 _ACTIONS_RUN_CACHE: dict[int, dict[str, Any]] = {}
@@ -504,9 +505,6 @@ def _probe_is_ancestor_of_head(head: str | None = None) -> bool:
 
 def _ensure_probe_commit_object_for_ancestry_check() -> None:
     """Shallow PR checkouts (depth 1) omit intermediate commits; deepen when needed."""
-    if _running_in_github_actions():
-        # Actions uses offline fixtures for A2 evidence; ancestry needs full PR history.
-        return
     head = _gate_history_head()
     if _probe_is_ancestor_of_head(head):
         return
@@ -547,7 +545,7 @@ def _ensure_probe_commit_object_for_ancestry_check() -> None:
 
 
 @pytest.mark.skipif(
-    'os.getenv("GITHUB_ACTIONS") == "true"',
+    _SKIP_IN_GITHUB_ACTIONS,
     reason=(
         "Shallow Gate checkouts cannot reliably prove probe ancestry; offline fixtures in "
         "tests/fixtures/gate_a2_github_evidence lock Gate / gate failure evidence."
@@ -556,6 +554,10 @@ def _ensure_probe_commit_object_for_ancestry_check() -> None:
 @pytest.mark.xdist_group("gate_a2_github_api")
 def test_a2_probe_commit_is_ancestor_of_branch_head() -> None:
     """PR #1807 Gate CI evidence: deliberate-break probe commit stays on this branch."""
+    if _SKIP_IN_GITHUB_ACTIONS:
+        pytest.skip(
+            "Offline fixtures in tests/fixtures/gate_a2_github_evidence lock Gate / gate evidence."
+        )
     head = _gate_history_head()
     _ensure_probe_commit_object_for_ancestry_check()
     assert _probe_is_ancestor_of_head(head), (
@@ -613,7 +615,7 @@ def test_recorded_a2_probe_fixtures_confirm_gate_gate_fails_on_deliberate_postgr
 
 
 @pytest.mark.skipif(
-    'os.getenv("GITHUB_ACTIONS") == "true"',
+    _SKIP_IN_GITHUB_ACTIONS,
     reason="CI uses recorded A2 fixtures; live GitHub reads are manual/non-CI verification",
 )
 @pytest.mark.skipif(
