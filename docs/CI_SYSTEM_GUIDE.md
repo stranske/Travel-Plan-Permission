@@ -110,7 +110,10 @@ it will be specific to your project's needs and is **not synced** automatically.
 ### Branch Protection
 
 Branch protection on `main` typically requires:
-- `Gate / gate` status to succeed
+- `Gate / gate` status to succeed; the `gate-summary` job in `pr-00-gate.yml`
+  aggregates Python CI, orchestration tests, cross-repo smoke, the generated
+  delivery seal, and PostgreSQL portal acceptance (`postgres-integration` runs
+  `tests/python/test_portal_postgres_integration.py` against a Postgres 16 service)
 - At least one approving review
 - Force pushes blocked to preserve CI integrity
 

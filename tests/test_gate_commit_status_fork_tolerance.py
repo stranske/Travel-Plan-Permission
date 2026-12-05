@@ -33,7 +33,7 @@ RUNNER_JS = textwrap.dedent("""
       return error;
     }
 
-    async function runCase({ headRepo, baseRepo, error, state }) {
+    async function runCase({ headRepo, baseRepo, error, state, description }) {
       const warnings = [];
       const summaryWrites = [];
       const summaryRaw = [];
@@ -51,9 +51,9 @@ RUNNER_JS = textwrap.dedent("""
       };
       const sandbox = {
         process: {
-          env: {
+            env: {
             STATE: state,
-            DESCRIPTION: 'all checks passed',
+            DESCRIPTION: description || 'all checks passed',
             TARGET_URL: 'https://example.invalid/run',
           },
         },
@@ -98,6 +98,12 @@ RUNNER_JS = textwrap.dedent("""
 
     (async () => {
       const outcomes = {
+        postgres_failure_fork: await runCase({
+          ...FORK,
+          state: 'failure',
+          description: 'PostgreSQL portal acceptance failed',
+          error: makeError(403, 'Resource not accessible by integration'),
+        }),
         fork_read_only: await runCase({
           ...FORK,
           state: 'success',
@@ -163,6 +169,20 @@ def outcomes(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     )
     assert completed.returncode == 0, completed.stderr
     return dict(json.loads(completed.stdout))
+
+
+def test_fork_read_only_403_reports_postgres_failure_verdict(
+    outcomes: dict[str, Any],
+) -> None:
+    case = outcomes["postgres_failure_fork"]
+    warning = " ".join(case["warnings"])
+    summary = " ".join(case["summaryRaw"])
+    assert case["threw"] is None
+    assert "'failure'" in warning
+    assert "PostgreSQL portal acceptance failed" in warning
+    assert case["summaryWrites"] == 1
+    assert "failure" in summary
+    assert "PostgreSQL portal acceptance failed" in summary
 
 
 def test_fork_read_only_403_does_not_fail_the_gate(outcomes: dict[str, Any]) -> None:

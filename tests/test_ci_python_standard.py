@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,18 @@ def _contains_old_runtime(value: Any) -> bool:
     return str(value) == "3.12" or str(value).startswith("3.12.")
 
 
+def test_ci_coverage_payloads_are_not_tracked_in_git() -> None:
+    """Autofix must not commit pytest/coverage outputs; they confuse CI artifact caches."""
+    tracked = subprocess.run(
+        ["git", "ls-files", "coverage.json", "coverage.xml", "pytest-junit.xml"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    paths = [line for line in tracked.stdout.splitlines() if line.strip()]
+    assert not paths, f"Remove generated CI payloads from git tracking: {paths}"
+
+
 def test_workflow_python_pins_follow_standard() -> None:
     workflows = {
         path.name: yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -67,15 +80,19 @@ def test_workflow_python_pins_follow_standard() -> None:
         assert config["with"]["primary-python-version"] == "3.14"
         assert not config.get("continue-on-error", False)
 
-    integration_steps = workflows["portal-postgres-integration.yml"]["jobs"][
-        "postgres-integration"
-    ]["steps"]
-    runtimes = [
-        step["with"]["python-version"]
-        for step in integration_steps
-        if "python-version" in step.get("with", {})
-    ]
-    assert runtimes == ["3.15"]
+    for workflow_name, job_name in (
+        ("portal-postgres-integration.yml", "postgres-integration"),
+        ("pr-00-gate.yml", "postgres-integration"),
+    ):
+        integration_steps = workflows[workflow_name]["jobs"][job_name]["steps"]
+        runtimes = [
+            step["with"]["python-version"]
+            for step in integration_steps
+            if "python-version" in step.get("with", {})
+        ]
+        assert runtimes == ["3.15"], (
+            f"{workflow_name} {job_name} must run portal acceptance on Python 3.15"
+        )
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):

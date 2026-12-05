@@ -250,6 +250,26 @@ both the service shell and the smoke shell; otherwise the HTTP service may
 persist to its default state file while the smoke command checks a different
 file.
 
+### CI gate: `postgres-integration`
+
+The `postgres-integration` job in `.github/workflows/pr-00-gate.yml` (and the
+standalone `.github/workflows/portal-postgres-integration.yml` workflow) runs
+`tests/python/test_portal_postgres_integration.py` against a Postgres 16 service
+container. A green `Gate / gate` status fails when that job fails, so PostgreSQL
+portal regressions cannot merge while only Gate is required in branch protection.
+
+To exercise the same acceptance locally, provide an admin URL for an isolated
+test server and install the postgres extra:
+
+```bash
+export TPP_TEST_POSTGRES_ADMIN_URL='postgresql://portal_test:isolated_test_only@127.0.0.1:5432/postgres'
+python -m pip install -e ".[dev,postgres]"
+python -m pytest tests/python/test_portal_postgres_integration.py -q -rs --override-ini addopts=
+```
+
+Without `TPP_TEST_POSTGRES_ADMIN_URL`, the parametrized suite skips the
+real-server arm and still runs the SQLite parity cases.
+
 ### CI gate: `cross-repo-smoke`
 
 The same contract is gated automatically in CI by the `cross-repo-smoke` job in

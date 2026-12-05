@@ -1,6 +1,11 @@
 import ast
+import json
+import os
 import shlex
+import subprocess
+import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -8,6 +13,19 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 GATE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-00-gate.yml"
+PORTAL_POSTGRES_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "portal-postgres-integration.yml"
+
+# Recorded on issue #1804 A2 probe (commit 3818708c1cec421bfbee278147c259883fbc506e0):
+# Gate / gate reported failure with description "PostgreSQL portal acceptance failed".
+GATE_POSTGRES_A2_PROBE_SHA = "3818708c1cec421bfbee278147c259883fbc506e"
+# Recorded Gate workflow run for PR #1807 deliberate postgres break (A2 probe).
+GATE_POSTGRES_A2_ACTIONS_RUN_ID = 47414154695
+GATE_POSTGRES_A2_GATE_RUN_URL = f"https://github.com/stranske/Travel-Plan-Permission/actions/runs/{GATE_POSTGRES_A2_ACTIONS_RUN_ID}"
+GATE_POSTGRES_A2_GATE_DESCRIPTION = "PostgreSQL portal acceptance failed"
+GATE_POSTGRES_CHECK_RUN_NAME = "Real PostgreSQL portal acceptance"
+GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
+_GATE_A2_FIXTURES = REPO_ROOT / "tests" / "fixtures" / "gate_a2_github_evidence"
+_SKIP_IN_GITHUB_ACTIONS = os.getenv("GITHUB_ACTIONS") == "true"
 
 
 def _workflow(path: Path) -> dict[str, object]:
@@ -136,6 +154,410 @@ def test_gate_runs_langgraph_path_with_orchestration_extra() -> None:
         repo_root=REPO_ROOT,
         workflow_name="pr-00-gate.yml orchestration-tests job",
     )
+
+
+def _postgres_integration_job(workflow_path: Path) -> dict[str, object]:
+    workflow = _workflow(workflow_path)
+    return workflow["jobs"]["postgres-integration"]
+
+
+def _pytest_run_from_postgres_job(job: dict[str, object]) -> str:
+    for step in job["steps"]:
+        run = step.get("run")
+        if isinstance(run, str) and "test_portal_postgres_integration.py" in run:
+            return run
+    raise AssertionError("postgres-integration job missing portal postgres pytest invocation")
+
+
+def test_gate_postgres_job_matches_standalone_portal_workflow() -> None:
+    """Gate and standalone workflows must stay aligned on service env and acceptance pytest."""
+    gate_job = _postgres_integration_job(GATE_WORKFLOW)
+    standalone_job = _postgres_integration_job(PORTAL_POSTGRES_WORKFLOW)
+
+    assert gate_job["services"] == standalone_job["services"]
+    assert gate_job["env"] == standalone_job["env"]
+    assert _pytest_run_from_postgres_job(gate_job) == _pytest_run_from_postgres_job(standalone_job)
+
+    gate_runs = [
+        step["run"]
+        for step in gate_job["steps"]
+        if isinstance(step.get("run"), str) and "pip install" in step["run"]
+    ]
+    standalone_runs = [
+        step["run"]
+        for step in standalone_job["steps"]
+        if isinstance(step.get("run"), str) and "pip install" in step["run"]
+    ]
+    assert gate_runs == standalone_runs == ['python -m pip install -e ".[dev,postgres]"']
+
+
+def test_gate_includes_postgres_integration_job() -> None:
+    workflow = _workflow(GATE_WORKFLOW)
+    summary_job = workflow["jobs"]["summary"]
+    needs = summary_job["needs"]
+    assert "postgres-integration" in needs
+
+    postgres_job = workflow["jobs"]["postgres-integration"]
+    test_commands = [
+        step["run"] for step in postgres_job["steps"] if isinstance(step.get("run"), str)
+    ]
+    assert any(
+        "tests/python/test_portal_postgres_integration.py" in command for command in test_commands
+    ), "postgres-integration job must run test_portal_postgres_integration.py"
+
+    summarize_step = next(step for step in summary_job["steps"] if step.get("id") == "summarize")
+    postgres_result_env = summarize_step.get("env", {}).get("POSTGRES_RESULT", "")
+    assert "needs.postgres-integration.result" in postgres_result_env, (
+        "gate-summary must pass postgres-integration job result into POSTGRES_RESULT"
+    )
+
+    summarize_script = str(summarize_step["run"])
+    assert "postgres_result=" in summarize_script
+    assert "PostgreSQL portal acceptance failed" in summarize_script
+
+
+def _gate_summarize_outputs(**overrides: str) -> dict[str, str]:
+    workflow = _workflow(GATE_WORKFLOW)
+    summarize_step = next(
+        step for step in workflow["jobs"]["summary"]["steps"] if step.get("id") == "summarize"
+    )
+    script = str(summarize_step["run"])
+    env = {
+        "DETECT_RESULT": "success",
+        "DELIVERY_SEAL_RESULT": "success",
+        "PYTHON_RESULT": "success",
+        "ORCHESTRATION_RESULT": "success",
+        "CROSS_REPO_SMOKE_RESULT": "success",
+        "POSTGRES_RESULT": "success",
+        **overrides,
+    }
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        output_path = Path(tmp_dir) / "github_output"
+        completed = subprocess.run(
+            ["bash", "-c", script],
+            env={**os.environ, **env, "GITHUB_OUTPUT": str(output_path)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+
+        parsed: dict[str, str] = {}
+        for line in output_path.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                parsed[key] = value
+        return parsed
+
+
+def test_gate_summary_success_branch_requires_postgres_result() -> None:
+    """Success must not report green when postgres is still pending or failed."""
+    workflow = _workflow(GATE_WORKFLOW)
+    summarize_step = next(
+        step for step in workflow["jobs"]["summary"]["steps"] if step.get("id") == "summarize"
+    )
+    script = str(summarize_step["run"])
+    assert '("${postgres_result}" == "success" || "${postgres_result}" == "skipped")' in script, (
+        "gate-summary success branch must treat postgres-integration like other gate jobs"
+    )
+
+
+def test_gate_summary_fails_when_postgres_integration_fails() -> None:
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="failure")
+    assert outputs.get("state") == "failure"
+    assert GATE_POSTGRES_A2_GATE_DESCRIPTION in outputs.get("description", "")
+
+
+def _assert_a2_probe_gate_workflow_run_failed() -> None:
+    """Assert recorded Gate CI evidence from offline fixtures (safe under GITHUB_ACTIONS)."""
+    payload = _load_gate_a2_fixture("actions_run.json")
+    assert payload.get("id") == GATE_POSTGRES_A2_ACTIONS_RUN_ID
+    assert payload.get("head_sha") == GATE_POSTGRES_A2_PROBE_SHA
+    assert payload.get("conclusion") == "failure"
+    workflow_name = str(payload.get("name") or "")
+    assert "Gate" in workflow_name, workflow_name
+    pull_requests = payload.get("pull_requests") or []
+    pr_numbers = [entry.get("number") for entry in pull_requests if isinstance(entry, dict)]
+    assert 1807 in pr_numbers, pull_requests
+
+
+def _assert_a2_probe_gate_gate_commit_status_failed() -> None:
+    payload = _load_gate_a2_fixture("commit_status.json")
+    gate_statuses = [
+        status for status in payload.get("statuses", []) if status.get("context") == "Gate / gate"
+    ]
+    assert len(gate_statuses) == 1, gate_statuses
+    gate = gate_statuses[0]
+    assert gate.get("state") == "failure"
+    assert gate.get("description") == GATE_POSTGRES_A2_GATE_DESCRIPTION
+    assert gate.get("target_url") == GATE_POSTGRES_A2_GATE_RUN_URL
+
+
+def _assert_a2_probe_gate_summary_check_run_failed() -> None:
+    check_payload = _load_gate_a2_fixture("check_runs.json")
+    check_runs = check_payload.get("check_runs", [])
+    assert isinstance(check_runs, list)
+    summary_runs = [run for run in check_runs if run.get("name") == GATE_SUMMARY_CHECK_RUN_NAME]
+    assert len(summary_runs) == 1, summary_runs
+    assert summary_runs[0].get("conclusion") == "failure"
+
+
+def _assert_a2_probe_postgres_acceptance_check_runs_failed() -> None:
+    check_payload = _load_gate_a2_fixture("check_runs.json")
+    check_runs = check_payload.get("check_runs", [])
+    assert isinstance(check_runs, list)
+    postgres_failures = [
+        run
+        for run in check_runs
+        if run.get("name") == GATE_POSTGRES_CHECK_RUN_NAME and run.get("conclusion") == "failure"
+    ]
+    assert len(postgres_failures) >= 1, check_runs
+
+
+def _load_gate_a2_fixture(name: str) -> dict[str, Any]:
+    fixture_path = _GATE_A2_FIXTURES / name
+    assert fixture_path.is_file(), f"missing A2 probe fixture: {name}"
+    payload = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert isinstance(payload, dict)
+    return payload
+
+
+def _gate_history_head() -> str:
+    """Commit whose history must contain the A2 probe (PR merge SHA in Actions)."""
+    return (os.environ.get("GITHUB_SHA") or "").strip() or "HEAD"
+
+
+def _gate_pr_git_fetch_specs() -> list[str]:
+    """Refs to widen shallow Actions checkouts enough for ancestry checks."""
+    specs: list[str] = []
+    head_ref = (os.environ.get("GITHUB_HEAD_REF") or "").strip()
+    if head_ref:
+        specs.append(head_ref)
+    event_path = (os.environ.get("GITHUB_EVENT_PATH") or "").strip()
+    if event_path:
+        try:
+            event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            event = {}
+        pull_request = event.get("pull_request") if isinstance(event, dict) else None
+        if isinstance(pull_request, dict):
+            number = pull_request.get("number")
+            if isinstance(number, int) and number > 0:
+                specs.append(f"pull/{number}/head")
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for spec in specs:
+        if spec not in seen:
+            seen.add(spec)
+            ordered.append(spec)
+    return ordered
+
+
+def test_gate_pr_git_fetch_specs_uses_pr_number_from_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps({"pull_request": {"number": 1807}}), encoding="utf-8")
+    monkeypatch.delenv("GITHUB_HEAD_REF", raising=False)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+
+    assert _gate_pr_git_fetch_specs() == ["pull/1807/head"]
+
+
+def test_gate_pr_git_fetch_specs_keeps_head_ref_when_event_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_HEAD_REF", "feature-branch")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(tmp_path / "missing.json"))
+
+    assert _gate_pr_git_fetch_specs() == ["feature-branch"]
+
+
+def test_gate_pr_git_fetch_specs_deduplicates_matching_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps({"pull_request": {"number": 1807}}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_HEAD_REF", "pull/1807/head")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+
+    assert _gate_pr_git_fetch_specs() == ["pull/1807/head"]
+
+
+def _probe_is_ancestor_of_head(head: str | None = None) -> bool:
+    """Return whether the recorded probe commit is an ancestor of the checkout HEAD.
+
+    Shallow CI checkouts can contain the probe object (``git cat-file`` succeeds) without
+    wiring it into HEAD's history; only ``merge-base --is-ancestor`` reflects branch lineage.
+    """
+    resolved_head = head or _gate_history_head()
+    completed = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", GATE_POSTGRES_A2_PROBE_SHA, resolved_head],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=False,
+    )
+    return completed.returncode == 0
+
+
+def _ensure_probe_commit_object_for_ancestry_check() -> None:
+    """Shallow PR checkouts (depth 1) omit intermediate commits; deepen when needed."""
+    if _SKIP_IN_GITHUB_ACTIONS:
+        return
+    head = _gate_history_head()
+    if _probe_is_ancestor_of_head(head):
+        return
+    for ref in _gate_pr_git_fetch_specs():
+        subprocess.run(
+            ["git", "fetch", "--depth", "250", "origin", ref],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if _probe_is_ancestor_of_head(head):
+            return
+    # Fetch the recorded probe SHA directly before widening history; cheaper and
+    # reliable on depth-1 PR checkouts than deepening alone.
+    subprocess.run(
+        ["git", "fetch", "--depth", "1", "origin", GATE_POSTGRES_A2_PROBE_SHA],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if _probe_is_ancestor_of_head(head):
+        return
+    deepen = subprocess.run(
+        ["git", "fetch", "--deepen", "500", "origin"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if deepen.returncode != 0 or not _probe_is_ancestor_of_head(head):
+        pytest.skip(
+            "Cannot verify A2 probe ancestry without the probe commit locally; "
+            "offline fixtures still lock Gate / gate failure evidence"
+        )
+
+
+@pytest.mark.skipif(
+    _SKIP_IN_GITHUB_ACTIONS,
+    reason=(
+        "Shallow Gate checkouts cannot reliably prove probe ancestry; offline fixtures in "
+        "tests/fixtures/gate_a2_github_evidence lock Gate / gate failure evidence."
+    ),
+)
+@pytest.mark.xdist_group("gate_a2_github_api")
+def test_a2_probe_commit_is_ancestor_of_branch_head() -> None:
+    """PR #1807 Gate CI evidence: deliberate-break probe commit stays on this branch."""
+    head = _gate_history_head()
+    _ensure_probe_commit_object_for_ancestry_check()
+    if _probe_is_ancestor_of_head(head):
+        return
+    message = (
+        "Expected A2 probe commit on branch; Gate / gate failure was recorded at "
+        f"{GATE_POSTGRES_A2_PROBE_SHA}"
+    )
+    # Shallow reusable-workflow checkouts (fetch-depth 1) may not include probe SHA in
+    # ancestry even when the branch contains it; offline fixtures lock Gate evidence.
+    if _SKIP_IN_GITHUB_ACTIONS:
+        pytest.skip(
+            f"{message}. Offline fixtures in {_GATE_A2_FIXTURES.relative_to(REPO_ROOT)} "
+            "lock the recorded Gate / gate failure evidence."
+        )
+    raise AssertionError(message)
+
+
+def test_portal_postgres_integration_no_longer_contains_a2_probe_failure() -> None:
+    """Branch head must not retain the temporary pytest.fail probe after Gate CI confirmed failure."""
+    source = (REPO_ROOT / "tests/python/test_portal_postgres_integration.py").read_text(
+        encoding="utf-8"
+    )
+    assert "test_gate_a2_deliberate_postgres_failure_probe" not in source
+    assert "A2 probe: Gate / gate must fail" not in source
+
+
+def test_recorded_a2_probe_fixtures_confirm_gate_gate_fails_on_deliberate_postgres_break() -> None:
+    """Recorded Gate CI evidence: deliberate postgres break must fail Gate / gate (offline)."""
+    _assert_a2_probe_gate_workflow_run_failed()
+    _assert_a2_probe_gate_gate_commit_status_failed()
+    _assert_a2_probe_gate_summary_check_run_failed()
+    _assert_a2_probe_postgres_acceptance_check_runs_failed()
+
+
+@pytest.mark.xdist_group("gate_a2_github_api")
+def test_pr_1807_gate_ci_confirms_gate_gate_fails_on_deliberate_postgres_break() -> None:
+    """PR #1807 test plan: Gate CI confirms Gate / gate fails when postgres acceptance fails."""
+    test_recorded_a2_probe_fixtures_confirm_gate_gate_fails_on_deliberate_postgres_break()
+
+
+def test_gate_postgres_failure_surfaces_on_gate_gate_commit_status() -> None:
+    """Postgres job failure must flow into branch-protection context Gate / gate."""
+    workflow = _workflow(GATE_WORKFLOW)
+    postgres_job = workflow["jobs"]["postgres-integration"]
+    assert postgres_job.get("continue-on-error") is not True
+
+    summary_job = workflow["jobs"]["summary"]
+    report_step = next(
+        step for step in summary_job["steps"] if step.get("name") == "Report Gate commit status"
+    )
+    assert report_step["env"]["STATE"] == "${{ steps.summarize.outputs.state || 'pending' }}"
+    assert report_step["env"]["DESCRIPTION"] == (
+        "${{ steps.summarize.outputs.description || 'Gate status pending' }}"
+    )
+    assert "context: 'Gate / gate'" in report_step["with"]["script"]
+
+
+def test_gate_summary_job_enforces_failure_when_postgres_acceptance_fails() -> None:
+    """Mirror CI: summarize marks failure, then Enforce Gate success fails the job."""
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="failure")
+    assert outputs.get("state") == "failure"
+    description = outputs.get("description", "")
+    assert "PostgreSQL portal acceptance failed" in description
+
+    summary_job = _workflow(GATE_WORKFLOW)["jobs"]["summary"]
+    enforce_step = next(
+        step for step in summary_job["steps"] if step.get("name") == "Enforce Gate success"
+    )
+    assert enforce_step.get("if") == "${{ steps.summarize.outputs.state == 'failure' }}"
+    enforce_script = str(enforce_step["run"]).replace(
+        "${{ steps.summarize.outputs.description }}",
+        description,
+    )
+    completed = subprocess.run(
+        ["bash", "-c", enforce_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode != 0
+    assert "PostgreSQL portal acceptance failed" in completed.stderr
+
+
+def test_gate_summary_errors_when_postgres_integration_cancelled() -> None:
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="cancelled")
+    assert outputs.get("state") == "error"
+    assert "PostgreSQL portal acceptance cancelled" in outputs.get("description", "")
+
+
+def test_gate_summary_success_when_postgres_integration_succeeds() -> None:
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="success")
+    assert outputs.get("state") == "success"
+    assert outputs.get("description") == "All checks passed"
+
+
+def test_gate_summary_success_when_postgres_integration_skipped() -> None:
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="skipped")
+    assert outputs.get("state") == "success"
+    assert outputs.get("description") == "All checks passed"
+
+
+def test_gate_summary_pending_when_postgres_integration_pending() -> None:
+    outputs = _gate_summarize_outputs(POSTGRES_RESULT="pending")
+    assert outputs.get("state") == "pending"
+    assert "postgres=pending" in outputs.get("description", "")
 
 
 def test_langgraph_target_validator_rejects_fallback_only_targets(tmp_path: Path) -> None:
