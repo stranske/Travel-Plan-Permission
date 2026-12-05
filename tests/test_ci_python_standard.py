@@ -51,7 +51,7 @@ def _contains_old_runtime(value: Any) -> bool:
 def test_ci_coverage_payloads_are_not_tracked_in_git() -> None:
     """Autofix must not commit pytest/coverage outputs; they confuse CI artifact caches."""
     tracked = subprocess.run(
-        ["git", "ls-files", "coverage.json", "pytest-junit.xml"],
+        ["git", "ls-files", "coverage.json", "coverage.xml", "pytest-junit.xml"],
         capture_output=True,
         text=True,
         check=True,
