@@ -445,6 +445,28 @@ def _load_gate_a2_fixture(name: str) -> dict[str, Any]:
     return payload
 
 
+def test_a2_probe_commit_is_ancestor_of_branch_head() -> None:
+    """PR #1807 Gate CI evidence: deliberate-break probe commit stays on this branch."""
+    completed = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", GATE_POSTGRES_A2_PROBE_SHA, "HEAD"],
+        cwd=REPO_ROOT,
+        check=False,
+    )
+    assert completed.returncode == 0, (
+        "Expected A2 probe commit on branch; Gate / gate failure was recorded at "
+        f"{GATE_POSTGRES_A2_PROBE_SHA}"
+    )
+
+
+def test_portal_postgres_integration_no_longer_contains_a2_probe_failure() -> None:
+    """Branch head must not retain the temporary pytest.fail probe after Gate CI confirmed failure."""
+    source = (REPO_ROOT / "tests/python/test_portal_postgres_integration.py").read_text(
+        encoding="utf-8"
+    )
+    assert "test_gate_a2_deliberate_postgres_failure_probe" not in source
+    assert "A2 probe: Gate / gate must fail" not in source
+
+
 def test_recorded_a2_probe_fixtures_confirm_gate_gate_fails_on_deliberate_postgres_break() -> None:
     """Recorded Gate CI evidence: deliberate postgres break must fail Gate / gate (offline)."""
     run_payload = _load_gate_a2_fixture("actions_run.json")
