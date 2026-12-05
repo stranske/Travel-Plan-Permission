@@ -1152,10 +1152,10 @@ def test_evicted_unbound_portal_execution_remains_readable(app_client, monkeypat
     ],
 )
 def test_generic_snapshot_cache_cannot_replace_portal_authority(
-    app_client, tmp_path, action, expected_status, expected_decision
+    backend_app_client, service_factory, action, expected_status, expected_decision
 ):
     """Audit both generic execution reads across a stale cache write and restart."""
-    client, store = app_client
+    client, store = backend_app_client
     prepared = prepare(client)
     assert (
         client.post(f"/portal/review/{prepared['draft_id']}/submit", headers=auth()).status_code
@@ -1222,7 +1222,7 @@ def test_generic_snapshot_cache_cannot_replace_portal_authority(
 
     assert_authoritative(client, store)
     store.close()
-    reloaded = PlannerProposalStore(state_path=tmp_path / "receipts.sqlite3")
+    reloaded = service_factory()
     try:
         assert_authoritative(_receipt_client(reloaded), reloaded)
     finally:
