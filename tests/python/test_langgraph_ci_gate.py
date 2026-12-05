@@ -206,6 +206,23 @@ def test_gate_summary_fails_when_postgres_integration_fails() -> None:
     assert "PostgreSQL portal acceptance failed" in outputs.get("description", "")
 
 
+def test_gate_postgres_failure_surfaces_on_gate_gate_commit_status() -> None:
+    """Postgres job failure must flow into branch-protection context Gate / gate."""
+    workflow = _workflow(GATE_WORKFLOW)
+    postgres_job = workflow["jobs"]["postgres-integration"]
+    assert postgres_job.get("continue-on-error") is not True
+
+    summary_job = workflow["jobs"]["summary"]
+    report_step = next(
+        step for step in summary_job["steps"] if step.get("name") == "Report Gate commit status"
+    )
+    assert report_step["env"]["STATE"] == "${{ steps.summarize.outputs.state || 'pending' }}"
+    assert report_step["env"]["DESCRIPTION"] == (
+        "${{ steps.summarize.outputs.description || 'Gate status pending' }}"
+    )
+    assert "context: 'Gate / gate'" in report_step["with"]["script"]
+
+
 def test_gate_summary_job_enforces_failure_when_postgres_acceptance_fails() -> None:
     """Mirror CI: summarize marks failure, then Enforce Gate success fails the job."""
     outputs = _gate_summarize_outputs(POSTGRES_RESULT="failure")
