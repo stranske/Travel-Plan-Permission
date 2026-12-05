@@ -36,6 +36,7 @@ def _assert_product_contract(text: str) -> None:
     delimiter = [cell.strip() for cell in table_lines[1].strip().strip("|").split("|")]
     assert len(header) == len(delimiter) == 5, "Core functions table needs five columns"
     assert header[0] == "id", "Core functions table must start with the id column"
+    assert header[-1] == "status (live probe)", "Core functions status header must use the neutral live probe label"
     assert all(
         re.fullmatch(r":?-+:?", cell) for cell in delimiter
     ), "Core functions table delimiter must contain hyphens and optional colons"
