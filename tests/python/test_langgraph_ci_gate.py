@@ -204,6 +204,31 @@ def _runs_postgres_pytest(script: str) -> bool:
     return False
 
 
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        (
+            "python -m pytest tests/python/test_portal_postgres_integration.py -q -rs --override-ini addopts=",
+            True,
+        ),
+        (
+            "# tests/python/test_portal_postgres_integration.py\npython -m pytest -q",
+            False,
+        ),
+        (
+            "python -m pytest -q; echo tests/python/test_portal_postgres_integration.py",
+            False,
+        ),
+        (
+            "python -m pytest tests/python/test_portal_postgres_integration.py",
+            True,
+        ),
+    ],
+)
+def test_runs_postgres_pytest_parser(script: str, expected: bool) -> None:
+    assert _runs_postgres_pytest(script) is expected
+
+
 def test_gate_includes_postgres_integration_job() -> None:
     workflow = _workflow(GATE_WORKFLOW)
     summary_job = workflow["jobs"]["summary"]
