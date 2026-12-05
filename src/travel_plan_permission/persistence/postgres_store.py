@@ -127,9 +127,11 @@ class PostgresPortalStateStore(SqlSnapshotStore):
         with self._write_lock:
             conn = self._connection()
             with conn.cursor() as cur:
-                cur.execute("SELECT namespace, record_key, payload_json FROM tpp.portal_records")
+                cur.execute(
+                    "SELECT namespace, record_key, payload_json::text FROM tpp.portal_records"
+                )
                 records = cur.fetchall()
-                cur.execute("SELECT namespace, payload_json FROM tpp.portal_singletons")
+                cur.execute("SELECT namespace, payload_json::text FROM tpp.portal_singletons")
                 singletons = cur.fetchall()
             conn.commit()
             return records, singletons

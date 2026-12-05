@@ -2,73 +2,15 @@
 
 from __future__ import annotations
 
-import os
 import threading
 from datetime import UTC, datetime
-from uuid import uuid4
 
-import pytest
-
-from travel_plan_permission.http_service import PlannerProposalStore
 from travel_plan_permission.models import TripPlan
-from travel_plan_permission.persistence import SQLitePortalStateStore
-from travel_plan_permission.persistence.postgres_store import PostgresPortalStateStore
 from travel_plan_permission.policy_api import (
     PlannerCorrelationId,
     PlannerProposalOperationResponse,
     PlannerProposalSubmissionRequest,
 )
-
-
-@pytest.fixture(params=["sqlite", "postgres"])
-def service_factory(request, tmp_path, monkeypatch):
-    """Never touch an existing database: the real-server arm creates its own."""
-    stores = []
-    admin = None
-    name = None
-    database_url = None
-    if request.param == "postgres":
-        admin_url = os.getenv("TPP_TEST_POSTGRES_ADMIN_URL")
-        if not admin_url:
-            pytest.skip("Set TPP_TEST_POSTGRES_ADMIN_URL for the real-server arm")
-        # A requested real-server run must fail if the driver/server is unavailable.
-        import psycopg
-        from psycopg import sql
-        from psycopg.conninfo import make_conninfo
-
-        admin = psycopg.connect(admin_url, autocommit=True, connect_timeout=5)
-        name = "tpp_test_" + uuid4().hex
-        try:
-            admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-        except BaseException:
-            admin.close()
-            raise
-        database_url = make_conninfo(admin_url, dbname=name, connect_timeout=5)
-        monkeypatch.setenv("TPP_PORTAL_DATABASE_URL", database_url)
-    else:
-        monkeypatch.delenv("TPP_PORTAL_DATABASE_URL", raising=False)
-    monkeypatch.delenv("TPP_PORTAL_BACKEND", raising=False)
-
-    def create():
-        # Exercise the production environment resolver, not a directly injected mock.
-        service = PlannerProposalStore(state_path=tmp_path / "portal.sqlite3")
-        assert isinstance(
-            service.store,
-            PostgresPortalStateStore if database_url else SQLitePortalStateStore,
-        )
-        stores.append(service)
-        return service
-
-    try:
-        yield create
-    finally:
-        for service in stores:
-            service.close()
-        if admin is not None:
-            try:
-                admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
-            finally:
-                admin.close()
 
 
 def test_real_services_refresh_peer_drafts_and_preserve_restart(service_factory):

@@ -58,6 +58,14 @@ def app_client(monkeypatch, tmp_path):
     return _receipt_client(store), store
 
 
+@pytest.fixture
+def backend_app_client(monkeypatch, service_factory):
+    """Backend-parametrized client for tests that need to run on both SQLite and PostgreSQL."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = service_factory()
+    return _receipt_client(store), store
+
+
 def payload(**updates):
     return {
         "handoff_id": "handoff-123",
@@ -81,8 +89,8 @@ def lookup(client, headers=None, version="trip-v7", handoff="handoff-123"):
     )
 
 
-def test_real_submission_manager_decision_and_restart(app_client, tmp_path):
-    client, store = app_client
+def test_real_submission_manager_decision_and_restart(backend_app_client):
+    client, store = backend_app_client
     prepared = prepare(client)
     assert prepared["state"] == "prepared"
     assert all(
@@ -108,12 +116,22 @@ def test_real_submission_manager_decision_and_restart(app_client, tmp_path):
     recorded = lookup(client).json()
     assert recorded["state"] == "decision_recorded" and recorded["decision"] == "approved"
     assert recorded["decision_at"]
+    import os
+
+    state_path = store.state_path
+    database_url = os.getenv("TPP_PORTAL_DATABASE_URL")
     store.close()
-    reloaded = PlannerProposalStore(state_path=tmp_path / "receipts.sqlite3")
+    if database_url:
+        from travel_plan_permission.persistence import resolve_portal_state_store
+
+        reloaded = PlannerProposalStore(store=resolve_portal_state_store(None))
+    else:
+        reloaded = PlannerProposalStore(state_path=state_path)
     restarted = lookup(_receipt_client(reloaded)).json()
     assert {k: v for k, v in restarted.items() if k != "observed_at"} == {
         k: v for k, v in recorded.items() if k != "observed_at"
     }
+    reloaded.close()
 
 
 @pytest.mark.parametrize("decision", ["reject", "request_changes"])
@@ -695,9 +713,9 @@ def test_projection_rejects_mismatched_review_snapshot(approved_submission, tmp_
     ],
 )
 def test_manager_decision_reaches_typed_planner_readback(
-    app_client, tmp_path, action, trip_status, submission_status, terminal
+    backend_app_client, action, trip_status, submission_status, terminal
 ):
-    client, store = app_client
+    client, store = backend_app_client
     draft = prepare(client)
     submitted = client.post(f"/portal/review/{draft['draft_id']}/submit", headers=auth())
     assert submitted.status_code == 200, submitted.text
@@ -749,8 +767,17 @@ def test_manager_decision_reaches_typed_planner_readback(
         _planner(client, "traveler-b").poll_status(proposal_id=proposal_id, execution_id=execution)
     assert foreign.value.status_code == 404
 
+    import os
+
+    state_path = store.state_path
+    database_url = os.getenv("TPP_PORTAL_DATABASE_URL")
     store.close()
-    reloaded = PlannerProposalStore(state_path=tmp_path / "receipts.sqlite3")
+    if database_url:
+        from travel_plan_permission.persistence import resolve_portal_state_store
+
+        reloaded = PlannerProposalStore(store=resolve_portal_state_store(None))
+    else:
+        reloaded = PlannerProposalStore(state_path=state_path)
     restarted_client = _receipt_client(reloaded)
     restarted = assert_projected(_planner(restarted_client))
     assert restarted.result_payload["execution_id"] == execution

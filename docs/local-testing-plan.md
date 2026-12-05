@@ -250,6 +250,30 @@ both the service shell and the smoke shell; otherwise the HTTP service may
 persist to its default state file while the smoke command checks a different
 file.
 
+### CI: `portal-postgres-integration`
+
+The standalone `.github/workflows/portal-postgres-integration.yml` workflow runs
+on pull requests. Its `postgres-integration` job uses a Postgres 16 service
+container and executes `tests/python/test_portal_postgres_integration.py` plus
+the two named receipt-authority tests
+(`test_manager_decision_reaches_typed_planner_readback` and
+`test_real_submission_manager_decision_and_restart`).
+
+To exercise the same acceptance locally, provide an admin URL for an isolated
+test server and install the postgres extra:
+
+```bash
+export TPP_TEST_POSTGRES_ADMIN_URL='postgresql://portal_test:isolated_test_only@127.0.0.1:5432/postgres'
+python -m pip install -e ".[dev,postgres]"
+python -m pytest tests/python/test_portal_postgres_integration.py \
+  tests/python/test_portal_receipt_api.py::test_manager_decision_reaches_typed_planner_readback \
+  tests/python/test_portal_receipt_api.py::test_real_submission_manager_decision_and_restart \
+  -q -rs --override-ini addopts=
+```
+
+Without `TPP_TEST_POSTGRES_ADMIN_URL`, the parametrized suite skips the
+real-server arm and still runs the SQLite parity cases.
+
 ### CI gate: `cross-repo-smoke`
 
 The same contract is gated automatically in CI by the `cross-repo-smoke` job in

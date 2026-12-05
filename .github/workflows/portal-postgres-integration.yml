@@ -1,3 +1,8 @@
+# Standalone PR signal for portal PostgreSQL acceptance: runs
+# tests/python/test_portal_postgres_integration.py,
+# tests/python/test_portal_receipt_api.py::test_manager_decision_reaches_typed_planner_readback,
+# and tests/python/test_portal_receipt_api.py::test_real_submission_manager_decision_and_restart.
+# Use this workflow to re-run PostgreSQL portal acceptance without executing the full Gate graph.
 name: Portal PostgreSQL Integration
 
 on:
@@ -41,4 +46,4 @@ jobs:
       - name: Run production service PostgreSQL acceptance and SQLite parity
         run: |
           test -n "${TPP_TEST_POSTGRES_ADMIN_URL:-}"
-          python -m pytest tests/python/test_portal_postgres_integration.py -q -rs --override-ini addopts=
+          python -m pytest tests/python/test_portal_postgres_integration.py tests/python/test_portal_receipt_api.py::test_manager_decision_reaches_typed_planner_readback tests/python/test_portal_receipt_api.py::test_real_submission_manager_decision_and_restart -q -rs --override-ini addopts=

@@ -46,7 +46,7 @@ names are in `src/travel_plan_permission/`; all named tests are in
 | `create_manager_review`, `lookup_manager_review_for_draft`, `apply_manager_review_action` | Existing portal submit/APPROVE-authorized manager route writes review status and attributed history. Generic endpoints never write a manager decision. | All three manager actions through real HTTP; tests verify manager attribution and receipt/readback agreement. Confirmed boundary. |
 | `_submission_status_request`, `_evaluation_request` | Construct request identity from saved trip/proposal/version and selected execution, not a fresh planner payload. | Typed planner readback and explicit proposal-ID mismatch handling in the route. Confirmed source trace. |
 | `policy_api.submit_proposal`, `poll_execution_status`, `get_evaluation_result`, `get_policy_snapshot` | Pure policy/response producers; no receipt repository access. HTTP/store callers must supply the authorized/projected plan. Status/evaluation validate trip and stable execution identity. | Source inspection plus actual route/client tests; independently disconnecting each route's projection demonstrates why this caller boundary matters. Confirmed. |
-| `_serialized_store_operation`, `_persist_state`, `_load_state` | Reentrant instance lock plus backend `service_operation`; outer operation reloads persisted state, nested operations share that snapshot. State serialization includes submissions, receipt bindings, reviews and exceptions. | SQLite close/reopen and cross-instance retry tests. Confirmed for exercised SQLite backend; no live PostgreSQL claim. |
+| `_serialized_store_operation`, `_persist_state`, `_load_state` | Reentrant instance lock plus backend `service_operation`; outer operation reloads persisted state, nested operations share that snapshot. State serialization includes submissions, receipt bindings, reviews and exceptions. | SQLite close/reopen and cross-instance retry tests. PostgreSQL acceptance covers the specific cases listed below. |
 
 ## Replay, concurrency and restart evidence
 
@@ -99,11 +99,19 @@ post-push review, merge or original-source post-merge verification.
 
 ## Findings returned for review
 
-No additional confirmed production defect was found in this bounded execution
-authority seam. The existing two owned repairs remain linked above. Unknowns
-are live PostgreSQL behavior, hosted identity/deployment integration and
-exhaustive manager-decision concurrency; the tests do not certify those. The
-legacy shared trip-ID policy cache is deliberately treated as non-authoritative
-here; this audit does not decide a broader cache privacy/authorization policy.
-No new issue, authorization policy, receipt redesign or bundled production fix
-is proposed or automatically filed.
+The original SQLite audit found no additional production defect in this
+execution authority seam. The PostgreSQL acceptance cases below exposed JSONB
+decoding failures during snapshot readback. Reading the stored records and
+singletons as JSON text allows the store to decode each payload once.
+
+PostgreSQL portal acceptance (standalone `portal-postgres-integration` workflow command):
+- `tests/python/test_portal_postgres_integration.py` — 3 scenarios × sqlite/postgres backends (**6** cases).
+- `tests/python/test_portal_receipt_api.py::test_manager_decision_reaches_typed_planner_readback`
+  — approve/reject/request_changes on both backends (**6** cases).
+- `tests/python/test_portal_receipt_api.py::test_real_submission_manager_decision_and_restart`
+  — full manager decision + restart on both backends (**2** cases).
+- **14 passed, 0 skipped** with `TPP_TEST_POSTGRES_ADMIN_URL` set (matches workflow pytest line).
+
+The stale-cache authority control above runs on SQLite. PostgreSQL stale-cache
+authority and conflicting manager decisions across independent service
+instances remain unverified, as does hosted identity/deployment integration.
