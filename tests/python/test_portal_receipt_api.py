@@ -21,7 +21,7 @@ from travel_plan_permission.planner_client import (
 from travel_plan_permission.policy_api import acceptable_proposal_execution_ids
 from travel_plan_permission.security import Permission
 
-from .conftest import configure_resolved_portal_backend, isolated_postgres_database
+from .portal_postgres_fixtures import configure_resolved_portal_backend, isolated_postgres_database
 from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
 
 BASE = "/api/planner/portal-handoffs"
