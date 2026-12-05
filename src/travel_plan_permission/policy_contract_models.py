@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .models import ApprovalEvent, ExceptionRequest, ExpenseCategory, TripStatus
 from .validation import ValidationResult
@@ -42,6 +42,15 @@ PolicyIssueContextValue = str | int | float | bool | None
 _PLANNER_POLICY_CONTRACT_VERSION = "2026-04-11"
 _PLANNER_POLICY_TTL = timedelta(hours=24)
 _DOCUMENTATION_RULE_IDS = frozenset({"fare_evidence", "hotel_comparison", "third_party_paid"})
+_PROPOSAL_IDENTITY_FIELDS = ("trip_id", "proposal_id", "proposal_version")
+
+
+def _normalize_planner_identity_component(value: str) -> str:
+    if not value:
+        raise ValueError("Planner identity component must be non-empty")
+    if "\x00" in value:
+        raise ValueError("Planner identity component must not contain NUL characters")
+    return value
 
 
 class PolicyIssue(BaseModel):
@@ -254,6 +263,11 @@ class PlannerProposalStatusPayload(BaseModel):
         description="Current exception requests linked to the proposal",
     )
 
+    @field_validator(*_PROPOSAL_IDENTITY_FIELDS)
+    @classmethod
+    def _check_identity_components(cls, value: str) -> str:
+        return _normalize_planner_identity_component(value)
+
 
 class PlannerProposalSubmissionRequest(BaseModel):
     """Planner-facing submission request contract for proposal execution."""
@@ -285,6 +299,11 @@ class PlannerProposalSubmissionRequest(BaseModel):
         description="Whether the planner-facing submission seam is currently available",
     )
 
+    @field_validator(*_PROPOSAL_IDENTITY_FIELDS)
+    @classmethod
+    def _check_identity_components(cls, value: str) -> str:
+        return _normalize_planner_identity_component(value)
+
 
 class PlannerProposalStatusRequest(BaseModel):
     """Planner-facing polling request contract for proposal execution status."""
@@ -310,6 +329,11 @@ class PlannerProposalStatusRequest(BaseModel):
         default=True,
         description="Whether the planner-facing status seam is currently available",
     )
+
+    @field_validator(*_PROPOSAL_IDENTITY_FIELDS)
+    @classmethod
+    def _check_identity_components(cls, value: str) -> str:
+        return _normalize_planner_identity_component(value)
 
 
 class PlannerProposalOperationResponse(BaseModel):
@@ -367,6 +391,11 @@ class PlannerProposalEvaluationRequest(BaseModel):
         default_factory=lambda: datetime.now(UTC),
         description="When the planner requested the evaluation result",
     )
+
+    @field_validator(*_PROPOSAL_IDENTITY_FIELDS)
+    @classmethod
+    def _check_identity_components(cls, value: str) -> str:
+        return _normalize_planner_identity_component(value)
 
 
 class PlannerBlockingIssue(BaseModel):

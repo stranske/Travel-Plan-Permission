@@ -124,7 +124,9 @@ numpy==2.5.5
 openpyxl==3.1.5
     # via travel-plan-permission (pyproject.toml)
 opentelemetry-api==1.45.3
-    # via fastapi
+    # via
+    #   fastapi
+    #   travel-plan-permission (pyproject.toml)
 orjson==3.13.0
     # via
     #   langgraph-sdk

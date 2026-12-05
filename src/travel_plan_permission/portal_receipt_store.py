@@ -14,9 +14,11 @@ from .persistence.operations import (
     serialized_store_operation as _serialized_store_operation,
 )
 from .planner_auth import PlannerAuthContext, PlannerAuthMode
+from .planner_execution_lookup import replay_stored_submission_response
 from .policy_api import (
     PlannerProposalOperationResponse,
     PlannerProposalSubmissionRequest,
+    acceptable_proposal_execution_ids,
 )
 from .portal_receipts import PortalReceipt, authorize_draft_owner, owner_matches, receipt_for
 from .portal_review import PortalArtifact, PortalReviewState
@@ -85,9 +87,45 @@ class PortalReceiptStoreMixin:
             return True
         return False
 
+    def replay_legacy_submission(
+        self,
+        execution_id: str,
+        trip_plan: TripPlan,
+        request: PlannerProposalSubmissionRequest,
+        auth_context: PlannerAuthContext | None,
+    ) -> PlannerProposalOperationResponse | None:
+        """Replay a pre-upgrade submission or reject changed content for its identity."""
+
+        store = cast("PlannerProposalStore", self)
+        identity = (request.trip_id, request.proposal_id, request.proposal_version)
+        legacy_ids = acceptable_proposal_execution_ids(
+            trip_id=request.trip_id,
+            proposal_id=request.proposal_id,
+            proposal_version=request.proposal_version,
+        ) - {execution_id}
+        for legacy_id in legacy_ids:
+            prior = store.proposals_by_execution_id.get(legacy_id)
+            if prior is None:
+                continue
+            saved = prior.request
+            if (saved.trip_id, saved.proposal_id, saved.proposal_version) != identity:
+                continue
+            self.preserve_bound_submission(legacy_id, trip_plan, request, auth_context=auth_context)
+            replayed = replay_stored_submission_response(
+                prior, trip_plan=trip_plan, request=request
+            )
+            if replayed is None:
+                raise HTTPException(status_code=409, detail="Stored proposal submission conflict.")
+            return replayed
+        return None
+
     @_serialized_store_operation
     def lookup_execution_projection(
-        self, execution_id: str, *, auth_context: PlannerAuthContext
+        self,
+        execution_id: str,
+        *,
+        auth_context: PlannerAuthContext,
+        proposal_id: str | None = None,
     ) -> tuple[StoredProposal, PortalDraft | None] | None:
         """Return a submission with the authoritative manager decision applied.
 
@@ -100,16 +138,19 @@ class PortalReceiptStoreMixin:
         """
 
         store = cast("PlannerProposalStore", self)
-        stored = store.lookup_submission(execution_id)
+        stored = store.lookup_submission(execution_id, proposal_id=proposal_id)
         if stored is None:
             return None
-        draft = store.lookup_execution_draft(execution_id)
+        stored_execution_id = stored.response.result_payload.get("execution_id")
+        if not isinstance(stored_execution_id, str):
+            return None
+        draft = store.lookup_execution_draft(stored_execution_id)
         if draft is None:
             return stored, None
         authorize_draft_owner(draft, auth_context)
         latest = draft.submission_response
         bound_execution = latest.result_payload.get("execution_id") if latest is not None else None
-        if bound_execution != execution_id:
+        if bound_execution != stored_execution_id:
             return stored, draft
         projected = stored.trip_plan.model_copy(deep=True)
         # Exception requests are keyed by draft, not carried by the snapshot.
