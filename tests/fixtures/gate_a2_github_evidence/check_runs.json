@@ -1,0 +1,12 @@
+{
+  "check_runs": [
+    {
+      "name": "gate-summary",
+      "conclusion": "failure"
+    },
+    {
+      "name": "Real PostgreSQL portal acceptance",
+      "conclusion": "failure"
+    }
+  ]
+}

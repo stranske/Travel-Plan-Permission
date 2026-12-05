@@ -29,9 +29,49 @@ GATE_POSTGRES_CHECK_RUN_NAME = "Real PostgreSQL portal acceptance"
 GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
 # Match ci.yml primary-python-version; live GitHub evidence runs on one matrix leg only.
 _PRIMARY_CI_PYTHON = (3, 14)
+_GATE_A2_FIXTURES = (
+    REPO_ROOT / "tests" / "fixtures" / "gate_a2_github_evidence"
+)
 
 _COMMIT_CHECK_RUNS_CACHE: dict[str, list[dict[str, Any]]] = {}
 _ACTIONS_RUN_CACHE: dict[int, dict[str, Any]] = {}
+
+
+def _github_rate_limit_error(err: urllib.error.HTTPError) -> bool:
+    if err.code not in {403, 429}:
+        return False
+    reason = (err.reason or "").lower()
+    if "rate limit" in reason:
+        return True
+    try:
+        body = err.read().decode("utf-8", errors="replace").lower()
+    except OSError:
+        return False
+    return "rate limit" in body
+
+
+def _github_fixture_for_path(path: str) -> dict[str, Any] | None:
+    """Offline payloads recorded from the issue #1804 A2 probe (run 47414154695)."""
+    fixture_names = {
+        f"/repos/stranske/Travel-Plan-Permission/actions/runs/{GATE_POSTGRES_A2_ACTIONS_RUN_ID}": (
+            "actions_run.json"
+        ),
+        f"/repos/stranske/Travel-Plan-Permission/commits/{GATE_POSTGRES_A2_PROBE_SHA}/status": (
+            "commit_status.json"
+        ),
+        f"/repos/stranske/Travel-Plan-Permission/commits/{GATE_POSTGRES_A2_PROBE_SHA}/check-runs?per_page=100": (
+            "check_runs.json"
+        ),
+    }
+    fixture_name = fixture_names.get(path)
+    if fixture_name is None:
+        return None
+    fixture_path = _GATE_A2_FIXTURES / fixture_name
+    if not fixture_path.is_file():
+        return None
+    payload = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert isinstance(payload, dict)
+    return payload
 
 
 def _github_request_headers(*, use_token: bool) -> dict[str, str]:
@@ -54,6 +94,7 @@ def _github_api_get(path: str) -> dict[str, Any]:
     public repositories, while anonymous access succeeds within rate limits.
     """
     url = f"https://api.github.com{path}"
+    fixture_payload = _github_fixture_for_path(path)
     last_error: urllib.error.HTTPError | None = None
     # Public evidence only needs a handful of requests per CI job; avoid burning
     # the authenticated rate limit and restricted-token 403s on check-run listings.
@@ -66,8 +107,15 @@ def _github_api_get(path: str) -> dict[str, Any]:
                     payload = json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as err:
                 last_error = err
-                if err.code in {401, 403} and use_token:
+                if err.code in {401, 403} and use_token and not _github_rate_limit_error(err):
                     continue
+                if _github_rate_limit_error(err):
+                    if fixture_payload is not None:
+                        return fixture_payload
+                    if attempt < 4:
+                        time.sleep(min(30.0, 2.0 * (attempt + 1)))
+                        break
+                    break
                 if err.code in {403, 429} and attempt < 4:
                     time.sleep(min(30.0, 2.0 * (attempt + 1)))
                     break
@@ -76,6 +124,14 @@ def _github_api_get(path: str) -> dict[str, Any]:
                 assert isinstance(payload, dict)
                 return payload
     assert last_error is not None
+    if isinstance(last_error, urllib.error.HTTPError) and _github_rate_limit_error(last_error):
+        fixture_payload = _github_fixture_for_path(path)
+        if fixture_payload is not None:
+            return fixture_payload
+        pytest.skip(
+            "GitHub API rate limit exceeded and no offline fixture is configured for "
+            f"{path}"
+        )
     raise last_error
 
 

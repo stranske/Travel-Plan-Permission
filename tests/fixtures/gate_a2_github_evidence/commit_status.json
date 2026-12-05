@@ -1,0 +1,9 @@
+{
+  "statuses": [
+    {
+      "context": "Gate / gate",
+      "state": "failure",
+      "description": "PostgreSQL portal acceptance failed"
+    }
+  ]
+}
