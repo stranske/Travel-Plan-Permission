@@ -1535,3 +1535,39 @@ def test_sqlite_initialization_waits_for_another_service_operation(tmp_path, mon
             thread.join(5)
         first.close()
         second.close()
+
+
+def test_resolve_postgres_admin_url_skips_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    from .portal_postgres_fixtures import resolve_postgres_admin_url
+
+    monkeypatch.delenv("TPP_TEST_POSTGRES_ADMIN_URL", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="TPP_TEST_POSTGRES_ADMIN_URL"):
+        resolve_postgres_admin_url()
+
+
+def test_resolve_postgres_admin_url_fails_sanitized_without_leaking_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import traceback
+    from types import SimpleNamespace
+
+    from .portal_postgres_fixtures import resolve_postgres_admin_url
+
+    secret = "super-secret-pg-password"
+    url = f"postgresql://portal_test:{secret}@127.0.0.1:1/postgres"
+    monkeypatch.setenv("TPP_TEST_POSTGRES_ADMIN_URL", url)
+
+    def broken_connect(*_args: object, **_kwargs: object) -> None:
+        raise ConnectionError(f"failed to connect to {url}")
+
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=broken_connect))
+    with pytest.raises(pytest.fail.Exception) as caught:
+        resolve_postgres_admin_url()
+    assert str(caught.value) == "PostgreSQL connection failed: ConnectionError"
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
+    formatted = "".join(
+        traceback.format_exception(type(caught.value), caught.value, caught.value.__traceback__)
+    )
+    assert secret not in formatted
+    assert url not in formatted

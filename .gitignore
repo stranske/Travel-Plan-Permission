@@ -48,8 +48,6 @@ coverage.json
 pytest-junit.xml
 pytest-junit*.xml
 coverage.xml
-pytest-junit*.xml
-coverage.json
 *.cover
 *.py.cover
 .hypothesis/

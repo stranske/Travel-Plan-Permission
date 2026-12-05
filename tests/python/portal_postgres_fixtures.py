@@ -12,25 +12,28 @@ import pytest
 
 
 def resolve_postgres_admin_url() -> str:
-    """Return the disposable-database admin URL or skip when Postgres is unavailable.
+    """Return the disposable-database admin URL, skip if unset, or fail if unreachable.
 
-    The full Python CI matrix does not start PostgreSQL. If the admin URL is present in
-    the environment but nothing is listening (for example a stray runner variable), pytest
-    must skip the postgres param arms instead of erroring during fixture setup.
+    The full Python CI matrix does not start PostgreSQL, so leaving
+    ``TPP_TEST_POSTGRES_ADMIN_URL`` unset skips the postgres param arms. When the
+    variable is configured (for example in the PostgreSQL acceptance workflow),
+    connection failures must fail fixture setup with a sanitized diagnostic rather
+    than silently skipping or leaking credentials.
     """
 
     admin_url = os.getenv("TPP_TEST_POSTGRES_ADMIN_URL")
     if not admin_url:
         pytest.skip("Set TPP_TEST_POSTGRES_ADMIN_URL for the real-server arm")
+    failure_type: str | None = None
     try:
         import psycopg
 
         with psycopg.connect(admin_url, autocommit=True, connect_timeout=3) as conn:
             conn.execute("SELECT 1")
     except Exception as exc:
-        raise pytest.fail(
-            f"PostgreSQL connection failed: {type(exc).__name__}"
-        ) from exc
+        failure_type = type(exc).__name__
+    if failure_type is not None:
+        pytest.fail(f"PostgreSQL connection failed: {failure_type}", pytrace=False)
     return admin_url
 
 

@@ -1,6 +1,7 @@
 """Real ASGI/auth/persistence contract for owner-scoped portal receipts."""
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -13,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from travel_plan_permission.http_service import PlannerProposalStore, create_app
+from travel_plan_permission.persistence.postgres_store import PostgresPortalStateStore
 from travel_plan_permission.planner_auth import mint_bootstrap_token
 from travel_plan_permission.planner_client import (
     PlannerHttpError,
@@ -22,11 +24,7 @@ from travel_plan_permission.planner_client import (
 from travel_plan_permission.policy_api import acceptable_proposal_execution_ids
 from travel_plan_permission.security import Permission
 
-from .portal_postgres_fixtures import (
-    configure_resolved_portal_backend,
-    isolated_postgres_database,
-    resolve_postgres_admin_url,
-)
+from .portal_postgres_fixtures import configure_resolved_portal_backend
 from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
 
 BASE = "/api/planner/portal-handoffs"
@@ -63,43 +61,25 @@ def _receipt_store_path(tmp_path):
     return tmp_path / RECEIPT_SQLITE_FILENAME
 
 
-def _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url):
-    configure_resolved_portal_backend(monkeypatch, database_url if backend == "postgres" else None)
-    return PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
-
-
 @pytest.fixture
 def app_client(monkeypatch, tmp_path):
     _set_bootstrap_runtime_env(monkeypatch)
     configure_resolved_portal_backend(monkeypatch, None)
     store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
-    return _receipt_client(store), store
+    try:
+        yield _receipt_client(store), store
+    finally:
+        store.close()
 
 
-@pytest.fixture(params=["sqlite", "postgres"])
-def portal_authority_client(request, tmp_path, monkeypatch):
-    """Receipt HTTP client resolved against SQLite or an isolated PostgreSQL database."""
+@pytest.fixture
+def portal_authority_client(portal_service_factory, monkeypatch):
+    """Receipt HTTP client backed by the shared SQLite/PostgreSQL service factory."""
 
     _set_bootstrap_runtime_env(monkeypatch)
-    backend = request.param
-    if backend == "postgres":
-        admin_url = resolve_postgres_admin_url()
-        with isolated_postgres_database(admin_url) as database_url:
-            configure_resolved_portal_backend(monkeypatch, database_url)
-            store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
-            client = _receipt_client(store)
-            try:
-                yield client, store, backend, database_url
-            finally:
-                store.close()
-    else:
-        configure_resolved_portal_backend(monkeypatch, None)
-        store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
-        client = _receipt_client(store)
-        try:
-            yield client, store, backend, None
-        finally:
-            store.close()
+    store = portal_service_factory()
+    backend = "postgres" if isinstance(store.store, PostgresPortalStateStore) else "sqlite"
+    return _receipt_client(store), store, backend, portal_service_factory
 
 
 def payload(**updates):
@@ -125,10 +105,8 @@ def lookup(client, headers=None, version="trip-v7", handoff="handoff-123"):
     )
 
 
-def test_real_submission_manager_decision_and_restart(
-    portal_authority_client, tmp_path, monkeypatch
-):
-    client, store, backend, database_url = portal_authority_client
+def test_real_submission_manager_decision_and_restart(portal_authority_client, tmp_path):
+    client, store, backend, service_factory = portal_authority_client
     prepared = prepare(client)
     assert prepared["state"] == "prepared"
     assert all(
@@ -156,8 +134,10 @@ def test_real_submission_manager_decision_and_restart(
     assert recorded["decision_at"]
     store.close()
     if backend == "sqlite":
-        assert store.state_path == _receipt_store_path(tmp_path)
-    reloaded = _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url)
+        assert store.state_path == tmp_path / "portal.sqlite3"
+        reloaded = PlannerProposalStore(state_path=store.state_path)
+    else:
+        reloaded = service_factory()
     try:
         restarted = lookup(_receipt_client(reloaded)).json()
         assert {k: v for k, v in restarted.items() if k != "observed_at"} == {
@@ -167,102 +147,131 @@ def test_real_submission_manager_decision_and_restart(
         reloaded.close()
 
 
-def test_concurrent_manager_decisions_preserve_portal_authority(
-    portal_authority_client, tmp_path, monkeypatch
-):
-    """Two services on one database must serialize manager writes without losing either decision."""
-    client_a, store_a, backend, database_url = portal_authority_client
-    configure_resolved_portal_backend(monkeypatch, database_url if backend == "postgres" else None)
-    store_b = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+def test_concurrent_manager_decisions_preserve_portal_authority(portal_authority_client):
+    """Two service_factory() instances must serialize manager writes without losing either decision."""
+    client_a, store_a, _backend, service_factory = portal_authority_client
+    store_b = service_factory()
     client_b = _receipt_client(store_b)
     receipts = []
     for handoff in ("handoff-concurrent-a", "handoff-concurrent-b"):
         draft = prepare(client_a, handoff_id=handoff)
-        assert client_a.post(f"/portal/review/{draft['draft_id']}/submit", headers=auth()).status_code == 200
+        submit = client_a.post(f"/portal/review/{draft['draft_id']}/submit", headers=auth())
+        assert submit.status_code == 200, submit.text
         receipts.append(lookup(client_a, handoff=handoff).json())
 
     decisions = [
         (client_a, receipts[0], "approve", "First concurrent approval"),
         (client_b, receipts[1], "reject", "Second concurrent rejection"),
     ]
-    barrier = Barrier(2)
-    overlap = threading.Event()
-    second_waiting = threading.Event()
-    if backend == "postgres":
-        original_a = store_a.store.service_operation
-        original_b = store_b.store.service_operation
+    write_barrier = Barrier(2)
+    first_in_write = threading.Event()
+    second_at_write = threading.Event()
+    in_write_a = False
+    in_write_b = False
+    lock_held_by_a = False
+    overlapped = False
 
-        @contextmanager
-        def first_holds_lock():
-            with original_a():
-                overlap.set()
-                assert second_waiting.wait(timeout=10), "second decision never contended for lock"
+    original_apply_a = store_a.apply_manager_review_action
+    original_apply_b = store_b.apply_manager_review_action
+    original_op_a = store_a.store.service_operation
+    original_op_b = store_b.store.service_operation
+
+    def wrapped_apply_a(*args, **kwargs):
+        nonlocal in_write_a
+        write_barrier.wait(timeout=10)
+        in_write_a = True
+        try:
+            return original_apply_a(*args, **kwargs)
+        finally:
+            in_write_a = False
+
+    def wrapped_apply_b(*args, **kwargs):
+        nonlocal in_write_b
+        write_barrier.wait(timeout=10)
+        in_write_b = True
+        try:
+            return original_apply_b(*args, **kwargs)
+        finally:
+            in_write_b = False
+
+    @contextmanager
+    def first_holds_write_lock():
+        nonlocal lock_held_by_a
+        if not in_write_a:
+            with original_op_a():
                 yield
-
-        @contextmanager
-        def second_contends_for_lock():
-            assert overlap.wait(timeout=10), "first decision never acquired lock"
-            second_waiting.set()
-            with original_b():
+            return
+        with original_op_a():
+            lock_held_by_a = True
+            first_in_write.set()
+            assert second_at_write.wait(timeout=10), "second decision never contended for lock"
+            time.sleep(0.05)
+            try:
                 yield
+            finally:
+                lock_held_by_a = False
 
-        store_a.store.service_operation = first_holds_lock
-        store_b.store.service_operation = second_contends_for_lock
+    @contextmanager
+    def second_contends_for_write_lock():
+        nonlocal overlapped
+        if not in_write_b:
+            with original_op_b():
+                yield
+            return
+        assert first_in_write.wait(timeout=10), "first decision never acquired lock"
+        second_at_write.set()
+        with original_op_b():
+            if lock_held_by_a:
+                overlapped = True
+            yield
+
+    store_a.apply_manager_review_action = wrapped_apply_a
+    store_b.apply_manager_review_action = wrapped_apply_b
+    store_a.store.service_operation = first_holds_write_lock
+    store_b.store.service_operation = second_contends_for_write_lock
 
     def post_decision(client, receipt, action, rationale):
-        if backend != "postgres":
-            barrier.wait(timeout=10)
-        response = client.post(
+        return client.post(
             f"/portal/manager/reviews/{receipt['review_id']}/decision",
             headers=auth("manager", (Permission.APPROVE,)),
             data={"action": action, "rationale": rationale},
             follow_redirects=False,
         )
-        return response
 
-    try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [
-                pool.submit(post_decision, client, receipt, action, rationale)
-                for client, receipt, action, rationale in decisions
-            ]
-            responses = [future.result(timeout=30) for future in futures]
-        assert all(response.status_code == 303 for response in responses), [r.text for r in responses]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(post_decision, client, receipt, action, rationale)
+            for client, receipt, action, rationale in decisions
+        ]
+        responses = [future.result(timeout=30) for future in futures]
+    assert all(response.status_code == 303 for response in responses), [r.text for r in responses]
+    assert first_in_write.is_set() and second_at_write.is_set()
+    assert not overlapped, "second service entered service_operation while first held the lock"
 
-        store_a.close()
-        store_b.close()
-        reloaded = _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url)
-        try:
-            restarted = _receipt_client(reloaded)
+    store_a.close()
+    store_b.close()
+    reloaded = service_factory()
+    restarted = _receipt_client(reloaded)
 
-            def assert_recorded(handoff, receipt, action, rationale):
-                recorded = lookup(restarted, handoff=handoff).json()
-                assert recorded["state"] == "decision_recorded"
-                assert recorded["decision"] == {
-                    "approve": "approved",
-                    "reject": "rejected",
-                }[action]
-                execution = receipt["execution_id"]
-                stored = reloaded.lookup_submission(execution)
-                status = _planner(restarted).poll_status(
-                    proposal_id=stored.request.proposal_id, execution_id=execution
-                )
-                history = status.proposal_status.approval_history
-                assert len(history) == 1
-                assert history[0].approver_id == "manager"
-                assert history[0].level == "manager"
-                assert history[0].justification == rationale
-                assert history[0].outcome == {
-                    "approve": "approved",
-                    "reject": "rejected",
-                }[action]
+    def assert_recorded(handoff, receipt, action, rationale):
+        expected = {"approve": "approved", "reject": "rejected"}[action]
+        recorded = lookup(restarted, handoff=handoff).json()
+        assert recorded["state"] == "decision_recorded"
+        assert recorded["decision"] == expected
+        execution = receipt["execution_id"]
+        stored = reloaded.lookup_submission(execution)
+        status = _planner(restarted).poll_status(
+            proposal_id=stored.request.proposal_id, execution_id=execution
+        )
+        history = status.proposal_status.approval_history
+        assert len(history) == 1
+        assert history[0].approver_id == "manager"
+        assert history[0].level == "manager"
+        assert history[0].justification == rationale
+        assert history[0].outcome == expected
 
-            assert_recorded("handoff-concurrent-a", receipts[0], "approve", "First concurrent approval")
-            assert_recorded("handoff-concurrent-b", receipts[1], "reject", "Second concurrent rejection")
-        finally:
-            reloaded.close()
-    finally:
-        store_b.close()
+    assert_recorded("handoff-concurrent-a", receipts[0], "approve", "First concurrent approval")
+    assert_recorded("handoff-concurrent-b", receipts[1], "reject", "Second concurrent rejection")
 
 
 @pytest.mark.parametrize("decision", ["reject", "request_changes"])
@@ -845,14 +854,12 @@ def test_projection_rejects_mismatched_review_snapshot(approved_submission, tmp_
 )
 def test_manager_decision_reaches_typed_planner_readback(
     portal_authority_client,
-    tmp_path,
-    monkeypatch,
     action,
     trip_status,
     submission_status,
     terminal,
 ):
-    client, store, backend, database_url = portal_authority_client
+    client, store, _backend, service_factory = portal_authority_client
     draft = prepare(client)
     submitted = client.post(f"/portal/review/{draft['draft_id']}/submit", headers=auth())
     assert submitted.status_code == 200, submitted.text
@@ -905,20 +912,17 @@ def test_manager_decision_reaches_typed_planner_readback(
     assert foreign.value.status_code == 404
 
     store.close()
-    reloaded = _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url)
-    try:
-        restarted_client = _receipt_client(reloaded)
-        restarted = assert_projected(_planner(restarted_client))
-        assert restarted.result_payload["execution_id"] == execution
-        assert restarted.proposal_status.proposal_id == recorded.proposal_status.proposal_id
-        # The submitted snapshot itself stays immutable; only the projection moves.
-        snapshot = reloaded.lookup_submission(execution).trip_plan
-        assert snapshot.approval_history == ()
-        with pytest.raises(PlannerHttpError) as foreign_after_restart:
-            _planner(restarted_client, "traveler-b").fetch_evaluation_result(execution_id=execution)
-        assert foreign_after_restart.value.status_code == 404
-    finally:
-        reloaded.close()
+    reloaded = service_factory()
+    restarted_client = _receipt_client(reloaded)
+    restarted = assert_projected(_planner(restarted_client))
+    assert restarted.result_payload["execution_id"] == execution
+    assert restarted.proposal_status.proposal_id == recorded.proposal_status.proposal_id
+    # The submitted snapshot itself stays immutable; only the projection moves.
+    snapshot = reloaded.lookup_submission(execution).trip_plan
+    assert snapshot.approval_history == ()
+    with pytest.raises(PlannerHttpError) as foreign_after_restart:
+        _planner(restarted_client, "traveler-b").fetch_evaluation_result(execution_id=execution)
+    assert foreign_after_restart.value.status_code == 404
 
 
 def _exception_form():
@@ -1194,14 +1198,12 @@ def test_evicted_unbound_portal_execution_remains_readable(app_client, monkeypat
 )
 def test_generic_snapshot_cache_cannot_replace_portal_authority(
     portal_authority_client,
-    tmp_path,
-    monkeypatch,
     action,
     expected_status,
     expected_decision,
 ):
     """Audit both generic execution reads across a stale cache write and restart."""
-    client, store, backend, database_url = portal_authority_client
+    client, store, _backend, service_factory = portal_authority_client
     prepared = prepare(client)
     assert (
         client.post(f"/portal/review/{prepared['draft_id']}/submit", headers=auth()).status_code
@@ -1268,11 +1270,8 @@ def test_generic_snapshot_cache_cannot_replace_portal_authority(
 
     assert_authoritative(client, store)
     store.close()
-    reloaded = _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url)
-    try:
-        assert_authoritative(_receipt_client(reloaded), reloaded)
-    finally:
-        reloaded.close()
+    reloaded = service_factory()
+    assert_authoritative(_receipt_client(reloaded), reloaded)
 
 
 def test_receipt_bound_draft_rejects_in_place_correction_even_after_request_changes(
