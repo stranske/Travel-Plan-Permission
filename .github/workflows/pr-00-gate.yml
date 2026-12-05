@@ -408,6 +408,7 @@ jobs:
             tests/python/test_portal_receipt_api.py::test_manager_decision_reaches_typed_planner_readback \
             tests/python/test_portal_receipt_api.py::test_real_submission_manager_decision_and_restart \
             tests/python/test_portal_receipt_api.py::test_generic_snapshot_cache_cannot_replace_portal_authority \
+            tests/python/test_portal_receipt_api.py::test_concurrent_manager_decisions_preserve_portal_authority \
             -q -rs --override-ini addopts=
 
   summary:

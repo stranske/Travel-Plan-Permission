@@ -1,6 +1,8 @@
 """Real ASGI/auth/persistence contract for owner-scoped portal receipts."""
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
@@ -163,6 +165,104 @@ def test_real_submission_manager_decision_and_restart(
         }
     finally:
         reloaded.close()
+
+
+def test_concurrent_manager_decisions_preserve_portal_authority(
+    portal_authority_client, tmp_path, monkeypatch
+):
+    """Two services on one database must serialize manager writes without losing either decision."""
+    client_a, store_a, backend, database_url = portal_authority_client
+    configure_resolved_portal_backend(monkeypatch, database_url if backend == "postgres" else None)
+    store_b = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+    client_b = _receipt_client(store_b)
+    receipts = []
+    for handoff in ("handoff-concurrent-a", "handoff-concurrent-b"):
+        draft = prepare(client_a, handoff_id=handoff)
+        assert client_a.post(f"/portal/review/{draft['draft_id']}/submit", headers=auth()).status_code == 200
+        receipts.append(lookup(client_a, handoff=handoff).json())
+
+    decisions = [
+        (client_a, receipts[0], "approve", "First concurrent approval"),
+        (client_b, receipts[1], "reject", "Second concurrent rejection"),
+    ]
+    barrier = Barrier(2)
+    overlap = threading.Event()
+    second_waiting = threading.Event()
+    if backend == "postgres":
+        original_a = store_a.store.service_operation
+        original_b = store_b.store.service_operation
+
+        @contextmanager
+        def first_holds_lock():
+            with original_a():
+                overlap.set()
+                assert second_waiting.wait(timeout=10), "second decision never contended for lock"
+                yield
+
+        @contextmanager
+        def second_contends_for_lock():
+            assert overlap.wait(timeout=10), "first decision never acquired lock"
+            second_waiting.set()
+            with original_b():
+                yield
+
+        store_a.store.service_operation = first_holds_lock
+        store_b.store.service_operation = second_contends_for_lock
+
+    def post_decision(client, receipt, action, rationale):
+        if backend != "postgres":
+            barrier.wait(timeout=10)
+        response = client.post(
+            f"/portal/manager/reviews/{receipt['review_id']}/decision",
+            headers=auth("manager", (Permission.APPROVE,)),
+            data={"action": action, "rationale": rationale},
+            follow_redirects=False,
+        )
+        return response
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(post_decision, client, receipt, action, rationale)
+                for client, receipt, action, rationale in decisions
+            ]
+            responses = [future.result(timeout=30) for future in futures]
+        assert all(response.status_code == 303 for response in responses), [r.text for r in responses]
+
+        store_a.close()
+        store_b.close()
+        reloaded = _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url)
+        try:
+            restarted = _receipt_client(reloaded)
+
+            def assert_recorded(handoff, receipt, action, rationale):
+                recorded = lookup(restarted, handoff=handoff).json()
+                assert recorded["state"] == "decision_recorded"
+                assert recorded["decision"] == {
+                    "approve": "approved",
+                    "reject": "rejected",
+                }[action]
+                execution = receipt["execution_id"]
+                stored = reloaded.lookup_submission(execution)
+                status = _planner(restarted).poll_status(
+                    proposal_id=stored.request.proposal_id, execution_id=execution
+                )
+                history = status.proposal_status.approval_history
+                assert len(history) == 1
+                assert history[0].approver_id == "manager"
+                assert history[0].level == "manager"
+                assert history[0].justification == rationale
+                assert history[0].outcome == {
+                    "approve": "approved",
+                    "reject": "rejected",
+                }[action]
+
+            assert_recorded("handoff-concurrent-a", receipts[0], "approve", "First concurrent approval")
+            assert_recorded("handoff-concurrent-b", receipts[1], "reject", "Second concurrent rejection")
+        finally:
+            reloaded.close()
+    finally:
+        store_b.close()
 
 
 @pytest.mark.parametrize("decision", ["reject", "request_changes"])
