@@ -4,6 +4,7 @@ import os
 import shlex
 import subprocess
 import tempfile
+from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
@@ -191,6 +192,18 @@ def test_gate_postgres_job_matches_standalone_portal_workflow() -> None:
     assert gate_runs == standalone_runs == ['python -m pip install -e ".[dev,postgres]"']
 
 
+def _runs_postgres_pytest(script: str) -> bool:
+    target = "tests/python/test_portal_postgres_integration.py"
+    for line in script.replace("\\\n", "").splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        # Stop at shell operators so another command's arguments cannot satisfy this check.
+        command = list(takewhile(lambda token: not token or token.strip("();<>|&"), lexer))
+        if command[:3] == ["python", "-m", "pytest"] and target in command[3:]:
+            return True
+    return False
+
+
 def test_gate_includes_postgres_integration_job() -> None:
     workflow = _workflow(GATE_WORKFLOW)
     summary_job = workflow["jobs"]["summary"]
@@ -202,7 +215,7 @@ def test_gate_includes_postgres_integration_job() -> None:
         step["run"] for step in postgres_job["steps"] if isinstance(step.get("run"), str)
     ]
     assert any(
-        "tests/python/test_portal_postgres_integration.py" in command for command in test_commands
+        _runs_postgres_pytest(command) for command in test_commands
     ), "postgres-integration job must run test_portal_postgres_integration.py"
 
     summarize_step = next(step for step in summary_job["steps"] if step.get("id") == "summarize")
