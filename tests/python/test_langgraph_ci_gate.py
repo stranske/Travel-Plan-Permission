@@ -1,9 +1,12 @@
 import ast
+import json
 import os
 import shlex
 import subprocess
 import tempfile
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -17,6 +20,26 @@ PORTAL_POSTGRES_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "portal-postgre
 # Gate / gate reported failure with description "PostgreSQL portal acceptance failed".
 GATE_POSTGRES_A2_PROBE_SHA = "3818708c1cec421bfbee278147c259883fbc506e"
 GATE_POSTGRES_A2_GATE_DESCRIPTION = "PostgreSQL portal acceptance failed"
+GATE_POSTGRES_CHECK_RUN_NAME = "Real PostgreSQL portal acceptance"
+GATE_SUMMARY_CHECK_RUN_NAME = "gate-summary"
+
+
+def _github_api_get(path: str) -> dict[str, Any]:
+    url = f"https://api.github.com{path}"
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    assert isinstance(payload, dict)
+    return payload
+
+
+def _commit_check_runs(sha: str) -> list[dict[str, Any]]:
+    payload = _github_api_get(
+        f"/repos/stranske/Travel-Plan-Permission/commits/{sha}/check-runs?per_page=100"
+    )
+    check_runs = payload.get("check_runs", [])
+    assert isinstance(check_runs, list)
+    return check_runs
 
 
 def _workflow(path: Path) -> dict[str, object]:
@@ -261,16 +284,9 @@ def test_gate_summary_fails_when_postgres_integration_fails() -> None:
 
 def test_gate_a2_probe_commit_reported_postgres_failure_on_gate_context() -> None:
     """Issue #1804 acceptance: live Gate / gate failed on the deliberate postgres break."""
-    import json
-    import urllib.request
-
-    url = (
-        "https://api.github.com/repos/stranske/Travel-Plan-Permission/"
-        f"commits/{GATE_POSTGRES_A2_PROBE_SHA}/status"
+    payload = _github_api_get(
+        f"/repos/stranske/Travel-Plan-Permission/commits/{GATE_POSTGRES_A2_PROBE_SHA}/status"
     )
-    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        payload = json.loads(response.read().decode("utf-8"))
 
     gate_statuses = [
         status for status in payload.get("statuses", []) if status.get("context") == "Gate / gate"
@@ -279,6 +295,25 @@ def test_gate_a2_probe_commit_reported_postgres_failure_on_gate_context() -> Non
     gate = gate_statuses[0]
     assert gate.get("state") == "failure"
     assert gate.get("description") == GATE_POSTGRES_A2_GATE_DESCRIPTION
+
+
+def test_gate_a2_probe_gate_summary_job_failed_in_actions() -> None:
+    """PR test plan: Gate workflow gate-summary must fail when postgres acceptance breaks."""
+    check_runs = _commit_check_runs(GATE_POSTGRES_A2_PROBE_SHA)
+    summary_runs = [run for run in check_runs if run.get("name") == GATE_SUMMARY_CHECK_RUN_NAME]
+    assert len(summary_runs) == 1, summary_runs
+    assert summary_runs[0].get("conclusion") == "failure"
+
+
+def test_gate_a2_probe_postgres_acceptance_jobs_failed_in_actions() -> None:
+    """Deliberate postgres break must fail Real PostgreSQL portal acceptance (Gate and standalone)."""
+    check_runs = _commit_check_runs(GATE_POSTGRES_A2_PROBE_SHA)
+    postgres_failures = [
+        run
+        for run in check_runs
+        if run.get("name") == GATE_POSTGRES_CHECK_RUN_NAME and run.get("conclusion") == "failure"
+    ]
+    assert len(postgres_failures) >= 1, check_runs
 
 
 def test_gate_postgres_failure_surfaces_on_gate_gate_commit_status() -> None:
