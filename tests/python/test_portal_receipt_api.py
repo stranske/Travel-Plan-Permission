@@ -166,6 +166,7 @@ def test_concurrent_manager_decisions_preserve_portal_authority(portal_authority
     write_barrier = Barrier(2)
     first_in_write = threading.Event()
     second_at_write = threading.Event()
+    release_first = threading.Event()
     in_write_a = False
     in_write_b = False
     lock_held_by_a = False
@@ -204,9 +205,14 @@ def test_concurrent_manager_decisions_preserve_portal_authority(portal_authority
         with original_op_a():
             lock_held_by_a = True
             first_in_write.set()
-            assert second_at_write.wait(timeout=10), "second decision never contended for lock"
-            time.sleep(0.05)
             try:
+                assert second_at_write.wait(timeout=10), "second decision never contended for lock"
+                if _backend == "postgres":
+                    assert release_first.wait(
+                        timeout=20
+                    ), "observer did not release the first decision"
+                else:
+                    time.sleep(0.05)
                 yield
             finally:
                 lock_held_by_a = False
@@ -230,6 +236,41 @@ def test_concurrent_manager_decisions_preserve_portal_authority(portal_authority
     store_a.store.service_operation = first_holds_write_lock
     store_b.store.service_operation = second_contends_for_write_lock
 
+    if _backend == "postgres":
+        import psycopg
+
+        assert isinstance(store_a.store, PostgresPortalStateStore)
+        assert isinstance(store_b.store, PostgresPortalStateStore)
+        first_pid = store_a.store._connection().info.backend_pid
+        second_pid = store_b.store._connection().info.backend_pid
+        assert first_pid != second_pid
+
+        def assert_advisory_lock_wait():
+            assert second_at_write.wait(
+                timeout=10
+            ), "second decision never reached service_operation"
+            with psycopg.connect(
+                store_a.store.database_url,
+                autocommit=True,
+                options="-c statement_timeout=1000",
+            ) as observer:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if observer.execute(
+                        """
+                        SELECT 1 FROM pg_locks
+                        WHERE pid = %s AND locktype = 'advisory' AND NOT granted
+                          AND %s = ANY(pg_blocking_pids(pid))
+                        """,
+                        (second_pid, first_pid),
+                    ).fetchone():
+                        return
+                    time.sleep(0.02)
+            pytest.fail(
+                f"PostgreSQL session {second_pid} never waited for the advisory "
+                f"lock held by session {first_pid}"
+            )
+
     def post_decision(client, receipt, action, rationale):
         return client.post(
             f"/portal/manager/reviews/{receipt['review_id']}/decision",
@@ -243,6 +284,11 @@ def test_concurrent_manager_decisions_preserve_portal_authority(portal_authority
             pool.submit(post_decision, client, receipt, action, rationale)
             for client, receipt, action, rationale in decisions
         ]
+        if _backend == "postgres":
+            try:
+                assert_advisory_lock_wait()
+            finally:
+                release_first.set()
         responses = [future.result(timeout=30) for future in futures]
     assert all(response.status_code == 303 for response in responses), [r.text for r in responses]
     assert first_in_write.is_set() and second_at_write.is_set()
