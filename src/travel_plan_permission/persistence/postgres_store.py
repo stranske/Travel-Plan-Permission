@@ -217,13 +217,9 @@ def _now() -> datetime:
 def _coerce_jsonb(value: object) -> object:
     """Return ``value`` as a Python object regardless of psycopg's JSONB shape."""
 
-    if isinstance(value, (dict, list, int, float, bool)) or value is None:
-        return value
-    if isinstance(value, (str, bytes, bytearray)):
-        text = value.decode() if isinstance(value, (bytes, bytearray)) else value
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            # JSONB string scalars (e.g. review IDs) are returned bare by psycopg.
-            return text
+    if isinstance(value, (bytes, bytearray)):
+        return json.loads(value)
+    # psycopg's JSONB loader already decodes, so a ``str`` is a JSONB string
+    # scalar (e.g. a review ID). Re-parsing would turn hex IDs such as
+    # "483920571634" or "12345e678901" into numbers and orphan the review.
     return value
