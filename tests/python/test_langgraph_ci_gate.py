@@ -504,6 +504,9 @@ def _probe_is_ancestor_of_head(head: str | None = None) -> bool:
 
 def _ensure_probe_commit_object_for_ancestry_check() -> None:
     """Shallow PR checkouts (depth 1) omit intermediate commits; deepen when needed."""
+    if _running_in_github_actions():
+        # Actions uses offline fixtures for A2 evidence; ancestry needs full PR history.
+        return
     head = _gate_history_head()
     if _probe_is_ancestor_of_head(head):
         return
@@ -544,7 +547,7 @@ def _ensure_probe_commit_object_for_ancestry_check() -> None:
 
 
 @pytest.mark.skipif(
-    _running_in_github_actions(),
+    'os.getenv("GITHUB_ACTIONS") == "true"',
     reason=(
         "Shallow Gate checkouts cannot reliably prove probe ancestry; offline fixtures in "
         "tests/fixtures/gate_a2_github_evidence lock Gate / gate failure evidence."
@@ -610,7 +613,7 @@ def test_recorded_a2_probe_fixtures_confirm_gate_gate_fails_on_deliberate_postgr
 
 
 @pytest.mark.skipif(
-    _running_in_github_actions(),
+    'os.getenv("GITHUB_ACTIONS") == "true"',
     reason="CI uses recorded A2 fixtures; live GitHub reads are manual/non-CI verification",
 )
 @pytest.mark.skipif(
