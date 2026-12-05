@@ -59,9 +59,7 @@ def _receipt_store_path(tmp_path):
 
 
 def _reopen_receipt_store(tmp_path, monkeypatch, backend, database_url):
-    configure_resolved_portal_backend(
-        monkeypatch, database_url if backend == "postgres" else None
-    )
+    configure_resolved_portal_backend(monkeypatch, database_url if backend == "postgres" else None)
     return PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
 
 
@@ -816,9 +814,7 @@ def test_manager_decision_reaches_typed_planner_readback(
         snapshot = reloaded.lookup_submission(execution).trip_plan
         assert snapshot.approval_history == ()
         with pytest.raises(PlannerHttpError) as foreign_after_restart:
-            _planner(restarted_client, "traveler-b").fetch_evaluation_result(
-                execution_id=execution
-            )
+            _planner(restarted_client, "traveler-b").fetch_evaluation_result(execution_id=execution)
         assert foreign_after_restart.value.status_code == 404
     finally:
         reloaded.close()
