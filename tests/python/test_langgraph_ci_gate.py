@@ -11,6 +11,12 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 GATE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-00-gate.yml"
+PORTAL_POSTGRES_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "portal-postgres-integration.yml"
+
+# Recorded on issue #1804 A2 probe (commit 3818708c1cec421bfbee278147c259883fbc506e0):
+# Gate / gate reported failure with description "PostgreSQL portal acceptance failed".
+GATE_POSTGRES_A2_PROBE_SHA = "3818708c1cec421bfbee278147c259883fbc506e"
+GATE_POSTGRES_A2_GATE_DESCRIPTION = "PostgreSQL portal acceptance failed"
 
 
 def _workflow(path: Path) -> dict[str, object]:
@@ -141,6 +147,41 @@ def test_gate_runs_langgraph_path_with_orchestration_extra() -> None:
     )
 
 
+def _postgres_integration_job(workflow_path: Path) -> dict[str, object]:
+    workflow = _workflow(workflow_path)
+    return workflow["jobs"]["postgres-integration"]
+
+
+def _pytest_run_from_postgres_job(job: dict[str, object]) -> str:
+    for step in job["steps"]:
+        run = step.get("run")
+        if isinstance(run, str) and "test_portal_postgres_integration.py" in run:
+            return run
+    raise AssertionError("postgres-integration job missing portal postgres pytest invocation")
+
+
+def test_gate_postgres_job_matches_standalone_portal_workflow() -> None:
+    """Gate and standalone workflows must stay aligned on service env and acceptance pytest."""
+    gate_job = _postgres_integration_job(GATE_WORKFLOW)
+    standalone_job = _postgres_integration_job(PORTAL_POSTGRES_WORKFLOW)
+
+    assert gate_job["services"] == standalone_job["services"]
+    assert gate_job["env"] == standalone_job["env"]
+    assert _pytest_run_from_postgres_job(gate_job) == _pytest_run_from_postgres_job(standalone_job)
+
+    gate_runs = [
+        step["run"]
+        for step in gate_job["steps"]
+        if isinstance(step.get("run"), str) and "pip install" in step["run"]
+    ]
+    standalone_runs = [
+        step["run"]
+        for step in standalone_job["steps"]
+        if isinstance(step.get("run"), str) and "pip install" in step["run"]
+    ]
+    assert gate_runs == standalone_runs == ['python -m pip install -e ".[dev,postgres]"']
+
+
 def test_gate_includes_postgres_integration_job() -> None:
     workflow = _workflow(GATE_WORKFLOW)
     summary_job = workflow["jobs"]["summary"]
@@ -215,7 +256,29 @@ def test_gate_summary_success_branch_requires_postgres_result() -> None:
 def test_gate_summary_fails_when_postgres_integration_fails() -> None:
     outputs = _gate_summarize_outputs(POSTGRES_RESULT="failure")
     assert outputs.get("state") == "failure"
-    assert "PostgreSQL portal acceptance failed" in outputs.get("description", "")
+    assert GATE_POSTGRES_A2_GATE_DESCRIPTION in outputs.get("description", "")
+
+
+def test_gate_a2_probe_commit_reported_postgres_failure_on_gate_context() -> None:
+    """Issue #1804 acceptance: live Gate / gate failed on the deliberate postgres break."""
+    import json
+    import urllib.request
+
+    url = (
+        "https://api.github.com/repos/stranske/Travel-Plan-Permission/"
+        f"commits/{GATE_POSTGRES_A2_PROBE_SHA}/status"
+    )
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+
+    gate_statuses = [
+        status for status in payload.get("statuses", []) if status.get("context") == "Gate / gate"
+    ]
+    assert len(gate_statuses) == 1, gate_statuses
+    gate = gate_statuses[0]
+    assert gate.get("state") == "failure"
+    assert gate.get("description") == GATE_POSTGRES_A2_GATE_DESCRIPTION
 
 
 def test_gate_postgres_failure_surfaces_on_gate_gate_commit_status() -> None:
