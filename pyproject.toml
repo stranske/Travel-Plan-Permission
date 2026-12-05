@@ -18,6 +18,8 @@ classifiers = [
 
 dependencies = [
     "fastapi>=0.115.0",
+    # FastAPI 0.165.x calls opentelemetry._logs.get_logger with a pre-1.46 signature.
+    "opentelemetry-api>=1.45.0,<1.46",
     "httpx>=0.28.1",
     "PyJWT[crypto]>=2.8.0",
     "pydantic>=2.0",

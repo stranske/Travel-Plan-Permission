@@ -86,6 +86,7 @@ from .planner_auth import (
     PlannerAuthMode,
     authenticate_request,
 )
+from .planner_execution_lookup import replay_stored_submission_response, resolve_proposal_submission
 from .planner_http_routes import register_planner_api_routes
 from .policy_api import (
     PlannerPolicySnapshot,
@@ -94,6 +95,7 @@ from .policy_api import (
     PlannerProposalStatusRequest,
     PlannerProposalSubmissionRequest,
     PolicyCheckResult,
+    assert_matching_proposal_execution_identity,
     check_trip_plan,
     get_policy_snapshot,
 )
@@ -564,12 +566,17 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         *,
         portal_resubmission: bool = False,
         auth_context: PlannerAuthContext | None = None,
-    ) -> None:
+    ) -> PlannerProposalOperationResponse:
         """Store proposal context keyed by the stable execution identifier."""
 
         execution_id = response.result_payload.get("execution_id")
         if not isinstance(execution_id, str):
             raise ValueError("Planner proposal response missing required string execution_id")
+        prior_submission = self.proposals_by_execution_id.get(execution_id)
+        if prior_submission is None and not portal_resubmission:
+            replay = self.replay_legacy_submission(execution_id, trip_plan, request, auth_context)
+            if replay is not None:
+                return replay
         if self.preserve_bound_submission(
             execution_id,
             trip_plan,
@@ -577,9 +584,22 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             portal_resubmission=portal_resubmission,
             auth_context=auth_context,
         ):
-            return
+            replayed = replay_stored_submission_response(
+                prior_submission, trip_plan=trip_plan, request=request
+            )
+            return replayed if replayed is not None else response.model_copy(deep=True)
         prior_plan = self.plans_by_trip_id.get(trip_plan.trip_id)
-        prior_submission = self.proposals_by_execution_id.get(execution_id)
+        if prior_submission is not None:
+            assert_matching_proposal_execution_identity(
+                execution_id,
+                stored=prior_submission.request,
+                incoming=request,
+            )
+            replayed = replay_stored_submission_response(
+                prior_submission, trip_plan=trip_plan, request=request
+            )
+            if replayed is not None:
+                return replayed
         prior_pending_count = len(self.pending_audit_events)
         self.plans_by_trip_id[trip_plan.trip_id] = trip_plan.model_copy(deep=True)
         self.proposals_by_execution_id[execution_id] = StoredProposal(
@@ -626,18 +646,21 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 self.proposals_by_execution_id[execution_id] = prior_submission
             del self.pending_audit_events[prior_pending_count:]
             raise
+        return response.model_copy(deep=True)
 
     @_serialized_store_operation
-    def lookup_submission(self, execution_id: str) -> StoredProposal | None:
+    def lookup_submission(
+        self,
+        execution_id: str,
+        *,
+        proposal_id: str | None = None,
+    ) -> StoredProposal | None:
         """Return a previously stored proposal submission by execution identifier."""
 
-        stored = self.proposals_by_execution_id.get(execution_id)
-        if stored is None:
-            return None
-        return StoredProposal(
-            trip_plan=stored.trip_plan.model_copy(deep=True),
-            request=stored.request.model_copy(deep=True),
-            response=stored.response.model_copy(deep=True),
+        return resolve_proposal_submission(
+            execution_id,
+            self.proposals_by_execution_id,
+            proposal_id=proposal_id,
         )
 
     @_serialized_store_operation

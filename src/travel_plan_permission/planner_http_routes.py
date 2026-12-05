@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING
 
 from fastapi import (
     Body,
@@ -37,10 +37,16 @@ from .policy_api import (
 )
 from .security import Permission
 
+if TYPE_CHECKING:
+    from .http_service import PlannerProposalStore
+
 _OPTIONAL_SNAPSHOT_BODY = Body(default=None)
 
 
-def register_planner_api_routes(app: FastAPI, proposal_store: Any) -> None:
+def register_planner_api_routes(
+    app: FastAPI,
+    proposal_store: PlannerProposalStore,
+) -> None:
     """Register readiness and planner API endpoints."""
 
     # Imported lazily to avoid a cycle while http_service assembles the app.
@@ -143,13 +149,12 @@ def register_planner_api_routes(app: FastAPI, proposal_store: Any) -> None:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=str(exc),
             ) from exc
-        proposal_store.record_submission(
+        return proposal_store.record_submission(
             payload.trip_plan,
             payload.request,
             planner_response,
             auth_context=auth_context,
         )
-        return planner_response
 
     @app.get(
         "/api/planner/proposals/{proposal_id}/executions/{execution_id}",
@@ -167,7 +172,9 @@ def register_planner_api_routes(app: FastAPI, proposal_store: Any) -> None:
             route=_route_identifier(request),
         )
         projection = proposal_store.lookup_execution_projection(
-            execution_id, auth_context=auth_context
+            execution_id,
+            auth_context=auth_context,
+            proposal_id=proposal_id,
         )
         if projection is None:
             raise HTTPException(
@@ -180,10 +187,13 @@ def register_planner_api_routes(app: FastAPI, proposal_store: Any) -> None:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=(f"Execution '{execution_id}' does not belong to proposal '{proposal_id}'."),
             )
+        canonical_execution_id = stored.response.result_payload.get("execution_id")
         status_request = _submission_status_request(
             stored,
             proposal_id=proposal_id,
-            execution_id=execution_id,
+            execution_id=(
+                canonical_execution_id if isinstance(canonical_execution_id, str) else execution_id
+            ),
         )
         try:
             return poll_execution_status(stored.trip_plan, status_request)
@@ -200,6 +210,7 @@ def register_planner_api_routes(app: FastAPI, proposal_store: Any) -> None:
     def evaluation_result(
         request: Request,
         execution_id: str,
+        proposal_id: str | None = Query(default=None),
         authorization: str | None = Header(default=None),
     ) -> PlannerProposalEvaluationResult:
         auth_context = _authorize_request(
@@ -208,7 +219,9 @@ def register_planner_api_routes(app: FastAPI, proposal_store: Any) -> None:
             route=_route_identifier(request),
         )
         projection = proposal_store.lookup_execution_projection(
-            execution_id, auth_context=auth_context
+            execution_id,
+            auth_context=auth_context,
+            proposal_id=proposal_id,
         )
         if projection is None:
             raise HTTPException(
@@ -216,7 +229,13 @@ def register_planner_api_routes(app: FastAPI, proposal_store: Any) -> None:
                 detail=f"No stored proposal found for execution_id '{execution_id}'.",
             )
         stored, _ = projection
-        evaluation_request = _evaluation_request(stored, execution_id=execution_id)
+        canonical_execution_id = stored.response.result_payload.get("execution_id")
+        evaluation_request = _evaluation_request(
+            stored,
+            execution_id=(
+                canonical_execution_id if isinstance(canonical_execution_id, str) else execution_id
+            ),
+        )
         try:
             return get_evaluation_result(stored.trip_plan, evaluation_request)
         except ValueError as exc:

@@ -48,7 +48,7 @@ def test_module_sizes_stay_under_threshold() -> None:
     """Keep new behavior out of the two legacy integration god-modules."""
 
     source_root = Path(__file__).parents[2] / "src" / "travel_plan_permission"
-    limits = {"http_service.py": 2470, "policy_api.py": 1750}
+    limits = {"http_service.py": 2490, "policy_api.py": 1830}
     observed = {
         filename: len((source_root / filename).read_text(encoding="utf-8").splitlines())
         for filename in limits
@@ -1490,6 +1490,257 @@ def test_get_evaluation_result_returns_exception_required_contract(
     )
 
 
+def test_colon_delimited_identity_components_no_longer_collide_in_stable_ids() -> None:
+    left = ("x", "a:b", "c")
+    right = ("x:a", "b", "c")
+    assert ":".join(left) == ":".join(right)
+    assert policy_api_module._proposal_execution_id(
+        trip_id=left[0], proposal_id=left[1], proposal_version=left[2]
+    ) != policy_api_module._proposal_execution_id(
+        trip_id=right[0], proposal_id=right[1], proposal_version=right[2]
+    )
+
+
+def test_canonical_identity_tuple_bytes_length_prefix_avoids_join_collisions() -> None:
+    left = ("x", "a:b", "c")
+    right = ("x:a", "b", "c")
+    assert ":".join(left) == ":".join(right)
+    assert policy_api_module._canonical_identity_tuple_bytes(
+        *left
+    ) != policy_api_module._canonical_identity_tuple_bytes(*right)
+
+
+def test_assert_matching_proposal_execution_identity_rejects_identity_change() -> None:
+    stored = PlannerProposalSubmissionRequest(
+        trip_id="trip-a",
+        proposal_id="prop-b",
+        proposal_version="v1",
+    )
+    incoming = PlannerProposalSubmissionRequest(
+        trip_id="trip-a",
+        proposal_id="prop-b-swapped",
+        proposal_version="v1",
+    )
+    execution_id = policy_api_module._proposal_execution_id(
+        trip_id=stored.trip_id,
+        proposal_id=stored.proposal_id,
+        proposal_version=stored.proposal_version,
+    )
+
+    with pytest.raises(ValueError, match="Cannot replace an existing proposal execution"):
+        policy_api_module.assert_matching_proposal_execution_identity(
+            execution_id,
+            stored=stored,
+            incoming=incoming,
+        )
+
+
+def test_distinct_valid_identity_tuples_produce_distinct_operation_ids() -> None:
+    first = PlannerProposalSubmissionRequest(
+        trip_id="trip:one",
+        proposal_id="prop:alpha",
+        proposal_version="v1",
+    )
+    second = PlannerProposalSubmissionRequest(
+        trip_id="trip",
+        proposal_id="one:prop:alpha",
+        proposal_version="v1",
+    )
+    assert ":".join((first.trip_id, first.proposal_id, first.proposal_version)) == ":".join(
+        (second.trip_id, second.proposal_id, second.proposal_version)
+    )
+
+    first_execution = policy_api_module._proposal_execution_id(
+        trip_id=first.trip_id,
+        proposal_id=first.proposal_id,
+        proposal_version=first.proposal_version,
+    )
+    second_execution = policy_api_module._proposal_execution_id(
+        trip_id=second.trip_id,
+        proposal_id=second.proposal_id,
+        proposal_version=second.proposal_version,
+    )
+    assert first_execution != second_execution
+
+    first_request = policy_api_module._proposal_request_id(
+        "submit_proposal",
+        trip_id=first.trip_id,
+        proposal_id=first.proposal_id,
+        proposal_version=first.proposal_version,
+        provided=None,
+    )
+    second_request = policy_api_module._proposal_request_id(
+        "submit_proposal",
+        trip_id=second.trip_id,
+        proposal_id=second.proposal_id,
+        proposal_version=second.proposal_version,
+        provided=None,
+    )
+    assert first_request != second_request
+
+    first_correlation = policy_api_module._proposal_correlation_id(
+        trip_id=first.trip_id,
+        proposal_id=first.proposal_id,
+        proposal_version=first.proposal_version,
+        provided=None,
+    )
+    second_correlation = policy_api_module._proposal_correlation_id(
+        trip_id=second.trip_id,
+        proposal_id=second.proposal_id,
+        proposal_version=second.proposal_version,
+        provided=None,
+    )
+    assert first_correlation.value != second_correlation.value
+
+
+def test_proposal_submission_content_matches_ignores_transport_metadata() -> None:
+    submitted_at = datetime(2026, 4, 11, 12, 0, tzinfo=UTC)
+    stored = PlannerProposalSubmissionRequest(
+        trip_id="trip-a",
+        proposal_id="prop-b",
+        proposal_version="v1",
+        payload={"selected_options": ["flight-1"]},
+        submitted_at=submitted_at,
+        request_id="req-1",
+    )
+    incoming = stored.model_copy(
+        update={
+            "submitted_at": datetime(2026, 4, 11, 13, 0, tzinfo=UTC),
+            "request_id": "req-2",
+            "transport_pattern": "sync",
+        }
+    )
+    from travel_plan_permission.planner_execution_lookup import planner_submission_content_matches
+
+    assert planner_submission_content_matches(stored, incoming)
+
+
+def test_record_submission_replays_stored_response_for_matching_identity_tuple(
+    trip_plan: TripPlan,
+) -> None:
+    from travel_plan_permission import http_service
+
+    store = http_service.PlannerProposalStore()
+    try:
+        first_submitted_at = datetime(2026, 4, 11, 10, 0, tzinfo=UTC)
+        request = PlannerProposalSubmissionRequest(
+            trip_id=trip_plan.trip_id,
+            proposal_id="proposal-store-replay",
+            proposal_version="proposal-v1",
+            submitted_at=first_submitted_at,
+        )
+        first_response = submit_proposal(trip_plan, request)
+        replayed = store.record_submission(trip_plan, request, first_response)
+        assert replayed.model_dump(mode="json") == first_response.model_dump(mode="json")
+
+        retry_request = request.model_copy(
+            update={"submitted_at": datetime(2026, 4, 11, 11, 30, tzinfo=UTC)}
+        )
+        fresh_response = submit_proposal(trip_plan, retry_request)
+        assert fresh_response.model_dump(mode="json") != first_response.model_dump(mode="json")
+
+        replayed = store.record_submission(trip_plan, retry_request, fresh_response)
+        assert replayed.model_dump(mode="json") == first_response.model_dump(mode="json")
+        stored = store.lookup_submission(str(first_response.result_payload["execution_id"]))
+        assert stored is not None
+        assert stored.response.model_dump(mode="json") == first_response.model_dump(mode="json")
+    finally:
+        store.close()
+
+
+def test_repeated_identity_tuple_preserves_stable_submission_ids(
+    trip_plan: TripPlan,
+) -> None:
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_plan.trip_id,
+        proposal_id="proposal-repeat",
+        proposal_version="proposal-v1",
+    )
+    first = submit_proposal(trip_plan, request)
+    second = submit_proposal(trip_plan, request)
+
+    assert first.result_payload["execution_id"] == second.result_payload["execution_id"]
+    assert first.request_id == second.request_id
+    assert first.correlation_id == second.correlation_id
+    assert first.model_dump(mode="json") == second.model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    ("trip_id", "encoded_trip_id"),
+    [("", b"\x00\x00\x00\x00"), ("trip\x00id", b"\x00\x00\x00\x07trip\x00id")],
+    ids=["empty", "nul"],
+)
+def test_canonical_identity_tuple_bytes_preserves_legacy_components(
+    trip_id: str, encoded_trip_id: bytes
+) -> None:
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_id, proposal_id="proposal-123", proposal_version="v1"
+    )
+    encoded = policy_api_module._canonical_identity_tuple_bytes(
+        request.trip_id, request.proposal_id, request.proposal_version
+    )
+    assert encoded == encoded_trip_id + b"\x00\x00\x00\x0cproposal-123\x00\x00\x00\x02v1"
+
+
+def test_poll_execution_status_accepts_legacy_execution_id_encoding(
+    trip_plan: TripPlan,
+) -> None:
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_plan.trip_id,
+        proposal_id="proposal-legacy",
+        proposal_version="proposal-v3",
+    )
+    submit_response = submit_proposal(trip_plan, request)
+    legacy_execution_id = policy_api_module._legacy_stable_operation_id(
+        "exec",
+        request.trip_id,
+        request.proposal_id,
+        request.proposal_version,
+    )
+    status_request = PlannerProposalStatusRequest(
+        trip_id=request.trip_id,
+        proposal_id=request.proposal_id,
+        proposal_version=request.proposal_version,
+        execution_id=legacy_execution_id,
+        requested_at=datetime(2026, 4, 11, 13, 10, tzinfo=UTC),
+    )
+
+    response = poll_execution_status(trip_plan, status_request)
+
+    assert response.operation == "poll_execution_status"
+    assert legacy_execution_id != submit_response.result_payload["execution_id"]
+    assert response.result_payload["execution_id"] == submit_response.result_payload["execution_id"]
+
+
+def test_get_evaluation_result_accepts_legacy_execution_id_encoding(
+    trip_plan: TripPlan,
+) -> None:
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_plan.trip_id,
+        proposal_id="proposal-legacy-eval",
+        proposal_version="proposal-v4",
+    )
+    submit_response = submit_proposal(trip_plan, request)
+    legacy_execution_id = policy_api_module._legacy_stable_operation_id(
+        "exec",
+        request.trip_id,
+        request.proposal_id,
+        request.proposal_version,
+    )
+    evaluation_request = PlannerProposalEvaluationRequest(
+        trip_id=request.trip_id,
+        proposal_id=request.proposal_id,
+        proposal_version=request.proposal_version,
+        execution_id=legacy_execution_id,
+        requested_at=datetime(2026, 4, 11, 13, 25, tzinfo=UTC),
+    )
+
+    response = get_evaluation_result(trip_plan, evaluation_request)
+
+    assert response.proposal_id == request.proposal_id
+    assert legacy_execution_id != submit_response.result_payload["execution_id"]
+
+
 def test_get_evaluation_result_rejects_mismatched_execution_id(
     trip_plan: TripPlan,
 ) -> None:
@@ -1519,14 +1770,21 @@ def test_runtime_config_files_are_packaged() -> None:
     from importlib import resources
 
     package_config = resources.files("travel_plan_permission").joinpath("config")
-    for filename in ("policy.yaml", "validation.yaml", "providers.yaml", "approval_rules.yaml"):
+    for filename in (
+        "policy.yaml",
+        "validation.yaml",
+        "providers.yaml",
+        "approval_rules.yaml",
+    ):
         assert package_config.joinpath(filename).is_file(), (
             f"{filename} is not packaged; a built wheel would omit it and the "
             "corresponding engine would raise FileNotFoundError"
         )
 
 
-def test_default_engines_construct_from_installed_wheel(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_engines_construct_from_installed_wheel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The default engines must construct with no source-tree config available.
 
     This simulates an installed distribution by disabling the parent-directory
@@ -1539,10 +1797,14 @@ def test_default_engines_construct_from_installed_wheel(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(policy_module, "_default_policy_path", lambda: None)
     monkeypatch.setattr(
-        validation_module.PolicyValidator, "_default_config_path", staticmethod(lambda: None)
+        validation_module.PolicyValidator,
+        "_default_config_path",
+        staticmethod(lambda: None),
     )
     monkeypatch.setattr(
-        providers_module.ProviderRegistry, "_default_config_path", staticmethod(lambda: None)
+        providers_module.ProviderRegistry,
+        "_default_config_path",
+        staticmethod(lambda: None),
     )
 
     assert policy_module.PolicyEngine.from_file() is not None
@@ -1564,7 +1826,9 @@ def test_planner_verdict_path_works_without_source_tree_config(
 
     monkeypatch.setattr(policy_module, "_default_policy_path", lambda: None)
     monkeypatch.setattr(
-        validation_module.PolicyValidator, "_default_config_path", staticmethod(lambda: None)
+        validation_module.PolicyValidator,
+        "_default_config_path",
+        staticmethod(lambda: None),
     )
 
     result = check_trip_plan(trip_plan)

@@ -17,6 +17,7 @@ from travel_plan_permission.planner_client import (
     PlannerJsonResponse,
     TravelPlanPermissionClient,
 )
+from travel_plan_permission.policy_api import acceptable_proposal_execution_ids
 from travel_plan_permission.security import Permission
 
 from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
@@ -216,9 +217,9 @@ def test_retries_snapshot_conflicts_and_same_trip_new_snapshot(app_client):
     assert first["snapshot_sha256"] == retry["snapshot_sha256"]
     changed = payload()
     changed["answers"]["notes"] = "Changed after preparation"
-    assert client.post(BASE, json=changed, headers=auth()).status_code == 409, (
-        "changed snapshot must conflict"
-    )
+    assert (
+        client.post(BASE, json=changed, headers=auth()).status_code == 409
+    ), "changed snapshot must conflict"
     assert (
         client.post(BASE, json=payload(snapshot_version="trip-v8"), headers=auth()).status_code
         == 409
@@ -571,19 +572,34 @@ def test_foreign_overwrite_cannot_replace_bound_execution(
 
 
 @pytest.mark.parametrize("payload_draft", [None, "another-draft"])
-def test_execution_reads_use_persisted_receipt_index(bound_execution, payload_draft):
+@pytest.mark.parametrize("use_legacy_id", [False, True])
+def test_execution_reads_use_persisted_receipt_index(bound_execution, payload_draft, use_legacy_id):
     client, store, receipt, original = bound_execution
-    stored = store.proposals_by_execution_id[receipt["execution_id"]]
+    execution_id = receipt["execution_id"]
+    stored = store.proposals_by_execution_id[execution_id]
     stored.request.payload.pop("draft_id", None)
     if payload_draft is not None:
         stored.request.payload["draft_id"] = payload_draft
     store._persist_state()
+    if use_legacy_id:
+        (execution_id,) = acceptable_proposal_execution_ids(
+            trip_id=original.request.trip_id,
+            proposal_id=original.request.proposal_id,
+            proposal_version=original.request.proposal_version,
+        ) - {execution_id}
     for url in (
-        f"/api/planner/proposals/{original.request.proposal_id}/executions/{receipt['execution_id']}",
-        f"/api/planner/executions/{receipt['execution_id']}/evaluation-result",
+        f"/api/planner/proposals/{original.request.proposal_id}/executions/{execution_id}",
+        f"/api/planner/executions/{execution_id}/evaluation-result",
     ):
         assert client.get(url, headers=auth("traveler-b")).status_code == 404
-        assert client.get(url, headers=auth()).status_code == 200
+        response = client.get(url, headers=auth())
+        assert response.status_code == 200
+        body = response.json()
+        identity = body.get("result_payload", body)
+        assert identity["trip_id"] == original.request.trip_id
+        assert identity["proposal_id"] == original.request.proposal_id
+        assert identity["proposal_version"] == original.request.proposal_version
+        assert identity["execution_id"] == receipt["execution_id"]
 
 
 def test_missing_bound_state_fails_closed_after_restart(bound_execution, tmp_path):
@@ -882,9 +898,9 @@ def test_exception_decision_rejects_foreign_namespace(
             )
         # Inspect raw state; listing exceptions would itself apply overdue escalation.
         after = store.exception_requests_by_draft_id[draft_id][0]
-        assert denied.status_code == 404, (
-            f"foreign {namespace}: HTTP {denied.status_code}, exception {after.status.value}"
-        )
+        assert (
+            denied.status_code == 404
+        ), f"foreign {namespace}: HTTP {denied.status_code}, exception {after.status.value}"
         assert denied.json() == {"detail": "Exception request not found."}
         for call in downstream.values():
             call.assert_not_called()
