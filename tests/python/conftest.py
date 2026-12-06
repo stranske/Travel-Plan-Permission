@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from .portal_postgres_fixtures import portal_service_factory_impl
+
 ROOT = Path(__file__).resolve().parents[2]
 SRC_PATH = ROOT / "src"
 if str(SRC_PATH) not in sys.path:
@@ -67,3 +69,9 @@ def receipt_hosted_delivery():
             return False
 
     return ReceiptDelivery("hosted-signed", origin=origin, signer=signer, verifier=verifier)
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def portal_service_factory(request, tmp_path, monkeypatch):
+    """Never touch an existing database: each arm creates its own backend."""
+    yield from portal_service_factory_impl(request, tmp_path, monkeypatch)
