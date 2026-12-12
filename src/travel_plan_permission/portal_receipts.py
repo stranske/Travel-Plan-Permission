@@ -369,7 +369,12 @@ def register_portal_submission_route(app: FastAPI, proposal_store: PlannerPropos
         submission_request = PlannerProposalSubmissionRequest(
             trip_id=review.trip_plan.trip_id,
             proposal_id=f"{review.trip_plan.trip_id.lower()}-portal-request",
-            proposal_version=(f"portal-v1:{draft_id}" if draft.receipt_binding else "portal-v1"),
+            # Both versions embed the durable draft id so same-trip drafts keep
+            # independent execution identities; only the "portal-v1:" prefix marks
+            # receipt-bound submissions (see lookup_execution_draft).
+            proposal_version=(
+                f"portal-v1:{draft_id}" if draft.receipt_binding else f"portal-draft-v1:{draft_id}"
+            ),
             payload={
                 "channel": "workflow-portal",
                 "draft_id": draft_id,

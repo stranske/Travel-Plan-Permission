@@ -146,7 +146,7 @@ class PortalReceiptStoreMixin:
             return None
         draft = store.lookup_execution_draft(stored_execution_id)
         if draft is None:
-            return stored, None
+            return self._project_evicted_ordinary_execution(stored), None
         authorize_draft_owner(draft, auth_context)
         latest = draft.submission_response
         bound_execution = latest.result_payload.get("execution_id") if latest is not None else None
@@ -168,6 +168,28 @@ class PortalReceiptStoreMixin:
                 event.model_copy(deep=True) for event in review.trip_plan.approval_history
             )
         return replace(stored, trip_plan=projected), draft
+
+    def _project_evicted_ordinary_execution(self, stored: StoredProposal) -> StoredProposal:
+        """Read the manager outcome from durable review state once the draft cache is gone.
+
+        The draft id comes from the submission's reserved version, never from the
+        free-form payload, so only portal-issued submissions are projected.
+        """
+
+        store = cast("PlannerProposalStore", self)
+        prefix = "portal-draft-v1:"
+        version = stored.request.proposal_version
+        if not version.startswith(prefix):
+            return stored
+        review = store.lookup_manager_review_for_draft(version.removeprefix(prefix))
+        if review is None or review.trip_plan.trip_id != stored.trip_plan.trip_id:
+            return stored
+        projected = stored.trip_plan.model_copy(deep=True)
+        projected.status = review.trip_plan.status
+        projected.approval_history = tuple(
+            event.model_copy(deep=True) for event in review.trip_plan.approval_history
+        )
+        return replace(stored, trip_plan=projected)
 
     @_serialized_store_operation
     def prepare_portal_receipt(

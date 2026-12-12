@@ -1227,7 +1227,7 @@ def test_evicted_unbound_portal_execution_remains_readable(app_client, monkeypat
     draft = store.lookup_portal_draft(draft_id)
     execution = draft.submission_response.result_payload["execution_id"]
     stored = store.lookup_submission(execution)
-    assert stored.request.proposal_version == "portal-v1"
+    assert stored.request.proposal_version == f"portal-draft-v1:{draft_id}"
     monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
     store.save_portal_draft({"traveler_name": "Another legacy traveler"})
     assert store.lookup_portal_draft(draft_id) is None
@@ -1372,3 +1372,55 @@ def test_receipt_bound_draft_rejects_in_place_correction_even_after_request_chan
         assert reloaded.store.load_snapshot() == before_persisted
     finally:
         reloaded.close()
+
+
+def test_weekly_review_keep_same_trip_portal_drafts_and_manager_decisions_independent_after_eviction(
+    app_client, monkeypatch
+):
+    client, store = app_client
+    drafts = []
+    for handoff, action in (("handoff-a", "approve"), ("handoff-b", "reject")):
+        draft_id = prepare(client, handoff_id=handoff)["draft_id"]
+        # Ordinary portal drafts carry no immutable handoff receipt binding.
+        store.portal_drafts_by_id[draft_id] = replace(
+            store.portal_drafts_by_id[draft_id], receipt_binding=None
+        )
+        store._persist_state()
+        assert client.post(f"/portal/review/{draft_id}/submit", headers=auth()).status_code == 200
+        drafts.append((draft_id, action))
+
+    results = {}
+    for draft_id, action in drafts:
+        stored_draft = store.lookup_portal_draft(draft_id)
+        execution = stored_draft.submission_response.result_payload["execution_id"]
+        review = store.lookup_manager_review_for_draft(draft_id)
+        assert review is not None
+        decision = client.post(
+            f"/portal/manager/reviews/{review.review_id}/decision",
+            headers=auth("manager", (Permission.APPROVE,)),
+            data={"action": action, "rationale": f"{action} {draft_id}"},
+            follow_redirects=False,
+        )
+        assert decision.status_code == 303, decision.text
+        results[draft_id] = (execution, review.review_id, action)
+
+    executions = {value[0] for value in results.values()}
+    review_ids = {value[1] for value in results.values()}
+    assert len(executions) == 2, "same-trip drafts must get distinct execution ids"
+    assert len(review_ids) == 2
+
+    # Evict every cached draft, then re-read through the durable stores.
+    monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
+    for index in range(3):
+        store.save_portal_draft({"traveler_name": f"Evicting traveler {index}"})
+    evicted = [d for d, _ in drafts if store.lookup_portal_draft(d) is None]
+    assert evicted, "cache eviction must drop at least one submitted draft"
+
+    expected = {"approve": "approved", "reject": "rejected"}
+    planner = _planner(client)
+    for draft_id, (execution, _review_id, action) in results.items():
+        proposal_id = store.lookup_submission(execution).request.proposal_id
+        status_response = planner.poll_status(proposal_id=proposal_id, execution_id=execution)
+        history = status_response.proposal_status.approval_history
+        assert [h.outcome for h in history] == [expected[action]], draft_id
+        assert history[0].justification == f"{action} {draft_id}"
