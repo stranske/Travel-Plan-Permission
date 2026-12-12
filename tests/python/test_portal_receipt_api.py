@@ -1375,9 +1375,9 @@ def test_receipt_bound_draft_rejects_in_place_correction_even_after_request_chan
 
 
 def test_weekly_review_keep_same_trip_portal_drafts_and_manager_decisions_independent_after_eviction(
-    app_client, monkeypatch
+    portal_authority_client, monkeypatch
 ):
-    client, store = app_client
+    client, store, backend, service_factory = portal_authority_client
     drafts = []
     for handoff, action in (("handoff-a", "approve"), ("handoff-b", "reject")):
         draft_id = prepare(client, handoff_id=handoff)["draft_id"]
@@ -1391,8 +1391,9 @@ def test_weekly_review_keep_same_trip_portal_drafts_and_manager_decisions_indepe
 
     results = {}
     for draft_id, action in drafts:
-        stored_draft = store.lookup_portal_draft(draft_id)
-        execution = stored_draft.submission_response.result_payload["execution_id"]
+        execution = store.lookup_portal_draft(draft_id).submission_response.result_payload[
+            "execution_id"
+        ]
         review = store.lookup_manager_review_for_draft(draft_id)
         assert review is not None
         decision = client.post(
@@ -1404,23 +1405,54 @@ def test_weekly_review_keep_same_trip_portal_drafts_and_manager_decisions_indepe
         assert decision.status_code == 303, decision.text
         results[draft_id] = (execution, review.review_id, action)
 
-    executions = {value[0] for value in results.values()}
-    review_ids = {value[1] for value in results.values()}
-    assert len(executions) == 2, "same-trip drafts must get distinct execution ids"
-    assert len(review_ids) == 2
+    assert len({value[0] for value in results.values()}) == 2, "distinct execution ids"
+    assert len({value[1] for value in results.values()}) == 2, "distinct review ids"
 
-    # Evict every cached draft, then re-read through the durable stores.
-    monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
-    for index in range(3):
-        store.save_portal_draft({"traveler_name": f"Evicting traveler {index}"})
-    evicted = [d for d, _ in drafts if store.lookup_portal_draft(d) is None]
-    assert evicted, "cache eviction must drop at least one submitted draft"
+    # Service restart: reload from the durable store and read both decisions back.
+    store.close()
+    if backend == "sqlite":
+        reloaded = PlannerProposalStore(state_path=store.state_path)
+    else:
+        reloaded = service_factory()
+    try:
+        reloaded_client = _receipt_client(reloaded)
+        expected = {"approve": "approved", "reject": "rejected"}
 
-    expected = {"approve": "approved", "reject": "rejected"}
-    planner = _planner(client)
-    for draft_id, (execution, _review_id, action) in results.items():
-        proposal_id = store.lookup_submission(execution).request.proposal_id
-        status_response = planner.poll_status(proposal_id=proposal_id, execution_id=execution)
-        history = status_response.proposal_status.approval_history
-        assert [h.outcome for h in history] == [expected[action]], draft_id
-        assert history[0].justification == f"{action} {draft_id}"
+        def assert_decisions_intact():
+            planner = _planner(reloaded_client)
+            for draft_id, (execution, review_id, action) in results.items():
+                stored = reloaded.lookup_submission(execution)
+                assert stored is not None, draft_id
+                assert reloaded.lookup_manager_review_for_draft(draft_id).review_id == review_id
+                status_response = planner.poll_status(
+                    proposal_id=stored.request.proposal_id, execution_id=execution
+                )
+                history = status_response.proposal_status.approval_history
+                assert [h.outcome for h in history] == [expected[action]], draft_id
+                assert history[0].justification == f"{action} {draft_id}"
+
+        assert_decisions_intact()
+
+        # Repeat submission while the drafts are addressable: idempotent, no cross-talk.
+        for draft_id, (execution, review_id, _action) in results.items():
+            repeat = reloaded_client.post(f"/portal/review/{draft_id}/submit", headers=auth())
+            assert repeat.status_code == 200, repeat.text
+            draft = reloaded.lookup_portal_draft(draft_id)
+            assert draft.submission_response.result_payload["execution_id"] == execution
+            assert reloaded.lookup_manager_review_for_draft(draft_id).review_id == review_id
+        assert len(reloaded.list_manager_reviews()) == 2
+        assert_decisions_intact()
+
+        # Evict the cached drafts; decisions still read back and the address 404s.
+        monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
+        for index in range(3):
+            reloaded.save_portal_draft({"traveler_name": f"Evicting traveler {index}"})
+        evicted = [d for d, _ in drafts if reloaded.lookup_portal_draft(d) is None]
+        assert evicted, "cache eviction must drop at least one submitted draft"
+        assert_decisions_intact()
+        for draft_id in evicted:
+            gone = reloaded_client.post(f"/portal/review/{draft_id}/submit", headers=auth())
+            assert gone.status_code == 404
+            assert gone.json()["detail"] == f"No portal draft found for '{draft_id}'."
+    finally:
+        reloaded.close()
