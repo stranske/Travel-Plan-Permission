@@ -27,6 +27,12 @@ def serialize_planner_state(
                 "trip_plan": stored.trip_plan.model_dump(mode="json"),
                 "request": stored.request.model_dump(mode="json"),
                 "response": stored.response.model_dump(mode="json"),
+                # Optional: absent for records without a verified portal binding.
+                **(
+                    {"portal_binding": stored.portal_binding.model_dump(mode="json")}
+                    if stored.portal_binding is not None
+                    else {}
+                ),
             }
             for execution_id, stored in store.proposals_by_execution_id.items()
         },

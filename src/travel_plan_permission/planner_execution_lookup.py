@@ -86,4 +86,5 @@ def _copy_submission(stored: StoredProposal) -> StoredProposal:
         trip_plan=stored.trip_plan.model_copy(deep=True),
         request=stored.request.model_copy(deep=True),
         response=stored.response.model_copy(deep=True),
+        portal_binding=stored.portal_binding,
     )

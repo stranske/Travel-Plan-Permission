@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING, cast
 
 from fastapi import HTTPException
 
-from .http_contract_models import PortalDraft, PortalReceiptBinding, StoredProposal
+from .http_contract_models import (
+    PortalDraft,
+    PortalExecutionBinding,
+    PortalReceiptBinding,
+    StoredProposal,
+)
 from .models import TripPlan
 from .persistence.operations import (
     serialized_store_operation as _serialized_store_operation,
@@ -146,7 +151,7 @@ class PortalReceiptStoreMixin:
             return None
         draft = store.lookup_execution_draft(stored_execution_id)
         if draft is None:
-            return self._project_evicted_ordinary_execution(stored), None
+            return self._project_evicted_ordinary_execution(stored, auth_context), None
         authorize_draft_owner(draft, auth_context)
         latest = draft.submission_response
         bound_execution = latest.result_payload.get("execution_id") if latest is not None else None
@@ -169,19 +174,24 @@ class PortalReceiptStoreMixin:
             )
         return replace(stored, trip_plan=projected), draft
 
-    def _project_evicted_ordinary_execution(self, stored: StoredProposal) -> StoredProposal:
+    def _project_evicted_ordinary_execution(
+        self, stored: StoredProposal, auth_context: PlannerAuthContext
+    ) -> StoredProposal:
         """Read the manager outcome from durable review state once the draft cache is gone.
 
-        The draft id comes from the submission's reserved version, never from the
-        free-form payload, so only portal-issued submissions are projected.
+        Projection needs the server-written binding stored with the submission
+        (draft id and owner scope). Records without one, including every record
+        written before bindings existed, are returned unprojected. A bound record
+        is readable only by its owner, as on the live-draft path.
         """
 
         store = cast("PlannerProposalStore", self)
-        prefix = "portal-draft-v1:"
-        version = stored.request.proposal_version
-        if not version.startswith(prefix):
+        binding = stored.portal_binding
+        if binding is None:
             return stored
-        review = store.lookup_manager_review_for_draft(version.removeprefix(prefix))
+        if not owner_matches(binding.owner, auth_context):
+            raise HTTPException(status_code=404, detail="Portal draft not found.")
+        review = store.lookup_manager_review_for_draft(binding.draft_id)
         if review is None or review.trip_plan.trip_id != stored.trip_plan.trip_id:
             return stored
         projected = stored.trip_plan.model_copy(deep=True)
@@ -337,6 +347,12 @@ class PortalReceiptStoreMixin:
             response,
             portal_resubmission=True,
             auth_context=auth_context,
+            # Only a verified individual owner on an ordinary draft yields a binding.
+            portal_binding=(
+                PortalExecutionBinding(draft_id=draft.draft_id, owner=draft.owner)
+                if draft.owner is not None and draft.receipt_binding is None
+                else None
+            ),
         )
         store.record_portal_submission(draft.draft_id, response)
         return response, store.create_manager_review(review)

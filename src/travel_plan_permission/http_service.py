@@ -52,6 +52,7 @@ from .http_contract_models import (
     PlannerRuntimeConfigError,
     PortalDraft,
     PortalDraftOwner,
+    PortalExecutionBinding,
     PortalReceiptBinding,
     RoleView,
     StoredProposal,
@@ -566,6 +567,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         *,
         portal_resubmission: bool = False,
         auth_context: PlannerAuthContext | None = None,
+        portal_binding: PortalExecutionBinding | None = None,
     ) -> PlannerProposalOperationResponse:
         """Store proposal context keyed by the stable execution identifier."""
 
@@ -606,6 +608,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             trip_plan=trip_plan.model_copy(deep=True),
             request=request.model_copy(deep=True),
             response=response.model_copy(deep=True),
+            portal_binding=portal_binding,
         )
         submission_events = (
             audit.AuditEvent(
@@ -1214,6 +1217,11 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 trip_plan=TripPlan.model_validate(serialized["trip_plan"]),
                 request=PlannerProposalSubmissionRequest.model_validate(serialized["request"]),
                 response=PlannerProposalOperationResponse.model_validate(serialized["response"]),
+                portal_binding=(
+                    PortalExecutionBinding.model_validate(serialized["portal_binding"])
+                    if serialized.get("portal_binding")
+                    else None
+                ),
             )
             for execution_id, serialized in payload.get("proposals_by_execution_id", {}).items()
         }

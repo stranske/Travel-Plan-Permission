@@ -11,8 +11,10 @@ from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from travel_plan_permission.http_contract_models import PortalDraftOwner
 from travel_plan_permission.http_service import PlannerProposalStore, create_app
 from travel_plan_permission.persistence.postgres_store import PostgresPortalStateStore
 from travel_plan_permission.planner_auth import mint_bootstrap_token
@@ -1215,14 +1217,33 @@ def test_generic_draft_id_payload_is_not_a_portal_binding(bound_execution):
     _assert_execution_readable(client, store.lookup_submission(execution), execution)
 
 
+def _auth_context(client, headers):
+    from travel_plan_permission.http_service import _authorize_request
+
+    return _authorize_request(
+        headers["Authorization"], required_permission=Permission.VIEW, route="test"
+    )
+
+
+def _make_ordinary(store, draft_id):
+    """Turn a prepared handoff into an ordinary owned draft, as the portal creates them."""
+    draft = store.portal_drafts_by_id[draft_id]
+    binding = draft.receipt_binding
+    owner = PortalDraftOwner(
+        owner_mode=binding.owner_mode,
+        owner_provider=binding.owner_provider,
+        owner_subject=binding.owner_subject,
+        owner_namespace=binding.owner_namespace,
+    )
+    store.portal_drafts_by_id[draft_id] = replace(draft, receipt_binding=None, owner=owner)
+    store._persist_state()
+
+
 def test_evicted_unbound_portal_execution_remains_readable(app_client, monkeypatch):
     client, store = app_client
     prepared = prepare(client)
     draft_id = prepared["draft_id"]
-    store.portal_drafts_by_id[draft_id] = replace(
-        store.portal_drafts_by_id[draft_id], receipt_binding=None
-    )
-    store._persist_state()
+    _make_ordinary(store, draft_id)
     assert client.post(f"/portal/review/{draft_id}/submit", headers=auth()).status_code == 200
     draft = store.lookup_portal_draft(draft_id)
     execution = draft.submission_response.result_payload["execution_id"]
@@ -1382,10 +1403,7 @@ def test_weekly_review_keep_same_trip_portal_drafts_and_manager_decisions_indepe
     for handoff, action in (("handoff-a", "approve"), ("handoff-b", "reject")):
         draft_id = prepare(client, handoff_id=handoff)["draft_id"]
         # Ordinary portal drafts carry no immutable handoff receipt binding.
-        store.portal_drafts_by_id[draft_id] = replace(
-            store.portal_drafts_by_id[draft_id], receipt_binding=None
-        )
-        store._persist_state()
+        _make_ordinary(store, draft_id)
         assert client.post(f"/portal/review/{draft_id}/submit", headers=auth()).status_code == 200
         drafts.append((draft_id, action))
 
@@ -1456,3 +1474,48 @@ def test_weekly_review_keep_same_trip_portal_drafts_and_manager_decisions_indepe
             assert gone.json()["detail"] == f"No portal draft found for '{draft_id}'."
     finally:
         reloaded.close()
+
+
+def test_evicted_projection_needs_server_binding_and_owner(app_client, monkeypatch):
+    """A decision is projected only through the stored binding, for its owner."""
+    client, store = app_client
+    draft_id = prepare(client)["draft_id"]
+    _make_ordinary(store, draft_id)
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=auth()).status_code == 200
+    execution = store.lookup_portal_draft(draft_id).submission_response.result_payload[
+        "execution_id"
+    ]
+    review = store.lookup_manager_review_for_draft(draft_id)
+    decision = client.post(
+        f"/portal/manager/reviews/{review.review_id}/decision",
+        headers=auth("manager", (Permission.APPROVE,)),
+        data={"action": "approve", "rationale": "ok"},
+        follow_redirects=False,
+    )
+    assert decision.status_code == 303, decision.text
+    stored = store.lookup_submission(execution)
+    assert stored.portal_binding is not None
+    assert stored.portal_binding.draft_id == draft_id
+
+    # Local synthetic record: the reserved version string alone, no server binding.
+    synthetic = replace(stored, portal_binding=None)
+    synthetic.request = stored.request.model_copy(
+        update={"proposal_version": f"portal-draft-v1:{draft_id}"}
+    )
+    monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
+    store.save_portal_draft({"traveler_name": "Evicting traveler"})
+    assert store.lookup_portal_draft(draft_id) is None
+
+    owner_ctx = _auth_context(client, auth())
+    other_ctx = _auth_context(client, auth("traveler-b"))
+    projected, _ = store.lookup_execution_projection(execution, auth_context=owner_ctx)
+    assert projected.trip_plan.status.value == "approved"
+    with pytest.raises(HTTPException) as denied:
+        store.lookup_execution_projection(execution, auth_context=other_ctx)
+    assert denied.value.status_code == 404
+
+    store.proposals_by_execution_id[execution] = synthetic
+    unprojected, _ = store.lookup_execution_projection(execution, auth_context=owner_ctx)
+    assert unprojected.trip_plan.status == stored.trip_plan.status
+    assert unprojected.trip_plan.status.value != "approved"
+    assert unprojected.trip_plan.approval_history == stored.trip_plan.approval_history
