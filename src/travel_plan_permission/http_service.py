@@ -598,8 +598,8 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 stored=prior_submission.request,
                 incoming=request,
             )
-            replayed = replay_stored_submission_response(
-                prior_submission, trip_plan=trip_plan, request=request
+            replayed = self._replay_or_bind_submission(
+                execution_id, prior_submission, trip_plan, request, portal_binding
             )
             if replayed is not None:
                 return replayed

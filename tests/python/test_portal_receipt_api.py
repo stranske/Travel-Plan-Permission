@@ -1611,23 +1611,177 @@ def test_evicted_projection_needs_server_binding_and_owner(app_client, monkeypat
     )
     assert store.lookup_submission(execution).portal_binding == stored.portal_binding
 
-    # Snapshot conflict on the persisted review raises 409 on the evicted path too.
+    # Snapshot conflicts (including trip_id tampering) raise 409 on the evicted path too.
     persisted_review = store.manager_reviews.reviews_by_id[review.review_id]
-    store.manager_reviews.reviews_by_id[review.review_id] = replace(
-        persisted_review,
-        trip_plan=persisted_review.trip_plan.model_copy(
-            update={"traveler_name": "Tampered Review Snapshot"}
-        ),
-    )
-    try:
-        with pytest.raises(HTTPException) as conflict:
-            store.lookup_execution_projection(execution, auth_context=owner_ctx)
-        assert conflict.value.status_code == 409
-    finally:
-        store.manager_reviews.reviews_by_id[review.review_id] = persisted_review
+    for tampered_fields in (
+        {"traveler_name": "Tampered Review Snapshot"},
+        {"trip_id": "TRIP-TAMPERED-999"},
+    ):
+        store.manager_reviews.reviews_by_id[review.review_id] = replace(
+            persisted_review,
+            trip_plan=persisted_review.trip_plan.model_copy(update=tampered_fields),
+        )
+        try:
+            with pytest.raises(HTTPException) as conflict:
+                store.lookup_execution_projection(execution, auth_context=owner_ctx)
+            assert conflict.value.status_code == 409
+        finally:
+            store.manager_reviews.reviews_by_id[review.review_id] = persisted_review
 
     store.proposals_by_execution_id[execution] = synthetic
     unprojected, _ = store.lookup_execution_projection(execution, auth_context=owner_ctx)
     assert unprojected.trip_plan.status == stored.trip_plan.status
     assert unprojected.trip_plan.status.value != "approved"
     assert unprojected.trip_plan.approval_history == stored.trip_plan.approval_history
+
+
+def test_portal_submit_attaches_binding_when_matching_unbound_submission_exists(
+    app_client, monkeypatch, tmp_path
+):
+    """Pre-existing unbound matching execution still gets server portal_binding on portal submit."""
+    client, store = app_client
+    draft_id = _create_ordinary_draft(client, subject="traveler-a")
+    assert (
+        client.post(f"/portal/review/{draft_id}/submit", headers=auth("traveler-a")).status_code
+        == 200
+    )
+    execution = store.lookup_portal_draft(draft_id).submission_response.result_payload[
+        "execution_id"
+    ]
+    review = store.lookup_manager_review_for_draft(draft_id)
+    assert review is not None
+
+    # Simulate a pre-upgrade submission that predates portal_binding and enters changes_requested.
+    unbound_prior = replace(store.lookup_submission(execution), portal_binding=None)
+    store.proposals_by_execution_id[execution] = unbound_prior
+    store._persist_state()
+    assert (
+        client.post(
+            f"/portal/manager/reviews/{review.review_id}/decision",
+            headers=auth("manager", (Permission.APPROVE,)),
+            data={"action": "request_changes", "rationale": "Clarify details"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+    # Resubmitting identical answers must backfill portal_binding rather than skipping it on replay.
+    assert (
+        client.post(f"/portal/review/{draft_id}/submit", headers=auth("traveler-a")).status_code
+        == 200
+    )
+    rebound = store.lookup_submission(execution)
+    assert rebound is not None and rebound.portal_binding is not None
+    assert rebound.portal_binding.draft_id == draft_id
+    assert (
+        client.post(
+            f"/portal/manager/reviews/{review.review_id}/decision",
+            headers=auth("manager", (Permission.APPROVE,)),
+            data={"action": "approve", "rationale": "Approved after resubmission"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+    monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
+    store.save_portal_draft({"traveler_name": "Evicting traveler"})
+    assert store.lookup_portal_draft(draft_id) is None
+
+    store.close()
+    reloaded = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+    try:
+        reloaded_client = _receipt_client(reloaded)
+        status = _planner(reloaded_client, "traveler-a").poll_status(
+            proposal_id=rebound.request.proposal_id, execution_id=execution
+        )
+        assert status.proposal_status.status.value == "approved"
+        with pytest.raises(PlannerHttpError) as denied:
+            _planner(reloaded_client, "traveler-b").poll_status(
+                proposal_id=rebound.request.proposal_id, execution_id=execution
+            )
+        assert denied.value.status_code == 404
+    finally:
+        reloaded.close()
+
+
+def test_same_owner_same_trip_drafts_decided_after_eviction_stay_independent(
+    app_client, monkeypatch, tmp_path
+):
+    """Same owner's same-trip drafts stay independent even when decisions happen after eviction."""
+    client, store = app_client
+    shared_answers = _portal_form_payload()
+    drafts = []
+    for action in ("approve", "reject"):
+        draft_id = _create_ordinary_draft(client, subject="traveler-a", answers=shared_answers)
+        assert (
+            client.post(f"/portal/review/{draft_id}/submit", headers=auth("traveler-a")).status_code
+            == 200
+        )
+        execution = store.lookup_portal_draft(draft_id).submission_response.result_payload[
+            "execution_id"
+        ]
+        review = store.lookup_manager_review_for_draft(draft_id)
+        assert review is not None
+        drafts.append((draft_id, execution, review.review_id, action))
+
+    assert len({store.lookup_submission(e).trip_plan.trip_id for _, e, _, _ in drafts}) == 1
+    assert len({e for _, e, _, _ in drafts}) == 2
+    assert len({r for _, _, r, _ in drafts}) == 2
+
+    # Evict both drafts BEFORE manager decisions are recorded.
+    monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
+    for index in range(3):
+        store.save_portal_draft({"traveler_name": f"Evicting traveler {index}"})
+    assert all(store.lookup_portal_draft(d) is None for d, _, _, _ in drafts)
+
+    # Manager decisions succeed after eviction while foreign travelers stay blocked.
+    for draft_id, _execution, review_id, action in drafts:
+        assert (
+            client.get(
+                f"/portal/manager/reviews/{review_id}", headers=auth("traveler-b")
+            ).status_code
+            == 404
+        )
+        decision = client.post(
+            f"/portal/manager/reviews/{review_id}/decision",
+            headers=auth("manager", (Permission.APPROVE,)),
+            data={"action": action, "rationale": f"Post-eviction {action} {draft_id}"},
+            follow_redirects=False,
+        )
+        assert decision.status_code == 303, decision.text
+
+    store.close()
+    reloaded = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+    try:
+        reloaded_client = _receipt_client(reloaded)
+        planner = _planner(reloaded_client, "traveler-a")
+        expected = {"approve": "approved", "reject": "rejected"}
+        for _draft_id, execution, _review_id, _action in drafts:
+            stored = reloaded.lookup_submission(execution)
+            assert stored is not None
+            # Repeating planner submission stays idempotent and keeps the other draft intact.
+            replay = reloaded_client.post(
+                "/api/planner/proposals",
+                headers=auth("traveler-a"),
+                json={
+                    "trip_plan": stored.trip_plan.model_dump(mode="json"),
+                    "request": stored.request.model_dump(mode="json"),
+                },
+            )
+            assert replay.status_code == 200, replay.text
+            assert replay.json()["result_payload"]["execution_id"] == execution
+        for draft_id, execution, _review_id, action in drafts:
+            stored = reloaded.lookup_submission(execution)
+            status = planner.poll_status(
+                proposal_id=stored.request.proposal_id, execution_id=execution
+            )
+            assert status.proposal_status.status.value == expected[action]
+            assert [h.outcome for h in status.proposal_status.approval_history] == [
+                expected[action]
+            ]
+            assert (
+                status.proposal_status.approval_history[0].justification
+                == f"Post-eviction {action} {draft_id}"
+            )
+    finally:
+        reloaded.close()

@@ -109,6 +109,36 @@ class PortalReceiptStoreMixin:
             return True
         return False
 
+    def _replay_or_bind_submission(
+        self,
+        execution_id: str,
+        prior_submission: StoredProposal,
+        trip_plan: TripPlan,
+        request: PlannerProposalSubmissionRequest,
+        portal_binding: PortalExecutionBinding | None,
+    ) -> PlannerProposalOperationResponse | None:
+        """Replay a matching submission, attaching a server-verified portal binding if absent."""
+
+        replayed = replay_stored_submission_response(
+            prior_submission, trip_plan=trip_plan, request=request
+        )
+        if replayed is None:
+            return None
+        if portal_binding is None or prior_submission.portal_binding == portal_binding:
+            return replayed
+        if prior_submission.portal_binding is not None:
+            raise HTTPException(status_code=409, detail="Submitted portal snapshot conflict.")
+        store = cast("PlannerProposalStore", self)
+        store.proposals_by_execution_id[execution_id] = replace(
+            prior_submission, portal_binding=portal_binding
+        )
+        try:
+            store._persist_state()
+        except Exception:
+            store.proposals_by_execution_id[execution_id] = prior_submission
+            raise
+        return replayed
+
     def replay_legacy_submission(
         self,
         execution_id: str,
@@ -190,7 +220,7 @@ class PortalReceiptStoreMixin:
 
         store = cast("PlannerProposalStore", self)
         review = store.lookup_manager_review_for_draft(draft_id)
-        if review is not None and review.trip_plan.trip_id == stored.trip_plan.trip_id:
+        if review is not None:
             # Only workflow-owned fields may differ from the reviewed snapshot.
             mutable = {"status", "approval_history", "exception_requests"}
             if review.trip_plan.model_dump(exclude=mutable) != stored.trip_plan.model_dump(
