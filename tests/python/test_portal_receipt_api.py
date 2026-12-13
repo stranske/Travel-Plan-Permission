@@ -1887,17 +1887,22 @@ def test_bound_submission_retry_with_new_timestamp_succeeds_after_lost_draft_res
             monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
             store.save_portal_draft({"traveler_name": "Evicting traveler"})
             assert store.lookup_portal_draft(draft_id) is None
-        assert (
-            client.post(
-                "/api/planner/proposals",
-                headers=auth("traveler-a"),
-                json={
-                    "trip_plan": stored.trip_plan.model_dump(mode="json"),
-                    "request": fresh_request.model_dump(mode="json"),
-                },
-            ).status_code
-            == 200
+        replay_response = client.post(
+            "/api/planner/proposals",
+            headers=auth("traveler-a"),
+            json={
+                "trip_plan": stored.trip_plan.model_dump(mode="json"),
+                "request": fresh_request.model_dump(mode="json"),
+            },
         )
+        assert replay_response.status_code == 200
+        expected_response = stored.response.model_dump(mode="json")
+        replay_payload = replay_response.json()
+        assert replay_payload == expected_response
+        result_payload = replay_payload["result_payload"]
+        assert result_payload["execution_id"] == execution
+        assert replay_payload["request_id"] == stored.response.request_id
+        assert replay_payload["received_at"] == expected_response["received_at"]
         assert (
             client.post(
                 "/api/planner/proposals",
