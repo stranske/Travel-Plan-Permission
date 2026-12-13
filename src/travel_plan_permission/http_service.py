@@ -79,6 +79,7 @@ from .persistence.serialization import (
 )
 from .persistence.serialization import (
     serialize_planner_state,
+    stored_proposal_from_state,
 )
 from .planner_auth import (
     OIDCAuthenticationError,
@@ -1213,16 +1214,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             for trip_id, serialized in payload.get("plans_by_trip_id", {}).items()
         }
         self.proposals_by_execution_id = {
-            execution_id: StoredProposal(
-                trip_plan=TripPlan.model_validate(serialized["trip_plan"]),
-                request=PlannerProposalSubmissionRequest.model_validate(serialized["request"]),
-                response=PlannerProposalOperationResponse.model_validate(serialized["response"]),
-                portal_binding=(
-                    PortalExecutionBinding.model_validate(serialized["portal_binding"])
-                    if serialized.get("portal_binding")
-                    else None
-                ),
-            )
+            execution_id: stored_proposal_from_state(serialized)
             for execution_id, serialized in payload.get("proposals_by_execution_id", {}).items()
         }
         self.portal_drafts_by_id = {

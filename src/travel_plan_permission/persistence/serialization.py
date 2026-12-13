@@ -7,8 +7,15 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from ..http_contract_models import PortalDraft, PortalDraftOwner, PortalReceiptBinding
-from ..policy_api import PlannerProposalOperationResponse
+from ..http_contract_models import (
+    PortalDraft,
+    PortalDraftOwner,
+    PortalExecutionBinding,
+    PortalReceiptBinding,
+    StoredProposal,
+)
+from ..models import TripPlan
+from ..policy_api import PlannerProposalOperationResponse, PlannerProposalSubmissionRequest
 from ..portal_review import PortalArtifact
 
 
@@ -126,6 +133,19 @@ def portal_draft_from_state(draft_id: str, serialized: dict[str, Any]) -> Portal
         submission_response=(
             PlannerProposalOperationResponse.model_validate(serialized["submission_response"])
             if serialized.get("submission_response") is not None
+            else None
+        ),
+    )
+
+
+def stored_proposal_from_state(serialized: dict[str, Any]) -> StoredProposal:
+    return StoredProposal(
+        trip_plan=TripPlan.model_validate(serialized["trip_plan"]),
+        request=PlannerProposalSubmissionRequest.model_validate(serialized["request"]),
+        response=PlannerProposalOperationResponse.model_validate(serialized["response"]),
+        portal_binding=(
+            PortalExecutionBinding.model_validate(serialized["portal_binding"])
+            if serialized.get("portal_binding")
             else None
         ),
     )

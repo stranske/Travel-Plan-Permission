@@ -1217,7 +1217,7 @@ def test_generic_draft_id_payload_is_not_a_portal_binding(bound_execution):
     _assert_execution_readable(client, store.lookup_submission(execution), execution)
 
 
-def _auth_context(client, headers):
+def _auth_context(headers):
     from travel_plan_permission.http_service import _authorize_request
 
     return _authorize_request(
@@ -1506,8 +1506,8 @@ def test_evicted_projection_needs_server_binding_and_owner(app_client, monkeypat
     store.save_portal_draft({"traveler_name": "Evicting traveler"})
     assert store.lookup_portal_draft(draft_id) is None
 
-    owner_ctx = _auth_context(client, auth())
-    other_ctx = _auth_context(client, auth("traveler-b"))
+    owner_ctx = _auth_context(auth())
+    other_ctx = _auth_context(auth("traveler-b"))
     projected, _ = store.lookup_execution_projection(execution, auth_context=owner_ctx)
     assert projected.trip_plan.status.value == "approved"
     with pytest.raises(HTTPException) as denied:
