@@ -370,14 +370,17 @@ def register_portal_submission_route(app: FastAPI, proposal_store: PlannerPropos
                     "blocking_codes": review.policy_blocking_codes,
                 },
             )
+        proposal_id = f"{review.trip_plan.trip_id.lower()}-portal-request"
         submission_request = PlannerProposalSubmissionRequest(
             trip_id=review.trip_plan.trip_id,
-            proposal_id=f"{review.trip_plan.trip_id.lower()}-portal-request",
-            # Both versions embed the durable draft id so same-trip drafts keep
-            # independent execution identities; only the "portal-v1:" prefix marks
-            # receipt-bound submissions (see lookup_execution_draft).
-            proposal_version=(
-                f"portal-v1:{draft_id}" if draft.receipt_binding else f"portal-draft-v1:{draft_id}"
+            proposal_id=proposal_id,
+            # Embed the durable draft id so same-trip drafts keep independent
+            # execution identities; only "portal-v1:" marks receipt-bound drafts,
+            # while a pre-upgrade sole bare "portal-v1" draft keeps its prior ID.
+            proposal_version=proposal_store.portal_proposal_version_for_draft(
+                draft_id,
+                trip_id=review.trip_plan.trip_id,
+                proposal_id=proposal_id,
             ),
             payload={
                 "channel": "workflow-portal",
