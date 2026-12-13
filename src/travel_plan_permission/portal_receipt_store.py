@@ -8,13 +8,21 @@ from typing import TYPE_CHECKING, cast
 
 from fastapi import HTTPException
 
-from .http_contract_models import PortalDraft, PortalReceiptBinding, StoredProposal
+from .http_contract_models import (
+    PortalDraft,
+    PortalExecutionBinding,
+    PortalReceiptBinding,
+    StoredProposal,
+)
 from .models import TripPlan
 from .persistence.operations import (
     serialized_store_operation as _serialized_store_operation,
 )
 from .planner_auth import PlannerAuthContext, PlannerAuthMode
-from .planner_execution_lookup import replay_stored_submission_response
+from .planner_execution_lookup import (
+    planner_submission_content_matches,
+    replay_stored_submission_response,
+)
 from .policy_api import (
     PlannerProposalOperationResponse,
     PlannerProposalSubmissionRequest,
@@ -54,6 +62,70 @@ class PortalReceiptStoreMixin:
             raise HTTPException(status_code=404, detail="Portal receipt not found.")
         return None
 
+    @_serialized_store_operation
+    def portal_proposal_version_for_draft(
+        self, draft_id: str, *, trip_id: str, proposal_id: str
+    ) -> str:
+        """Resolve proposal_version for a portal draft submission.
+
+        Receipt-bound drafts always use ``portal-v1:{draft_id}``. New ordinary
+        drafts use ``portal-draft-v1:{draft_id}`` so same-trip drafts keep
+        distinct execution identities. A pre-upgrade ordinary draft whose sole
+        existing submission used bare ``portal-v1`` for the same trip/proposal
+        keeps ``portal-v1`` on resubmission so its execution ID stays stable
+        and can backfill ``portal_binding``.
+        """
+
+        store = cast("PlannerProposalStore", self)
+        draft = store.portal_drafts_by_id.get(draft_id)
+        if draft is None:
+            return f"portal-draft-v1:{draft_id}"
+        if draft.receipt_binding is not None:
+            return f"portal-v1:{draft_id}"
+        prior_execution_id = (
+            draft.submission_response.result_payload.get("execution_id")
+            if draft.submission_response is not None
+            else None
+        )
+        if isinstance(prior_execution_id, str):
+            prior = store.lookup_submission(prior_execution_id)
+            if (
+                prior is not None
+                and prior.request.proposal_version == "portal-v1"
+                and prior.request.trip_id == trip_id
+                and prior.request.proposal_id == proposal_id
+            ):
+                # A retry after a lost draft response must replay the execution
+                # already committed for this draft, not fall back to portal-v1.
+                draft_version = f"portal-draft-v1:{draft_id}"
+                if any(
+                    stored.portal_binding is not None
+                    and stored.portal_binding.draft_id == draft_id
+                    and stored.request.proposal_version == draft_version
+                    for stored in store.proposals_by_execution_id.values()
+                ):
+                    return draft_version
+                shared_with_other_draft = any(
+                    other.draft_id != draft_id
+                    and other.submission_response is not None
+                    and other.submission_response.result_payload.get("execution_id")
+                    == prior_execution_id
+                    for other in store.portal_drafts_by_id.values()
+                )
+                if not shared_with_other_draft:
+                    return "portal-v1"
+        return f"portal-draft-v1:{draft_id}"
+
+    @_serialized_store_operation
+    def lookup_portal_binding_for_draft(self, draft_id: str) -> PortalExecutionBinding | None:
+        """Return the server-written owner binding for an ordinary draft after eviction."""
+
+        store = cast("PlannerProposalStore", self)
+        for stored in store.proposals_by_execution_id.values():
+            if stored.portal_binding is not None and stored.portal_binding.draft_id == draft_id:
+                return stored.portal_binding
+        return None
+
     def preserve_bound_submission(
         self,
         execution_id: str,
@@ -82,10 +154,53 @@ class PortalReceiptStoreMixin:
             if portal_resubmission and draft.receipt_binding is None:
                 return False  # Only the legacy/ordinary portal can resubmit its mutable drafts.
             prior = store.lookup_submission(execution_id)
-            if prior is None or prior.trip_plan != trip_plan or prior.request != request:
+            if (
+                prior is None
+                or prior.trip_plan != trip_plan
+                or not planner_submission_content_matches(prior.request, request)
+            ):
+                raise HTTPException(status_code=409, detail="Submitted portal snapshot conflict.")
+            return True
+        prior = store.lookup_submission(execution_id)
+        if prior is not None and prior.portal_binding is not None:
+            if auth_context is None or not owner_matches(prior.portal_binding.owner, auth_context):
+                raise HTTPException(status_code=404, detail="Portal draft not found.")
+            if prior.trip_plan != trip_plan or not planner_submission_content_matches(
+                prior.request, request
+            ):
                 raise HTTPException(status_code=409, detail="Submitted portal snapshot conflict.")
             return True
         return False
+
+    def _replay_or_bind_submission(
+        self,
+        execution_id: str,
+        prior_submission: StoredProposal,
+        trip_plan: TripPlan,
+        request: PlannerProposalSubmissionRequest,
+        portal_binding: PortalExecutionBinding | None,
+    ) -> PlannerProposalOperationResponse | None:
+        """Replay a matching submission, attaching a server-verified portal binding if absent."""
+
+        replayed = replay_stored_submission_response(
+            prior_submission, trip_plan=trip_plan, request=request
+        )
+        if replayed is None:
+            return None
+        if portal_binding is None or prior_submission.portal_binding == portal_binding:
+            return replayed
+        if prior_submission.portal_binding is not None:
+            raise HTTPException(status_code=409, detail="Submitted portal snapshot conflict.")
+        store = cast("PlannerProposalStore", self)
+        store.proposals_by_execution_id[execution_id] = replace(
+            prior_submission, portal_binding=portal_binding
+        )
+        try:
+            store._persist_state(refresh=False)
+        except Exception:
+            store.proposals_by_execution_id[execution_id] = prior_submission
+            raise
+        return replayed
 
     def replay_legacy_submission(
         self,
@@ -146,7 +261,7 @@ class PortalReceiptStoreMixin:
             return None
         draft = store.lookup_execution_draft(stored_execution_id)
         if draft is None:
-            return stored, None
+            return self._project_evicted_ordinary_execution(stored, auth_context), None
         authorize_draft_owner(draft, auth_context)
         latest = draft.submission_response
         bound_execution = latest.result_payload.get("execution_id") if latest is not None else None
@@ -155,8 +270,20 @@ class PortalReceiptStoreMixin:
         projected = stored.trip_plan.model_copy(deep=True)
         # Exception requests are keyed by draft, not carried by the snapshot.
         projected.exception_requests = store.list_exception_requests(draft.draft_id)
-        review = store.lookup_manager_review_for_draft(draft.draft_id)
-        if review is not None and review.trip_plan.trip_id == stored.trip_plan.trip_id:
+        self._apply_review_decision(stored, projected, draft.draft_id)
+        return replace(stored, trip_plan=projected), draft
+
+    def _apply_review_decision(
+        self,
+        stored: StoredProposal,
+        projected: TripPlan,
+        draft_id: str,
+    ) -> TripPlan:
+        """Apply the persisted manager decision after verifying snapshot integrity."""
+
+        store = cast("PlannerProposalStore", self)
+        review = store.lookup_manager_review_for_draft(draft_id)
+        if review is not None:
             # Only workflow-owned fields may differ from the reviewed snapshot.
             mutable = {"status", "approval_history", "exception_requests"}
             if review.trip_plan.model_dump(exclude=mutable) != stored.trip_plan.model_dump(
@@ -167,7 +294,27 @@ class PortalReceiptStoreMixin:
             projected.approval_history = tuple(
                 event.model_copy(deep=True) for event in review.trip_plan.approval_history
             )
-        return replace(stored, trip_plan=projected), draft
+        return projected
+
+    def _project_evicted_ordinary_execution(
+        self, stored: StoredProposal, auth_context: PlannerAuthContext
+    ) -> StoredProposal:
+        """Read the manager outcome from durable review state once the draft cache is gone.
+
+        Projection needs the server-written binding stored with the submission
+        (draft id and owner scope). Records without one, including every record
+        written before bindings existed, are returned unprojected. A bound record
+        is readable only by its owner, as on the live-draft path.
+        """
+
+        binding = stored.portal_binding
+        if binding is None:
+            return stored
+        if not owner_matches(binding.owner, auth_context):
+            raise HTTPException(status_code=404, detail="Portal draft not found.")
+        projected = stored.trip_plan.model_copy(deep=True)
+        self._apply_review_decision(stored, projected, binding.draft_id)
+        return replace(stored, trip_plan=projected)
 
     @_serialized_store_operation
     def prepare_portal_receipt(
@@ -309,15 +456,21 @@ class PortalReceiptStoreMixin:
                 status_code=503 if response.submission_status == "unavailable" else 409,
                 detail="Portal proposal submission was not accepted.",
             )
-        store.record_submission(
+        recorded_response = store.record_submission(
             review.trip_plan,
             submission_request,
             response,
             portal_resubmission=True,
             auth_context=auth_context,
+            # Only a verified individual owner on an ordinary draft yields a binding.
+            portal_binding=(
+                PortalExecutionBinding(draft_id=draft.draft_id, owner=draft.owner)
+                if draft.owner is not None and draft.receipt_binding is None
+                else None
+            ),
         )
-        store.record_portal_submission(draft.draft_id, response)
-        return response, store.create_manager_review(review)
+        store.record_portal_submission(draft.draft_id, recorded_response)
+        return recorded_response, store.create_manager_review(review)
 
     def _require_editable_portal_draft(
         self,

@@ -52,6 +52,7 @@ from .http_contract_models import (
     PlannerRuntimeConfigError,
     PortalDraft,
     PortalDraftOwner,
+    PortalExecutionBinding,
     PortalReceiptBinding,
     RoleView,
     StoredProposal,
@@ -78,6 +79,7 @@ from .persistence.serialization import (
 )
 from .persistence.serialization import (
     serialize_planner_state,
+    stored_proposal_from_state,
 )
 from .planner_auth import (
     OIDCAuthenticationError,
@@ -566,6 +568,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         *,
         portal_resubmission: bool = False,
         auth_context: PlannerAuthContext | None = None,
+        portal_binding: PortalExecutionBinding | None = None,
     ) -> PlannerProposalOperationResponse:
         """Store proposal context keyed by the stable execution identifier."""
 
@@ -595,8 +598,8 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 stored=prior_submission.request,
                 incoming=request,
             )
-            replayed = replay_stored_submission_response(
-                prior_submission, trip_plan=trip_plan, request=request
+            replayed = self._replay_or_bind_submission(
+                execution_id, prior_submission, trip_plan, request, portal_binding
             )
             if replayed is not None:
                 return replayed
@@ -606,6 +609,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             trip_plan=trip_plan.model_copy(deep=True),
             request=request.model_copy(deep=True),
             response=response.model_copy(deep=True),
+            portal_binding=portal_binding,
         )
         submission_events = (
             audit.AuditEvent(
@@ -1210,11 +1214,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             for trip_id, serialized in payload.get("plans_by_trip_id", {}).items()
         }
         self.proposals_by_execution_id = {
-            execution_id: StoredProposal(
-                trip_plan=TripPlan.model_validate(serialized["trip_plan"]),
-                request=PlannerProposalSubmissionRequest.model_validate(serialized["request"]),
-                response=PlannerProposalOperationResponse.model_validate(serialized["response"]),
-            )
+            execution_id: stored_proposal_from_state(serialized)
             for execution_id, serialized in payload.get("proposals_by_execution_id", {}).items()
         }
         self.portal_drafts_by_id = {

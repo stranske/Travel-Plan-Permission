@@ -182,6 +182,18 @@ class PlannerProposalSubmissionHttpRequest(BaseModel):
     request: PlannerProposalSubmissionRequest
 
 
+class PortalExecutionBinding(BaseModel):
+    """Server-written link from an execution to its portal draft and owner scope.
+
+    Written only by the portal submit route from the persisted draft, so it
+    survives draft-cache eviction. Caller-supplied request fields never create it.
+    """
+
+    model_config = {"frozen": True}
+    draft_id: str
+    owner: PortalDraftOwner
+
+
 @dataclass
 class StoredProposal:
     """Persisted proposal context needed by the thin HTTP adapter layer."""
@@ -189,3 +201,4 @@ class StoredProposal:
     trip_plan: TripPlan
     request: PlannerProposalSubmissionRequest
     response: PlannerProposalOperationResponse
+    portal_binding: PortalExecutionBinding | None = None
