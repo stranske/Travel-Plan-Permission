@@ -153,9 +153,13 @@ def review_visible(store: Any, review: ReviewRequest, context: PlannerAuthContex
     """Bound and owned review pages must not become an alternate cross-owner read path."""
 
     draft = store.lookup_portal_draft(review.draft_id)
-    if draft is None:
-        return True
-    owner_record = draft.receipt_binding or draft.owner
+    owner_record: PortalReceiptBinding | PortalDraftOwner | None = None
+    if draft is not None:
+        owner_record = draft.receipt_binding or draft.owner
+    elif hasattr(store, "lookup_portal_binding_for_draft"):
+        binding = store.lookup_portal_binding_for_draft(review.draft_id)
+        if binding is not None:
+            owner_record = binding.owner
     if owner_record is None:
         return True  # Legacy, unbound/unowned review behavior is unchanged.
     return owner_matches(owner_record, context) or (

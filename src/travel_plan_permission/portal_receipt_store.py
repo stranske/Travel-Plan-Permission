@@ -59,6 +59,16 @@ class PortalReceiptStoreMixin:
             raise HTTPException(status_code=404, detail="Portal receipt not found.")
         return None
 
+    @_serialized_store_operation
+    def lookup_portal_binding_for_draft(self, draft_id: str) -> PortalExecutionBinding | None:
+        """Return the server-written owner binding for an ordinary draft after eviction."""
+
+        store = cast("PlannerProposalStore", self)
+        for stored in store.proposals_by_execution_id.values():
+            if stored.portal_binding is not None and stored.portal_binding.draft_id == draft_id:
+                return stored.portal_binding
+        return None
+
     def preserve_bound_submission(
         self,
         execution_id: str,
@@ -88,6 +98,13 @@ class PortalReceiptStoreMixin:
                 return False  # Only the legacy/ordinary portal can resubmit its mutable drafts.
             prior = store.lookup_submission(execution_id)
             if prior is None or prior.trip_plan != trip_plan or prior.request != request:
+                raise HTTPException(status_code=409, detail="Submitted portal snapshot conflict.")
+            return True
+        prior = store.lookup_submission(execution_id)
+        if prior is not None and prior.portal_binding is not None:
+            if auth_context is None or not owner_matches(prior.portal_binding.owner, auth_context):
+                raise HTTPException(status_code=404, detail="Portal draft not found.")
+            if prior.trip_plan != trip_plan or prior.request != request:
                 raise HTTPException(status_code=409, detail="Submitted portal snapshot conflict.")
             return True
         return False
@@ -160,7 +177,19 @@ class PortalReceiptStoreMixin:
         projected = stored.trip_plan.model_copy(deep=True)
         # Exception requests are keyed by draft, not carried by the snapshot.
         projected.exception_requests = store.list_exception_requests(draft.draft_id)
-        review = store.lookup_manager_review_for_draft(draft.draft_id)
+        self._apply_review_decision(stored, projected, draft.draft_id)
+        return replace(stored, trip_plan=projected), draft
+
+    def _apply_review_decision(
+        self,
+        stored: StoredProposal,
+        projected: TripPlan,
+        draft_id: str,
+    ) -> TripPlan:
+        """Apply the persisted manager decision after verifying snapshot integrity."""
+
+        store = cast("PlannerProposalStore", self)
+        review = store.lookup_manager_review_for_draft(draft_id)
         if review is not None and review.trip_plan.trip_id == stored.trip_plan.trip_id:
             # Only workflow-owned fields may differ from the reviewed snapshot.
             mutable = {"status", "approval_history", "exception_requests"}
@@ -172,7 +201,7 @@ class PortalReceiptStoreMixin:
             projected.approval_history = tuple(
                 event.model_copy(deep=True) for event in review.trip_plan.approval_history
             )
-        return replace(stored, trip_plan=projected), draft
+        return projected
 
     def _project_evicted_ordinary_execution(
         self, stored: StoredProposal, auth_context: PlannerAuthContext
@@ -185,20 +214,13 @@ class PortalReceiptStoreMixin:
         is readable only by its owner, as on the live-draft path.
         """
 
-        store = cast("PlannerProposalStore", self)
         binding = stored.portal_binding
         if binding is None:
             return stored
         if not owner_matches(binding.owner, auth_context):
             raise HTTPException(status_code=404, detail="Portal draft not found.")
-        review = store.lookup_manager_review_for_draft(binding.draft_id)
-        if review is None or review.trip_plan.trip_id != stored.trip_plan.trip_id:
-            return stored
         projected = stored.trip_plan.model_copy(deep=True)
-        projected.status = review.trip_plan.status
-        projected.approval_history = tuple(
-            event.model_copy(deep=True) for event in review.trip_plan.approval_history
-        )
+        self._apply_review_decision(stored, projected, binding.draft_id)
         return replace(stored, trip_plan=projected)
 
     @_serialized_store_operation
