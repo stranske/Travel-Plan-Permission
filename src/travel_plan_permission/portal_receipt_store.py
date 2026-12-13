@@ -95,6 +95,16 @@ class PortalReceiptStoreMixin:
                 and prior.request.trip_id == trip_id
                 and prior.request.proposal_id == proposal_id
             ):
+                # A retry after a lost draft response must replay the execution
+                # already committed for this draft, not fall back to portal-v1.
+                draft_version = f"portal-draft-v1:{draft_id}"
+                if any(
+                    stored.portal_binding is not None
+                    and stored.portal_binding.draft_id == draft_id
+                    and stored.request.proposal_version == draft_version
+                    for stored in store.proposals_by_execution_id.values()
+                ):
+                    return draft_version
                 shared_with_other_draft = any(
                     other.draft_id != draft_id
                     and other.submission_response is not None

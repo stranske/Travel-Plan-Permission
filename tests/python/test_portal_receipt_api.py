@@ -1844,6 +1844,90 @@ def test_pre_upgrade_bare_portal_v1_resubmission_preserves_execution_id_and_deci
         reloaded.close()
 
 
+def test_shared_legacy_draft_retry_replays_committed_execution_after_sibling_eviction(
+    app_client, monkeypatch
+):
+    """A retry after a lost draft response reuses the committed execution, not portal-v1."""
+    client, store = app_client
+    shared_answers = _portal_form_payload()
+    draft_ids = [
+        _create_ordinary_draft(client, subject="traveler-a", answers=shared_answers)
+        for _ in range(2)
+    ]
+    for draft_id in draft_ids:
+        assert (
+            client.post(f"/portal/review/{draft_id}/submit", headers=auth("traveler-a")).status_code
+            == 200
+        )
+    draft_a, draft_b = (store.lookup_portal_draft(d) for d in draft_ids)
+    stored_a = store.lookup_submission(draft_a.submission_response.result_payload["execution_id"])
+    review = store.lookup_manager_review_for_draft(draft_a.draft_id)
+    assert review is not None
+
+    # Rewrite persisted state so both drafts share one pre-upgrade bare "portal-v1" execution.
+    legacy_request = PlannerProposalSubmissionRequest(
+        trip_id=stored_a.request.trip_id,
+        proposal_id=stored_a.request.proposal_id,
+        proposal_version="portal-v1",
+        payload=dict(stored_a.request.payload),
+    )
+    legacy_response = submit_proposal(stored_a.trip_plan, legacy_request)
+    legacy_execution = legacy_response.result_payload["execution_id"]
+    for draft in (draft_a, draft_b):
+        del store.proposals_by_execution_id[
+            draft.submission_response.result_payload["execution_id"]
+        ]
+        store.portal_drafts_by_id[draft.draft_id] = replace(
+            draft, submission_response=legacy_response
+        )
+    store.proposals_by_execution_id[legacy_execution] = replace(
+        stored_a, request=legacy_request, response=legacy_response, portal_binding=None
+    )
+    store._persist_state()
+    assert (
+        client.post(
+            f"/portal/manager/reviews/{review.review_id}/decision",
+            headers=auth("manager", (Permission.APPROVE,)),
+            data={"action": "request_changes", "rationale": "Clarify itinerary"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+    # First resubmission commits a portal-draft-v1 execution, then loses the draft response.
+    original_record = store.record_portal_submission
+
+    def _fail_record(*_args):
+        raise RuntimeError("simulated draft-response persistence failure")
+
+    monkeypatch.setattr(store, "record_portal_submission", _fail_record)
+    with pytest.raises(RuntimeError):
+        client.post(f"/portal/review/{draft_a.draft_id}/submit", headers=auth("traveler-a"))
+    committed = [
+        (execution_id, stored)
+        for execution_id, stored in store.proposals_by_execution_id.items()
+        if stored.portal_binding is not None and stored.portal_binding.draft_id == draft_a.draft_id
+    ]
+    assert len(committed) == 1
+    committed_execution = committed[0][0]
+    assert committed_execution != legacy_execution
+
+    # The sibling draft is evicted before the retry; the retry must replay the committed one.
+    monkeypatch.setattr(store, "record_portal_submission", original_record)
+    del store.portal_drafts_by_id[draft_b.draft_id]
+    store._persist_state()
+    retry = client.post(f"/portal/review/{draft_a.draft_id}/submit", headers=auth("traveler-a"))
+    assert retry.status_code == 200, retry.text
+    restored = store.lookup_portal_draft(draft_a.draft_id)
+    assert restored.submission_response.result_payload["execution_id"] == committed_execution
+    bound = [
+        execution_id
+        for execution_id, stored in store.proposals_by_execution_id.items()
+        if stored.portal_binding is not None and stored.portal_binding.draft_id == draft_a.draft_id
+    ]
+    assert bound == [committed_execution]
+
+
 def test_bound_submission_retry_with_new_timestamp_succeeds_after_lost_draft_response(
     app_client, monkeypatch
 ):
