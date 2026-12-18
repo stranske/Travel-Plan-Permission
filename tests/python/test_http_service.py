@@ -1590,6 +1590,122 @@ def test_expense_portal_missing_approval_rules_returns_validation_error(
     )
 
 
+def test_expense_portal_honors_approval_rules_override_on_post_and_detail_get(
+    monkeypatch,
+    expense_auth_header,
+) -> None:
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=expense_auth_header)
+    payload = _expense_form_payload()
+    payload["expense_amount"] = "50.00"
+    payload["receipt_total"] = "50.00"
+
+    monkeypatch.setenv(
+        "APPROVAL_RULES",
+        (
+            "rules:\n"
+            "  - name: override_manager_review\n"
+            "    threshold: 25\n"
+            "    action: require_approval\n"
+            "    approver: manager\n"
+        ),
+    )
+
+    post_response = client.post(
+        "/portal/expenses/review",
+        data=payload,
+        follow_redirects=True,
+    )
+
+    assert post_response.status_code == 200
+    assert (
+        "Policy warning: manager or accounting review is required before reimbursement."
+        in post_response.text
+    )
+    assert "flagged" in post_response.text
+    assert "override_manager_review" in post_response.text
+    assert "auto_approved" not in post_response.text
+    assert "default_under_100" not in post_response.text
+
+    match = re.search(r"/portal/expenses/([^/]+)/artifacts/expense-csv", post_response.text)
+    assert match is not None
+    draft_id = match.group(1)
+
+    detail_response = client.get(f"/portal/expenses/{draft_id}")
+
+    assert detail_response.status_code == 200
+    assert (
+        "Policy warning: manager or accounting review is required before reimbursement."
+        in detail_response.text
+    )
+    assert "flagged" in detail_response.text
+    assert "override_manager_review" in detail_response.text
+    assert "auto_approved" not in detail_response.text
+    assert "default_under_100" not in detail_response.text
+
+
+def test_expense_portal_uses_default_approval_rules_when_override_absent(
+    monkeypatch,
+    expense_auth_header,
+) -> None:
+    monkeypatch.delenv("APPROVAL_RULES", raising=False)
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=expense_auth_header)
+    payload = _expense_form_payload()
+    payload["expense_amount"] = "50.00"
+    payload["receipt_total"] = "50.00"
+
+    post_response = client.post(
+        "/portal/expenses/review",
+        data=payload,
+        follow_redirects=True,
+    )
+
+    assert post_response.status_code == 200
+    assert "auto_approved" in post_response.text
+    assert "default_under_100" in post_response.text
+    assert (
+        "Policy warning: manager or accounting review is required before reimbursement."
+        not in post_response.text
+    )
+
+    match = re.search(r"/portal/expenses/([^/]+)/artifacts/expense-csv", post_response.text)
+    assert match is not None
+    draft_id = match.group(1)
+
+    detail_response = client.get(f"/portal/expenses/{draft_id}")
+
+    assert detail_response.status_code == 200
+    assert "auto_approved" in detail_response.text
+    assert "default_under_100" in detail_response.text
+    assert (
+        "Policy warning: manager or accounting review is required before reimbursement."
+        not in detail_response.text
+    )
+
+
+def test_expense_portal_invalid_approval_rules_override_fails_closed(
+    monkeypatch,
+    expense_auth_header,
+) -> None:
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=expense_auth_header)
+    payload = _expense_form_payload()
+    payload["expense_amount"] = "50.00"
+    payload["receipt_total"] = "50.00"
+    monkeypatch.setenv("APPROVAL_RULES", "")
+
+    response = client.post("/portal/expenses/review", data=payload)
+
+    assert response.status_code == 400
+    assert "APPROVAL_RULES" in response.text
+    assert "auto_approved" not in response.text
+    assert not store.expense_drafts_by_id
+
+
 def test_expense_portal_caches_artifacts_with_persisted_draft_id(
     expense_auth_header,
 ) -> None:

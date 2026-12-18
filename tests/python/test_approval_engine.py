@@ -6,6 +6,8 @@ import os
 from datetime import date
 from decimal import Decimal
 
+import pytest
+
 from travel_plan_permission.approval import ApprovalEngine
 from travel_plan_permission.models import (
     ApprovalStatus,
@@ -123,3 +125,78 @@ def test_decisions_logged_with_timestamp_and_rule() -> None:
     decision = evaluated.approval_decisions[0]
     assert decision.rule_name == "default_under_100"
     assert decision.timestamp.tzinfo is not None
+
+
+def test_approval_rules_runtime_config_honors_environment_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runtime config uses APPROVAL_RULES override instead of default auto-approve."""
+
+    monkeypatch.setenv(
+        "APPROVAL_RULES",
+        """
+rules:
+  - name: override_manager_review
+    threshold: 25
+    action: require_approval
+    approver: manager
+""",
+    )
+    expense = ExpenseItem(
+        category=ExpenseCategory.LODGING,
+        description="Airport hotel shuttle",
+        amount=Decimal("50.00"),
+        expense_date=date(2025, 10, 9),
+    )
+
+    decision = ApprovalEngine.from_runtime_config().evaluate_expense(expense)
+
+    assert decision.status == ApprovalStatus.FLAGGED
+    assert decision.rule_name == "override_manager_review"
+    assert decision.approver == "manager"
+
+
+def test_approval_rules_runtime_config_uses_file_and_package_defaults_when_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When APPROVAL_RULES is absent, runtime config keeps file and package defaults."""
+
+    monkeypatch.delenv("APPROVAL_RULES", raising=False)
+    expense = ExpenseItem(
+        category=ExpenseCategory.LODGING,
+        description="Airport hotel shuttle",
+        amount=Decimal("50.00"),
+        expense_date=date(2025, 10, 9),
+    )
+
+    file_decision = ApprovalEngine.from_runtime_config().evaluate_expense(expense)
+    assert file_decision.status == ApprovalStatus.AUTO_APPROVED
+    assert file_decision.rule_name == "default_under_100"
+
+    monkeypatch.setattr("travel_plan_permission.approval._default_rules_path", lambda: None)
+    package_decision = ApprovalEngine.from_runtime_config().evaluate_expense(expense)
+    assert package_decision.status == ApprovalStatus.AUTO_APPROVED
+    assert package_decision.rule_name == "default_under_100"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "   ",
+        "rules: []",
+        "- not-a-mapping",
+        "rules: [unterminated",
+        "rules:\n  - name: bad\n    threshold: -1\n    action: require_approval\n    approver: manager\n",
+    ],
+)
+def test_approval_rules_runtime_config_fails_closed_on_invalid_override(
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+) -> None:
+    """An explicitly set but empty or invalid APPROVAL_RULES override must fail closed."""
+
+    monkeypatch.setenv("APPROVAL_RULES", content)
+
+    with pytest.raises(ValueError):
+        ApprovalEngine.from_runtime_config()

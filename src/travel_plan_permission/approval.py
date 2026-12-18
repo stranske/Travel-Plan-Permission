@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
+
+import yaml
 
 from .config_loader import YamlConfigLoaderMixin, load_rules
 from .models import (
@@ -47,9 +50,14 @@ class ApprovalEngine(YamlConfigLoaderMixin):
     def from_yaml(cls, content: str) -> ApprovalEngine:
         """Load approval rules from YAML content."""
 
-        data = cls._load_yaml_mapping(content)
+        try:
+            data = cls._load_yaml_mapping(content)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid YAML in approval rules configuration: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("Approval rules configuration must be a YAML mapping")
         raw_rules = data.get("rules")
-        if not raw_rules:
+        if not isinstance(raw_rules, list) or not raw_rules:
             raise ValueError("Approval rules configuration must include a 'rules' list")
         return cls(load_rules(raw_rules, ApprovalRule.model_validate))
 
@@ -71,6 +79,18 @@ class ApprovalEngine(YamlConfigLoaderMixin):
         """Load approval rules from an environment variable containing YAML."""
 
         return super().from_environment(env_var)
+
+    @classmethod
+    def from_runtime_config(cls, env_var: str = "APPROVAL_RULES") -> ApprovalEngine:
+        """Load inline APPROVAL_RULES YAML, or the default approval rules configuration.
+
+        An explicitly set override replaces the default rules. Empty or invalid
+        overrides raise instead of silently evaluating a different policy.
+        """
+
+        if env_var in os.environ:
+            return cls.from_environment(env_var)
+        return cls.from_file()
 
     def evaluate_expense(self, expense: ExpenseItem) -> ApprovalDecision:
         """Evaluate a single expense and return a decision."""

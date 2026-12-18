@@ -118,7 +118,7 @@ def build_expense_review_state[StoreT](
                         else None
                     ),
                 )
-                expense_report = ApprovalEngine.from_file().evaluate_report(
+                expense_report = ApprovalEngine.from_runtime_config().evaluate_report(
                     ExpenseReport(
                         report_id=f"EXP-{draft_id.upper()}",
                         trip_id=str(answers["trip_id"]),
