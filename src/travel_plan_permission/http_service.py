@@ -1558,6 +1558,7 @@ def _expense_review_state(
     proposal_store: PlannerProposalStore | None = None,
     export_service: ExportService | None = None,
 ) -> ExpensePortalReviewState:
+    """Build submission and detail state through the same expense evaluator."""
     return cast(
         ExpensePortalReviewState,
         build_expense_review_state(
