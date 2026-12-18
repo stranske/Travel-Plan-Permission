@@ -1712,6 +1712,33 @@ def test_expense_portal_invalid_amount_returns_validation_error(
     assert "One or more currency amounts are not valid decimal values." in response.text
 
 
+@pytest.mark.parametrize("method", ["post", "get"])
+def test_expense_portal_malformed_approval_rules_returns_validation_error(
+    monkeypatch, expense_auth_header, method
+) -> None:
+    monkeypatch.delenv("APPROVAL_RULES", raising=False)
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=expense_auth_header)
+    payload = _expense_form_payload()
+
+    if method == "get":
+        submission = client.post("/portal/expenses/review", data=payload, follow_redirects=False)
+        assert submission.status_code == 303
+        monkeypatch.setenv("APPROVAL_RULES", "rules: [")
+        response = client.get(submission.headers["location"])
+        assert response.status_code == 200
+    else:
+        monkeypatch.setenv("APPROVAL_RULES", "rules: [")
+        response = client.post("/portal/expenses/review", data=payload)
+        assert response.status_code == 400
+
+    assert (
+        "Approval rules configuration is not valid YAML; expense policy review cannot be completed."
+        in response.text
+    )
+
+
 def test_expense_portal_reports_export_limit_without_calling_valid_decimal_invalid(
     expense_auth_header,
 ) -> None:

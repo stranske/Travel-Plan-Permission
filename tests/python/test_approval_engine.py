@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -52,7 +53,9 @@ rules:
 
 
 @pytest.mark.parametrize("source", ["override", "file", "package"])
-def test_approval_rules_runtime_config(monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+def test_approval_rules_runtime_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str
+) -> None:
     monkeypatch.delenv("APPROVAL_RULES", raising=False)
     if source == "override":
         monkeypatch.setenv(
@@ -66,7 +69,23 @@ rules:
     approver: manager
 """,
         )
-    elif source == "package":
+    elif source == "file":
+        rules_path = tmp_path / "approval_rules.yaml"
+        rules_path.write_text(
+            """
+rules:
+  - name: lodging_accounting_review
+    category: lodging
+    threshold: 50
+    action: require_approval
+    approver: accounting
+""",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            "travel_plan_permission.approval._default_rules_path", lambda: rules_path
+        )
+    else:
         monkeypatch.setattr("travel_plan_permission.approval._default_rules_path", lambda: None)
 
     expense = ExpenseItem(
@@ -81,6 +100,10 @@ rules:
         assert decision.status == ApprovalStatus.FLAGGED
         assert decision.rule_name == "lodging_manager_review"
         assert decision.approver == "manager"
+    elif source == "file":
+        assert decision.status == ApprovalStatus.FLAGGED
+        assert decision.rule_name == "lodging_accounting_review"
+        assert decision.approver == "accounting"
     else:
         assert decision.status == ApprovalStatus.AUTO_APPROVED
         assert decision.rule_name == "default_under_100"
