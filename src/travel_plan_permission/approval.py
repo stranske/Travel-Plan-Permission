@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
@@ -71,6 +72,14 @@ class ApprovalEngine(YamlConfigLoaderMixin):
         """Load approval rules from an environment variable containing YAML."""
 
         return super().from_environment(env_var)
+
+    @classmethod
+    def from_runtime_config(cls) -> ApprovalEngine:
+        """Load APPROVAL_RULES when set, or the default configuration when unset."""
+
+        if "APPROVAL_RULES" in os.environ:
+            return cls.from_environment()
+        return cls.from_file()
 
     def evaluate_expense(self, expense: ExpenseItem) -> ApprovalDecision:
         """Evaluate a single expense and return a decision."""

@@ -7,6 +7,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+import yaml
 from pydantic import ValidationError
 
 from .approval import ApprovalEngine
@@ -118,7 +119,7 @@ def build_expense_review_state[StoreT](
                         else None
                     ),
                 )
-                expense_report = ApprovalEngine.from_file().evaluate_report(
+                expense_report = ApprovalEngine.from_runtime_config().evaluate_report(
                     ExpenseReport(
                         report_id=f"EXP-{draft_id.upper()}",
                         trip_id=str(answers["trip_id"]),
@@ -140,6 +141,10 @@ def build_expense_review_state[StoreT](
         except FileNotFoundError:
             validation_errors.append(
                 "Approval rules configuration is unavailable; expense policy review cannot be completed."
+            )
+        except yaml.YAMLError:
+            validation_errors.append(
+                "Approval rules configuration is not valid YAML; expense policy review cannot be completed."
             )
         except ValueError as exc:
             validation_errors.append(str(exc))

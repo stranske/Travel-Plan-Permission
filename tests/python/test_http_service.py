@@ -20,6 +20,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import jwt
@@ -44,7 +45,12 @@ from travel_plan_permission.http_service import (
     create_app,
     main,
 )
-from travel_plan_permission.models import ExceptionApprovalLevel, ExceptionStatus, TripPlan
+from travel_plan_permission.models import (
+    ApprovalStatus,
+    ExceptionApprovalLevel,
+    ExceptionStatus,
+    TripPlan,
+)
 from travel_plan_permission.persistence import SQLitePortalStateStore
 from travel_plan_permission.planner_auth import mint_bootstrap_token
 from travel_plan_permission.policy_api import (
@@ -1642,6 +1648,55 @@ def test_expense_portal_generates_exports_and_policy_warning(
     assert f"{draft_id}.xlsx" in excel_export.headers["content-disposition"]
 
 
+@pytest.mark.parametrize(
+    ("override", "expected_status", "expected_rule"),
+    [
+        pytest.param(True, ApprovalStatus.FLAGGED, "lodging_manager_review", id="override"),
+        pytest.param(False, ApprovalStatus.AUTO_APPROVED, "default_under_100", id="default"),
+    ],
+)
+def test_expense_portal_uses_approval_rules_on_post_and_detail_get(
+    monkeypatch, expense_auth_header, override, expected_status, expected_rule
+) -> None:
+    monkeypatch.delenv("APPROVAL_RULES", raising=False)
+    if override:
+        monkeypatch.setenv(
+            "APPROVAL_RULES",
+            """
+rules:
+  - name: lodging_manager_review
+    category: lodging
+    threshold: 50
+    action: require_approval
+    approver: manager
+""",
+        )
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    app = create_app(store)
+    export_service = app.state.expense_export_service
+    to_csv = Mock(wraps=export_service.to_csv)
+    monkeypatch.setattr(export_service, "to_csv", to_csv)
+    client = TestClient(app, headers=expense_auth_header)
+    payload = {**_expense_form_payload(), "expense_amount": "80.00", "receipt_total": "80.00"}
+
+    submission = client.post("/portal/expenses/review", data=payload, follow_redirects=False)
+
+    assert submission.status_code == 303, re.findall(r"<li>(.*?)</li>", submission.text)
+    assert to_csv.call_args_list
+    for call in to_csv.call_args_list:
+        (report,) = call.args[0]
+        assert report.approval_status == expected_status
+        assert report.approval_decisions[0].rule_name == expected_rule
+
+    detail = client.get(submission.headers["location"])
+
+    assert detail.status_code == 200
+    assert expected_rule in detail.text
+    assert re.search(rf'class="badge[^\"]*">\s*{expected_status.value}\s*</span>', detail.text)
+    assert ("Policy warning: manager or accounting review is required" in detail.text) == override
+
+
 def test_expense_portal_invalid_amount_returns_validation_error(
     expense_auth_header,
 ) -> None:
@@ -1655,6 +1710,33 @@ def test_expense_portal_invalid_amount_returns_validation_error(
 
     assert response.status_code == 400
     assert "One or more currency amounts are not valid decimal values." in response.text
+
+
+@pytest.mark.parametrize("method", ["post", "get"])
+def test_expense_portal_malformed_approval_rules_returns_validation_error(
+    monkeypatch, expense_auth_header, method
+) -> None:
+    monkeypatch.delenv("APPROVAL_RULES", raising=False)
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=expense_auth_header)
+    payload = _expense_form_payload()
+
+    if method == "get":
+        submission = client.post("/portal/expenses/review", data=payload, follow_redirects=False)
+        assert submission.status_code == 303
+        monkeypatch.setenv("APPROVAL_RULES", "rules: [")
+        response = client.get(submission.headers["location"])
+        assert response.status_code == 200
+    else:
+        monkeypatch.setenv("APPROVAL_RULES", "rules: [")
+        response = client.post("/portal/expenses/review", data=payload)
+        assert response.status_code == 400
+
+    assert (
+        "Approval rules configuration is not valid YAML; expense policy review cannot be completed."
+        in response.text
+    )
 
 
 def test_expense_portal_reports_export_limit_without_calling_valid_decimal_invalid(

@@ -5,6 +5,9 @@ from __future__ import annotations
 import os
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
+
+import pytest
 
 from travel_plan_permission.approval import ApprovalEngine
 from travel_plan_permission.models import (
@@ -47,6 +50,63 @@ rules:
     decision = engine.evaluate_expense(expense)
     assert decision.status == ApprovalStatus.AUTO_APPROVED
     os.environ.pop("APPROVAL_RULES", None)
+
+
+@pytest.mark.parametrize("source", ["override", "file", "package"])
+def test_approval_rules_runtime_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str
+) -> None:
+    monkeypatch.delenv("APPROVAL_RULES", raising=False)
+    if source == "override":
+        monkeypatch.setenv(
+            "APPROVAL_RULES",
+            """
+rules:
+  - name: lodging_manager_review
+    category: lodging
+    threshold: 50
+    action: require_approval
+    approver: manager
+""",
+        )
+    elif source == "file":
+        rules_path = tmp_path / "approval_rules.yaml"
+        rules_path.write_text(
+            """
+rules:
+  - name: lodging_accounting_review
+    category: lodging
+    threshold: 50
+    action: require_approval
+    approver: accounting
+""",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            "travel_plan_permission.approval._default_rules_path", lambda: rules_path
+        )
+    else:
+        monkeypatch.setattr("travel_plan_permission.approval._default_rules_path", lambda: None)
+
+    expense = ExpenseItem(
+        category=ExpenseCategory.LODGING,
+        description="Conference hotel folio",
+        amount=Decimal("80.00"),
+        expense_date=date(2025, 10, 9),
+    )
+    decision = ApprovalEngine.from_runtime_config().evaluate_expense(expense)
+
+    if source == "override":
+        assert decision.status == ApprovalStatus.FLAGGED
+        assert decision.rule_name == "lodging_manager_review"
+        assert decision.approver == "manager"
+    elif source == "file":
+        assert decision.status == ApprovalStatus.FLAGGED
+        assert decision.rule_name == "lodging_accounting_review"
+        assert decision.approver == "accounting"
+    else:
+        assert decision.status == ApprovalStatus.AUTO_APPROVED
+        assert decision.rule_name == "default_under_100"
 
 
 def test_auto_approve_under_threshold() -> None:
