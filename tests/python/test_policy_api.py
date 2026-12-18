@@ -1276,22 +1276,37 @@ def test_get_evaluation_result_returns_non_compliant_contract(
     )
 
 
-def test_get_evaluation_result_applies_soft_policy_penalty(
-    trip_plan: TripPlan, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("severity", "blocking", "vetoes", "score", "category"),
+    [
+        pytest.param("error", True, True, 0, "hard_block", id="blocking-error"),
+        pytest.param("error", False, False, 100, None, id="non-blocking-error"),
+        pytest.param("warning", True, False, 90, "soft_penalty", id="warning-with-blocking-flag"),
+        pytest.param("warning", False, False, 90, "soft_penalty", id="non-blocking-warning"),
+        pytest.param("info", True, False, 100, None, id="info-with-blocking-flag"),
+    ],
+)
+def test_get_evaluation_result_uses_effective_blocking_for_eligibility_and_scoring(
+    trip_plan: TripPlan,
+    monkeypatch: pytest.MonkeyPatch,
+    severity: policy_api_module.PolicyIssueSeverity,
+    blocking: bool,
+    vetoes: bool,
+    score: int,
+    category: str | None,
 ) -> None:
+    issue = PolicyIssue(
+        code="advance_booking",
+        message="Booked inside the preferred advance window.",
+        severity=severity,
+        context={"rule_id": "advance_booking", "blocking": blocking},
+    )
     monkeypatch.setattr(
         policy_api_module,
         "check_trip_plan",
         lambda _plan: PolicyCheckResult(
-            status="pass",
-            issues=[
-                PolicyIssue(
-                    code="advance_booking",
-                    message="Booked inside the preferred advance window.",
-                    severity="warning",
-                    context={"rule_id": "advance_booking", "severity": "advisory"},
-                )
-            ],
+            status="fail" if vetoes else "pass",
+            issues=[issue],
             policy_version="v1",
         ),
     )
@@ -1300,24 +1315,28 @@ def test_get_evaluation_result_applies_soft_policy_penalty(
         PlannerProposalSubmissionRequest(
             trip_id=trip_plan.trip_id,
             proposal_id="proposal-123",
-            proposal_version="proposal-v8-soft",
+            proposal_version="proposal-v8-validation",
         ),
     )
     request = PlannerProposalEvaluationRequest(
         trip_id=trip_plan.trip_id,
         proposal_id="proposal-123",
-        proposal_version="proposal-v8-soft",
+        proposal_version="proposal-v8-validation",
         execution_id=str(submit_response.result_payload["execution_id"]),
         requested_at=datetime(2026, 4, 11, 13, 6, tzinfo=UTC),
     )
 
     result = get_evaluation_result(trip_plan, request)
 
-    assert result.outcome == "compliant"
-    assert result.score_explanation.hard_blocked is False
-    assert result.score_explanation.final_preference_score == 90
-    assert result.score_explanation.effects[0].category == "soft_penalty"
-    assert result.score_explanation.effects[0].score_delta == -10
+    assert submit_response.submission_status == ("failed" if vetoes else "pending")
+    assert result.outcome == ("non_compliant" if vetoes else "compliant")
+    assert result.policy_result.issues == [issue]
+    assert [item.code for item in result.blocking_issues] == ([issue.code] if vetoes else [])
+    assert result.score_explanation.hard_blocked is vetoes
+    assert result.score_explanation.final_preference_score == score
+    assert [effect.category for effect in result.score_explanation.effects] == (
+        [category] if category is not None else []
+    )
 
 
 def test_get_evaluation_result_omits_preference_tradeoffs_when_hard_blocked(

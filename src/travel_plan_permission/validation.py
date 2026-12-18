@@ -39,6 +39,12 @@ class ValidationSeverity(StrEnum):
     INFO = "info"
 
 
+def is_blocking_violation(severity: str, *, blocking: bool) -> bool:
+    """Return whether a violation vetoes proposal submission."""
+
+    return blocking and severity == ValidationSeverity.ERROR
+
+
 class ValidationResult(BaseModel):
     """Outcome of running a validation rule."""
 
@@ -55,7 +61,7 @@ class ValidationResult(BaseModel):
     def is_blocking(self) -> bool:
         """Return True when the result should block submission."""
 
-        return self.blocking and self.severity == ValidationSeverity.ERROR
+        return is_blocking_violation(self.severity, blocking=self.blocking)
 
 
 class ValidationRule(BaseModel):

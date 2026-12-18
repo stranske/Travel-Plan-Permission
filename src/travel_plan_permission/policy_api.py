@@ -986,7 +986,7 @@ def _blocking_issues(policy_result: PolicyCheckResult) -> list[PlannerBlockingIs
             ),
         )
         for issue in policy_result.issues
-        if issue.severity == "error"
+        if issue.is_blocking
     ]
 
 
@@ -1047,7 +1047,7 @@ def _score_explanation(
     effects: list[PlannerPolicyScoreEffect] = []
 
     for issue in policy_result.issues:
-        if issue.severity == "error":
+        if issue.is_blocking:
             effects.append(
                 PlannerPolicyScoreEffect(
                     code=issue.code,
@@ -1193,14 +1193,12 @@ def _reoptimization_guidance(
 def _evaluation_outcome(
     *,
     plan: TripPlan,
-    policy_result: PolicyCheckResult,
+    blocking_issues: Sequence[PlannerBlockingIssue],
     exception_requirements: Sequence[PlannerExceptionRequirement],
 ) -> PlannerEvaluationOutcome:
     if exception_requirements:
         return "exception_required"
-    if plan.status == TripStatus.REJECTED or any(
-        issue.severity == "error" for issue in policy_result.issues
-    ):
+    if plan.status == TripStatus.REJECTED or blocking_issues:
         return "non_compliant"
     return "compliant"
 
@@ -1333,13 +1331,8 @@ def submit_proposal(
         proposal_version=request.proposal_version,
         provided=request.correlation_id,
     )
-    policy_result = check_trip_plan(plan)
-    blocking_codes = [
-        issue.code
-        for issue in policy_result.issues
-        if issue.severity == "error" and (issue.context or {}).get("blocking") is not False
-    ]
-    if policy_result.status == "fail" and plan.status not in {
+    codes = blocking_codes(check_trip_plan(plan))
+    if codes and plan.status not in {
         TripStatus.REJECTED,
         TripStatus.APPROVED,
         TripStatus.COMPLETED,
@@ -1369,14 +1362,14 @@ def submit_proposal(
                     ),
                     queue_state="blocked_by_policy",
                 ),
-                "blocking_codes": blocking_codes,
+                "blocking_codes": codes,
             },
             error=PlannerErrorRecord(
                 code="proposal_blocked_by_policy",
                 message="The proposal has blocking policy violations and cannot be submitted.",
                 category="policy",
                 retryable=False,
-                details={"blocking_codes": blocking_codes},
+                details={"blocking_codes": codes},
             ),
             received_at=submitted_at,
             status_endpoint=_proposal_status_endpoint(
@@ -1505,7 +1498,7 @@ def get_evaluation_result(
         correlation_id=correlation_id,
         outcome=_evaluation_outcome(
             plan=plan,
-            policy_result=policy_result,
+            blocking_issues=blocking_issues,
             exception_requirements=exception_requirements,
         ),
         result_endpoint=_result_endpoint(execution_id=request.execution_id),
@@ -1546,10 +1539,7 @@ def check_trip_plan(plan: TripPlan) -> PolicyCheckResult:
         *[_issue_from_result(result) for result in policy_results if not result.passed],
         *[_issue_from_validation_result(result) for result in validation_results],
     ]
-    has_blocking = any(
-        not result.passed and result.severity == Severity.BLOCKING for result in policy_results
-    ) or any(result.is_blocking for result in validation_results)
-    status: PolicyCheckStatus = "fail" if has_blocking else "pass"
+    status: PolicyCheckStatus = "fail" if any(issue.is_blocking for issue in issues) else "pass"
     return PolicyCheckResult(
         status=status,
         issues=issues,
