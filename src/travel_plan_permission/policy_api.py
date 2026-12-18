@@ -831,18 +831,8 @@ def _proposal_response_for_plan(
     )
     if organization_id is not None:
         base_payload["organization_id"] = organization_id
-    status_payload = (
-        _proposal_status_payload(
-            plan=plan,
-            proposal_id=proposal_id,
-            proposal_version=proposal_version,
-            execution_id=execution_id,
-        )
-        if operation == "poll_execution_status"
-        else None
-    )
-
     if not service_available:
+        base_payload.pop("result_endpoint")
         return PlannerProposalOperationResponse(
             operation=operation,
             submission_status="unavailable",
@@ -868,9 +858,18 @@ def _proposal_response_for_plan(
             ),
             received_at=event_time,
             status_endpoint=status_endpoint,
-            proposal_status=status_payload,
         )
 
+    status_payload = (
+        _proposal_status_payload(
+            plan=plan,
+            proposal_id=proposal_id,
+            proposal_version=proposal_version,
+            execution_id=execution_id,
+        )
+        if operation == "poll_execution_status"
+        else None
+    )
     if plan.status == TripStatus.REJECTED:
         return PlannerProposalOperationResponse(
             operation=operation,
