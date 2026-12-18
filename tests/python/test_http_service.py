@@ -20,6 +20,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import jwt
@@ -44,7 +45,12 @@ from travel_plan_permission.http_service import (
     create_app,
     main,
 )
-from travel_plan_permission.models import ExceptionApprovalLevel, ExceptionStatus, TripPlan
+from travel_plan_permission.models import (
+    ApprovalStatus,
+    ExceptionApprovalLevel,
+    ExceptionStatus,
+    TripPlan,
+)
 from travel_plan_permission.persistence import SQLitePortalStateStore
 from travel_plan_permission.planner_auth import mint_bootstrap_token
 from travel_plan_permission.policy_api import (
@@ -1596,7 +1602,9 @@ def test_expense_portal_honors_approval_rules_override_on_post_and_detail_get(
 ) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store)
-    client = TestClient(create_app(store), headers=expense_auth_header)
+    app = create_app(store)
+    client = TestClient(app, headers=expense_auth_header)
+    export_service = app.state.expense_export_service
     payload = _expense_form_payload()
     payload["expense_amount"] = "50.00"
     payload["receipt_total"] = "50.00"
@@ -1612,27 +1620,24 @@ def test_expense_portal_honors_approval_rules_override_on_post_and_detail_get(
         ),
     )
 
-    post_response = client.post(
-        "/portal/expenses/review",
-        data=payload,
-        follow_redirects=True,
-    )
+    # Capture the reports exported by the POST before the detail GET can run.
+    with patch.object(export_service, "to_csv", wraps=export_service.to_csv) as to_csv:
+        post_response = client.post(
+            "/portal/expenses/review",
+            data=payload,
+            follow_redirects=False,
+        )
 
-    assert post_response.status_code == 200
-    assert (
-        "Policy warning: manager or accounting review is required before reimbursement."
-        in post_response.text
-    )
-    assert "flagged" in post_response.text
-    assert "override_manager_review" in post_response.text
-    assert "auto_approved" not in post_response.text
-    assert "default_under_100" not in post_response.text
+    assert post_response.status_code == 303
+    assert to_csv.call_count == 2  # Preview and saved draft.
+    for call in to_csv.call_args_list:
+        (report,) = call.args[0]
+        assert report.approval_status == ApprovalStatus.FLAGGED
+        (decision,) = report.approval_decisions
+        assert decision.rule_name == "override_manager_review"
+        assert decision.approver == "manager"
 
-    match = re.search(r"/portal/expenses/([^/]+)/artifacts/expense-csv", post_response.text)
-    assert match is not None
-    draft_id = match.group(1)
-
-    detail_response = client.get(f"/portal/expenses/{draft_id}")
+    detail_response = client.get(post_response.headers["location"])
 
     assert detail_response.status_code == 200
     assert (
