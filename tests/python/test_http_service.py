@@ -2406,6 +2406,7 @@ def test_portal_submit_rejects_blocking_policy_verdict(monkeypatch) -> None:
             [("soft_penalty", False), ("soft_penalty", False)],
             id="non-blocking-warning",
         ),
+        pytest.param(("info", True), ("info", True), [], [], id="info-with-blocking-flag"),
         pytest.param(
             ("error", False), ("warning", True), [], [("soft_penalty", False)], id="mixed-severity"
         ),
@@ -2461,6 +2462,13 @@ def test_portal_and_planner_validation_blocking_parity(
     assert plan is not None
     portal_review_response = _get_portal_review(client, draft_id)
     assert portal_review_response.status_code == 200
+    assert ("Submit request" in portal_review_response.text) is (not vetoes)
+    portal_artifact = client.get(
+        f"/portal/review/{draft_id}/artifacts/itinerary", headers=AUTH_HEADER
+    )
+    assert portal_artifact.status_code == (403 if vetoes else 200)
+    if vetoes:
+        assert portal_artifact.json()["detail"]["blocking_codes"] == blocking_codes
 
     portal_submit = client.post(f"/portal/review/{draft_id}/submit", headers=AUTH_HEADER)
     planner_submit = client.post(
