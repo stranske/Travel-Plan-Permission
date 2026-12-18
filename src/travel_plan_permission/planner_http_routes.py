@@ -218,6 +218,7 @@ def register_planner_api_routes(
         proposal_id: str | None = Query(default=None),
         authorization: str | None = Header(default=None),
     ) -> PlannerProposalEvaluationResult:
+        """Return the shared policy evaluation, including non-blocking diagnostics."""
         auth_context = _authorize_request(
             authorization,
             required_permission=Permission.VIEW,

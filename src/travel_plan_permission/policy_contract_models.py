@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from .models import ApprovalEvent, ExceptionRequest, ExpenseCategory, TripStatus
-from .validation import ValidationResult
+from .validation import ValidationResult, is_blocking_violation
 
 PolicyIssueSeverity = Literal["info", "warning", "error"]
 PolicyCheckStatus = Literal["pass", "fail"]
@@ -53,6 +53,14 @@ class PolicyIssue(BaseModel):
     context: dict[str, PolicyIssueContextValue] = Field(
         default_factory=dict, description="Additional rule context"
     )
+
+    @property
+    def is_blocking(self) -> bool:
+        """Use the validation predicate, defaulting legacy error issues to blocking."""
+
+        return is_blocking_violation(
+            self.severity, blocking=(self.context or {}).get("blocking") is not False
+        )
 
 
 class PolicyCheckResult(BaseModel):
