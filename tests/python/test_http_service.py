@@ -2382,16 +2382,20 @@ def test_portal_submit_rejects_blocking_policy_verdict(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("severity", "blocking", "vetoes"),
+    ("severity", "blocking", "vetoes", "score_category"),
     [
-        pytest.param("error", True, True, id="blocking-error"),
-        pytest.param("error", False, False, id="non-blocking-error"),
-        pytest.param("warning", True, False, id="warning-with-blocking-flag"),
-        pytest.param("warning", False, False, id="non-blocking-warning"),
+        pytest.param("error", True, True, "hard_block", id="blocking-error"),
+        pytest.param("error", False, False, None, id="non-blocking-error"),
+        pytest.param("warning", True, False, "soft_penalty", id="warning-with-blocking-flag"),
+        pytest.param("warning", False, False, "soft_penalty", id="non-blocking-warning"),
     ],
 )
 def test_portal_and_planner_validation_blocking_parity(
-    monkeypatch: pytest.MonkeyPatch, severity: str, blocking: bool, vetoes: bool
+    monkeypatch: pytest.MonkeyPatch,
+    severity: str,
+    blocking: bool,
+    vetoes: bool,
+    score_category: str | None,
 ) -> None:
     _set_runtime_env(monkeypatch)
     monkeypatch.setenv(
@@ -2464,8 +2468,10 @@ def test_portal_and_planner_validation_blocking_parity(
         assert portal_submit.json()["detail"]["blocking_codes"] == codes
     assert (store.lookup_manager_review_for_draft(draft_id) is None) is vetoes
     assert result["outcome"] == ("non_compliant" if vetoes else "compliant")
-    assert result["score_explanation"]["hard_blocked"] is vetoes
-    assert (result["score_explanation"]["final_preference_score"] == 0) is vetoes
+    assert result["policy_result"]["status"] == ("fail" if vetoes else "pass")
+    score = result["score_explanation"]
+    assert score["hard_blocked"] is vetoes
+    assert (score["final_preference_score"] == 0) is vetoes
 
     issues = [
         issue for issue in result["policy_result"]["issues"] if issue["code"] == "PARITY-BUDGET"
@@ -2475,6 +2481,11 @@ def test_portal_and_planner_validation_blocking_parity(
         f"Planned airfare spend {plan.expense_breakdown['airfare']} exceeds limit 1",
     ]
     assert [issue["message"] for issue in issues] == messages
+    assert [
+        (effect["category"], effect["blocking"])
+        for effect in score["effects"]
+        if effect["code"] == "PARITY-BUDGET"
+    ] == ([(score_category, vetoes)] * len(messages) if score_category is not None else [])
     for issue in issues:
         assert issue["severity"] == severity
         assert issue["context"]["blocking"] is blocking
