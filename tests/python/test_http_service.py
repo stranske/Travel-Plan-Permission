@@ -2382,31 +2382,59 @@ def test_portal_submit_rejects_blocking_policy_verdict(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("severity", "blocking", "vetoes", "score_category"),
+    ("trip_rule", "airfare_rule", "vetoes", "score_categories"),
     [
-        pytest.param("error", True, True, "hard_block", id="blocking-error"),
-        pytest.param("error", False, False, None, id="non-blocking-error"),
-        pytest.param("warning", True, False, "soft_penalty", id="warning-with-blocking-flag"),
-        pytest.param("warning", False, False, "soft_penalty", id="non-blocking-warning"),
+        pytest.param(
+            ("error", True),
+            ("error", True),
+            True,
+            ["hard_block", "hard_block"],
+            id="blocking-error",
+        ),
+        pytest.param(("error", False), ("error", False), False, [], id="non-blocking-error"),
+        pytest.param(
+            ("warning", True),
+            ("warning", True),
+            False,
+            ["soft_penalty", "soft_penalty"],
+            id="warning-with-blocking-flag",
+        ),
+        pytest.param(
+            ("warning", False),
+            ("warning", False),
+            False,
+            ["soft_penalty", "soft_penalty"],
+            id="non-blocking-warning",
+        ),
+        pytest.param(
+            ("error", False), ("warning", True), False, ["soft_penalty"], id="mixed-severity"
+        ),
     ],
 )
 def test_portal_and_planner_validation_blocking_parity(
     monkeypatch: pytest.MonkeyPatch,
-    severity: str,
-    blocking: bool,
+    trip_rule: tuple[str, bool],
+    airfare_rule: tuple[str, bool],
     vetoes: bool,
-    score_category: str | None,
+    score_categories: list[str],
 ) -> None:
     _set_runtime_env(monkeypatch)
+    trip_severity, trip_blocking = trip_rule
+    airfare_severity, airfare_blocking = airfare_rule
     monkeypatch.setenv(
         "POLICY_CONFIG",
         "rules:\n"
         "  - type: budget_limit\n"
-        "    name: parity_budget\n"
+        "    name: parity_trip_budget\n"
         "    code: PARITY-BUDGET\n"
-        f"    severity: {severity}\n"
-        f"    blocking: {str(blocking).lower()}\n"
+        f"    severity: {trip_severity}\n"
+        f"    blocking: {str(trip_blocking).lower()}\n"
         "    trip_limit: 1\n"
+        "  - type: budget_limit\n"
+        "    name: parity_airfare_budget\n"
+        "    code: PARITY-BUDGET\n"
+        f"    severity: {airfare_severity}\n"
+        f"    blocking: {str(airfare_blocking).lower()}\n"
         "    category_limits: {airfare: 1}\n",
     )
     store = PlannerProposalStore()
@@ -2461,6 +2489,7 @@ def test_portal_and_planner_validation_blocking_parity(
         == ("failed" if vetoes else "pending")
     )
     codes = ["PARITY-BUDGET", "PARITY-BUDGET"] if vetoes else []
+    assert review.policy_blocking_codes == codes
     assert submission["result_payload"].get("blocking_codes", []) == codes
     assert status["result_payload"].get("blocking_codes", []) == codes
     assert [issue["code"] for issue in result["blocking_issues"]] == codes
@@ -2481,12 +2510,16 @@ def test_portal_and_planner_validation_blocking_parity(
         f"Planned airfare spend {plan.expense_breakdown['airfare']} exceeds limit 1",
     ]
     assert [issue["message"] for issue in issues] == messages
+    assert [issue["context"]["rule_name"] for issue in issues] == [
+        "parity_trip_budget",
+        "parity_airfare_budget",
+    ]
     assert [
         (effect["category"], effect["blocking"])
         for effect in score["effects"]
         if effect["code"] == "PARITY-BUDGET"
-    ] == ([(score_category, vetoes)] * len(messages) if score_category is not None else [])
-    for issue in issues:
+    ] == [(category, vetoes) for category in score_categories]
+    for issue, (severity, blocking) in zip(issues, (trip_rule, airfare_rule), strict=True):
         assert issue["severity"] == severity
         assert issue["context"]["blocking"] is blocking
         assert issue["message"] in portal_review_response.text
