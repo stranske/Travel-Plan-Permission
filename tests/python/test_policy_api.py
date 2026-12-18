@@ -1326,13 +1326,29 @@ def test_get_evaluation_result_returns_non_compliant_contract(
 
 
 @pytest.mark.parametrize(
-    ("severity", "blocking", "vetoes", "score", "category"),
+    ("severity", "blocking", "vetoes", "score", "categories"),
     [
-        pytest.param("error", True, True, 0, "hard_block", id="blocking-error"),
-        pytest.param("error", False, False, 100, None, id="non-blocking-error"),
-        pytest.param("warning", True, False, 90, "soft_penalty", id="warning-with-blocking-flag"),
-        pytest.param("warning", False, False, 90, "soft_penalty", id="non-blocking-warning"),
-        pytest.param("info", True, False, 100, None, id="info-with-blocking-flag"),
+        pytest.param("error", True, True, 0, ["hard_block"], id="blocking-error"),
+        pytest.param("error", False, False, 95, ["preference_tradeoff"], id="non-blocking-error"),
+        pytest.param(
+            "warning",
+            True,
+            False,
+            85,
+            ["soft_penalty", "preference_tradeoff"],
+            id="warning-with-blocking-flag",
+        ),
+        pytest.param(
+            "warning",
+            False,
+            False,
+            85,
+            ["soft_penalty", "preference_tradeoff"],
+            id="non-blocking-warning",
+        ),
+        pytest.param(
+            "info", True, False, 95, ["preference_tradeoff"], id="info-with-blocking-flag"
+        ),
     ],
 )
 def test_get_evaluation_result_uses_effective_blocking_for_eligibility_and_scoring(
@@ -1342,7 +1358,7 @@ def test_get_evaluation_result_uses_effective_blocking_for_eligibility_and_scori
     blocking: bool,
     vetoes: bool,
     score: int,
-    category: str | None,
+    categories: list[str],
 ) -> None:
     issue = PolicyIssue(
         code="advance_booking",
@@ -1359,19 +1375,22 @@ def test_get_evaluation_result_uses_effective_blocking_for_eligibility_and_scori
             policy_version="v1",
         ),
     )
+    plan = trip_plan.model_copy(
+        update={"selected_fare": Decimal("325.00"), "lowest_fare": Decimal("300.00")}
+    )
     submit_response = submit_proposal(
-        trip_plan,
+        plan,
         PlannerProposalSubmissionRequest(
-            trip_id=trip_plan.trip_id,
+            trip_id=plan.trip_id,
             proposal_id="proposal-123",
             proposal_version="proposal-v8-validation",
         ),
     )
     execution_id = str(submit_response.result_payload["execution_id"])
     status_response = poll_execution_status(
-        trip_plan,
+        plan,
         PlannerProposalStatusRequest(
-            trip_id=trip_plan.trip_id,
+            trip_id=plan.trip_id,
             proposal_id="proposal-123",
             proposal_version="proposal-v8-validation",
             execution_id=execution_id,
@@ -1379,14 +1398,14 @@ def test_get_evaluation_result_uses_effective_blocking_for_eligibility_and_scori
         ),
     )
     request = PlannerProposalEvaluationRequest(
-        trip_id=trip_plan.trip_id,
+        trip_id=plan.trip_id,
         proposal_id="proposal-123",
         proposal_version="proposal-v8-validation",
         execution_id=execution_id,
         requested_at=datetime(2026, 4, 11, 13, 6, tzinfo=UTC),
     )
 
-    result = get_evaluation_result(trip_plan, request)
+    result = get_evaluation_result(plan, request)
 
     assert submit_response.submission_status == ("failed" if vetoes else "pending")
     assert status_response.submission_status == ("failed" if vetoes else "pending")
@@ -1398,9 +1417,7 @@ def test_get_evaluation_result_uses_effective_blocking_for_eligibility_and_scori
     assert [item.code for item in result.blocking_issues] == ([issue.code] if vetoes else [])
     assert result.score_explanation.hard_blocked is vetoes
     assert result.score_explanation.final_preference_score == score
-    assert [effect.category for effect in result.score_explanation.effects] == (
-        [category] if category is not None else []
-    )
+    assert [effect.category for effect in result.score_explanation.effects] == categories
 
 
 @pytest.mark.parametrize(
@@ -1430,13 +1447,25 @@ def test_policy_snapshot_and_check_trip_plan_use_effective_blocking(
         f"    blocking: {str(blocking).lower()}\n"
         "    trip_limit: 1\n",
     )
-    policy_result = check_trip_plan(trip_plan)
-    snapshot = get_policy_snapshot(trip_plan)
+    compliant_plan = trip_plan.model_copy(
+        update={
+            "selected_fare": Decimal("325.00"),
+            "lowest_fare": Decimal("300.00"),
+            "cabin_class": "economy",
+            "flight_duration_hours": 3.0,
+            "fare_evidence_attached": True,
+            "expenses": [],
+        }
+    )
+    policy_result = check_trip_plan(compliant_plan)
+    snapshot = get_policy_snapshot(compliant_plan)
 
     budget_issues = [issue for issue in policy_result.issues if issue.code == "BUD-EFFECTIVE"]
     budget_triggers = [
         trigger for trigger in snapshot.approval_triggers if trigger.code == "BUD-EFFECTIVE"
     ]
+    assert policy_result.status == ("fail" if vetoes else "pass")
+    assert snapshot.policy_status == ("fail" if vetoes else "pass")
     assert len(budget_issues) == 1
     assert len(budget_triggers) == 1
     assert budget_issues[0].severity == severity

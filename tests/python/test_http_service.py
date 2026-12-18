@@ -2630,12 +2630,16 @@ def test_portal_and_planner_validation_blocking_parity(
     assert [issue["code"] for issue in result["blocking_issues"]] == blocking_codes
     if vetoes:
         assert portal_submit.json()["detail"]["blocking_codes"] == blocking_codes
-    assert (store.lookup_manager_review_for_draft(draft_id) is None) is vetoes
+    manager_review = store.lookup_manager_review_for_draft(draft_id)
+    assert (manager_review is None) is vetoes
     assert result["outcome"] == ("non_compliant" if vetoes else "compliant")
     assert result["policy_result"]["status"] == ("fail" if vetoes else "pass")
     score = result["score_explanation"]
     assert score["hard_blocked"] is vetoes
     assert (score["final_preference_score"] == 0) is vetoes
+    assert any(effect["category"] == "preference_tradeoff" for effect in score["effects"]) is (
+        not vetoes
+    )
 
     issues = [
         issue for issue in result["policy_result"]["issues"] if issue["code"] == "PARITY-BUDGET"
@@ -2645,6 +2649,14 @@ def test_portal_and_planner_validation_blocking_parity(
         f"Planned airfare spend {plan.expense_breakdown['airfare']} exceeds limit 1",
     ]
     assert [issue["message"] for issue in issues] == messages
+    if manager_review is not None:
+        assert manager_review.policy_snapshot.policy_status == "pass"
+        assert manager_review.policy_result.status == "pass"
+        assert [
+            issue.message
+            for issue in manager_review.policy_result.issues
+            if issue.code == "PARITY-BUDGET"
+        ] == messages
     snapshot_triggers = [
         trigger for trigger in snapshot["approval_triggers"] if trigger["code"] == "PARITY-BUDGET"
     ]
@@ -2665,6 +2677,8 @@ def test_portal_and_planner_validation_blocking_parity(
         assert issue["severity"] == severity
         assert issue["context"]["blocking"] is blocking
         assert issue["message"] in portal_review_response.text
+        if not vetoes:
+            assert issue["message"] in portal_submit.text
 
 
 def test_portal_draft_submission_redirects_without_authorization_header(
