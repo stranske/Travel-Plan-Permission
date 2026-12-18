@@ -185,6 +185,7 @@ def test_approval_rules_runtime_config_uses_file_and_package_defaults_when_unset
         "",
         "   ",
         "rules: []",
+        "rules: 1",
         "- not-a-mapping",
         "rules: [unterminated",
         "rules:\n  - name: bad\n    threshold: -1\n    action: require_approval\n    approver: manager\n",
