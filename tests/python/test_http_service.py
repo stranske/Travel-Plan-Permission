@@ -1761,30 +1761,25 @@ def test_expense_portal_uses_default_approval_rules_when_override_absent(
     monkeypatch.delenv("APPROVAL_RULES", raising=False)
     store = PlannerProposalStore()
     _seed_manager_review(store)
-    client = TestClient(create_app(store), headers=expense_auth_header)
+    app = create_app(store)
+    client = TestClient(app, headers=expense_auth_header)
+    export_service = app.state.expense_export_service
     payload = _expense_form_payload()
     payload["expense_amount"] = "50.00"
     payload["receipt_total"] = "50.00"
 
-    post_response = client.post(
-        "/portal/expenses/review",
-        data=payload,
-        follow_redirects=True,
-    )
+    with patch.object(export_service, "to_csv", wraps=export_service.to_csv) as to_csv:
+        post_response = client.post("/portal/expenses/review", data=payload, follow_redirects=False)
 
-    assert post_response.status_code == 200
-    assert "auto_approved" in post_response.text
-    assert "default_under_100" in post_response.text
-    assert (
-        "Policy warning: manager or accounting review is required before reimbursement."
-        not in post_response.text
-    )
+    assert post_response.status_code == 303
+    assert to_csv.call_count == 2
+    for call in to_csv.call_args_list:
+        (report,) = call.args[0]
+        assert report.approval_status == ApprovalStatus.AUTO_APPROVED
+        (decision,) = report.approval_decisions
+        assert decision.rule_name == "default_under_100"
 
-    match = re.search(r"/portal/expenses/([^/]+)/artifacts/expense-csv", post_response.text)
-    assert match is not None
-    draft_id = match.group(1)
-
-    detail_response = client.get(f"/portal/expenses/{draft_id}")
+    detail_response = client.get(post_response.headers["location"])
 
     assert detail_response.status_code == 200
     assert "auto_approved" in detail_response.text
@@ -1813,6 +1808,18 @@ def test_expense_portal_invalid_approval_rules_override_fails_closed(
     assert "APPROVAL_RULES" in response.text
     assert "auto_approved" not in response.text
     assert not store.expense_drafts_by_id
+
+    monkeypatch.delenv("APPROVAL_RULES")
+    saved_response = client.post("/portal/expenses/review", data=payload, follow_redirects=False)
+    assert saved_response.status_code == 303
+
+    monkeypatch.setenv("APPROVAL_RULES", "")
+    detail_response = client.get(saved_response.headers["location"])
+
+    assert detail_response.status_code == 200
+    assert "APPROVAL_RULES" in detail_response.text
+    assert "auto_approved" not in detail_response.text
+    assert "/artifacts/expense-csv" not in detail_response.text
 
 
 def test_expense_portal_caches_artifacts_with_persisted_draft_id(

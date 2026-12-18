@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -158,10 +159,21 @@ rules:
 
 def test_approval_rules_runtime_config_uses_file_and_package_defaults_when_unset(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """When APPROVAL_RULES is absent, runtime config keeps file and package defaults."""
 
     monkeypatch.delenv("APPROVAL_RULES", raising=False)
+    rules_path = tmp_path / "approval_rules.yaml"
+    rules_path.write_text(
+        "rules:\n"
+        "  - name: file_manager_review\n"
+        "    threshold: 25\n"
+        "    action: require_approval\n"
+        "    approver: manager\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("travel_plan_permission.approval._default_rules_path", lambda: rules_path)
     expense = ExpenseItem(
         category=ExpenseCategory.LODGING,
         description="Airport hotel shuttle",
@@ -170,8 +182,8 @@ def test_approval_rules_runtime_config_uses_file_and_package_defaults_when_unset
     )
 
     file_decision = ApprovalEngine.from_runtime_config().evaluate_expense(expense)
-    assert file_decision.status == ApprovalStatus.AUTO_APPROVED
-    assert file_decision.rule_name == "default_under_100"
+    assert file_decision.status == ApprovalStatus.FLAGGED
+    assert file_decision.rule_name == "file_manager_review"
 
     monkeypatch.setattr("travel_plan_permission.approval._default_rules_path", lambda: None)
     package_decision = ApprovalEngine.from_runtime_config().evaluate_expense(expense)
