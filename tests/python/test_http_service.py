@@ -2382,32 +2382,39 @@ def test_portal_submit_rejects_blocking_policy_verdict(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("trip_rule", "airfare_rule", "vetoes", "score_categories"),
+    ("trip_rule", "airfare_rule", "blocking_codes", "score_effects"),
     [
         pytest.param(
             ("error", True),
             ("error", True),
-            True,
-            ["hard_block", "hard_block"],
+            ["PARITY-BUDGET", "PARITY-BUDGET"],
+            [("hard_block", True), ("hard_block", True)],
             id="blocking-error",
         ),
-        pytest.param(("error", False), ("error", False), False, [], id="non-blocking-error"),
+        pytest.param(("error", False), ("error", False), [], [], id="non-blocking-error"),
         pytest.param(
             ("warning", True),
             ("warning", True),
-            False,
-            ["soft_penalty", "soft_penalty"],
+            [],
+            [("soft_penalty", False), ("soft_penalty", False)],
             id="warning-with-blocking-flag",
         ),
         pytest.param(
             ("warning", False),
             ("warning", False),
-            False,
-            ["soft_penalty", "soft_penalty"],
+            [],
+            [("soft_penalty", False), ("soft_penalty", False)],
             id="non-blocking-warning",
         ),
         pytest.param(
-            ("error", False), ("warning", True), False, ["soft_penalty"], id="mixed-severity"
+            ("error", False), ("warning", True), [], [("soft_penalty", False)], id="mixed-severity"
+        ),
+        pytest.param(
+            ("error", True),
+            ("warning", True),
+            ["PARITY-BUDGET"],
+            [("hard_block", True), ("soft_penalty", False)],
+            id="one-effective-blocker",
         ),
     ],
 )
@@ -2415,9 +2422,10 @@ def test_portal_and_planner_validation_blocking_parity(
     monkeypatch: pytest.MonkeyPatch,
     trip_rule: tuple[str, bool],
     airfare_rule: tuple[str, bool],
-    vetoes: bool,
-    score_categories: list[str],
+    blocking_codes: list[str],
+    score_effects: list[tuple[str, bool]],
 ) -> None:
+    vetoes = bool(blocking_codes)
     _set_runtime_env(monkeypatch)
     trip_severity, trip_blocking = trip_rule
     airfare_severity, airfare_blocking = airfare_rule
@@ -2488,13 +2496,12 @@ def test_portal_and_planner_validation_blocking_parity(
         == status["submission_status"]
         == ("failed" if vetoes else "pending")
     )
-    codes = ["PARITY-BUDGET", "PARITY-BUDGET"] if vetoes else []
-    assert review.policy_blocking_codes == codes
-    assert submission["result_payload"].get("blocking_codes", []) == codes
-    assert status["result_payload"].get("blocking_codes", []) == codes
-    assert [issue["code"] for issue in result["blocking_issues"]] == codes
+    assert review.policy_blocking_codes == blocking_codes
+    assert submission["result_payload"].get("blocking_codes", []) == blocking_codes
+    assert status["result_payload"].get("blocking_codes", []) == blocking_codes
+    assert [issue["code"] for issue in result["blocking_issues"]] == blocking_codes
     if vetoes:
-        assert portal_submit.json()["detail"]["blocking_codes"] == codes
+        assert portal_submit.json()["detail"]["blocking_codes"] == blocking_codes
     assert (store.lookup_manager_review_for_draft(draft_id) is None) is vetoes
     assert result["outcome"] == ("non_compliant" if vetoes else "compliant")
     assert result["policy_result"]["status"] == ("fail" if vetoes else "pass")
@@ -2518,7 +2525,7 @@ def test_portal_and_planner_validation_blocking_parity(
         (effect["category"], effect["blocking"])
         for effect in score["effects"]
         if effect["code"] == "PARITY-BUDGET"
-    ] == [(category, vetoes) for category in score_categories]
+    ] == score_effects
     for issue, (severity, blocking) in zip(issues, (trip_rule, airfare_rule), strict=True):
         assert issue["severity"] == severity
         assert issue["context"]["blocking"] is blocking
