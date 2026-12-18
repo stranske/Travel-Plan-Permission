@@ -575,13 +575,19 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         execution_id = response.result_payload.get("execution_id")
         if not isinstance(execution_id, str):
             raise ValueError("Planner proposal response missing required string execution_id")
+        unavailable = response.submission_status == "unavailable"
+        prior_execution_id = execution_id
         prior_submission = self.proposals_by_execution_id.get(execution_id)
         if prior_submission is None and not portal_resubmission:
-            replay = self.replay_legacy_submission(execution_id, trip_plan, request, auth_context)
-            if replay is not None:
-                return replay
+            legacy = self.lookup_legacy_submission_for_retry(
+                execution_id, trip_plan, request, auth_context
+            )
+            if legacy is not None:
+                prior_execution_id, prior_submission = legacy
+                if prior_submission.response.submission_status != "unavailable":
+                    return prior_submission.response.model_copy(deep=True)
         if self.preserve_bound_submission(
-            execution_id,
+            prior_execution_id,
             trip_plan,
             request,
             portal_resubmission=portal_resubmission,
@@ -591,63 +597,51 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 prior_submission, trip_plan=trip_plan, request=request
             )
             return replayed if replayed is not None else response.model_copy(deep=True)
-        prior_plan = self.plans_by_trip_id.get(trip_plan.trip_id)
         if prior_submission is not None:
             assert_matching_proposal_execution_identity(
                 execution_id,
                 stored=prior_submission.request,
                 incoming=request,
             )
+        if (
+            prior_submission is not None
+            and prior_submission.response.submission_status != "unavailable"
+        ):
             replayed = self._replay_or_bind_submission(
                 execution_id, prior_submission, trip_plan, request, portal_binding
             )
             if replayed is not None:
                 return replayed
+            if unavailable:
+                raise HTTPException(status_code=409, detail="Stored proposal submission conflict.")
+        prior_plan = self.plans_by_trip_id.get(trip_plan.trip_id)
         prior_pending_count = len(self.pending_audit_events)
-        self.plans_by_trip_id[trip_plan.trip_id] = trip_plan.model_copy(deep=True)
+        if not unavailable:
+            self.plans_by_trip_id[trip_plan.trip_id] = trip_plan.model_copy(deep=True)
+        if prior_execution_id != execution_id:
+            del self.proposals_by_execution_id[prior_execution_id]
         self.proposals_by_execution_id[execution_id] = StoredProposal(
             trip_plan=trip_plan.model_copy(deep=True),
             request=request.model_copy(deep=True),
             response=response.model_copy(deep=True),
             portal_binding=portal_binding,
         )
-        submission_events = (
-            audit.AuditEvent(
-                audit.EVENT_PROPOSAL_CREATED,
-                actor_subject="planner-service",
-                outcome=audit.OUTCOME_SUCCESS,
-                target_kind="proposal",
-                target_id=request.proposal_id,
-                metadata={
-                    "trip_id": trip_plan.trip_id,
-                    "execution_id": execution_id,
-                },
-            ),
-            audit.AuditEvent(
-                audit.EVENT_PROPOSAL_STATUS_CHANGE,
-                actor_subject="planner-service",
-                outcome="submitted",
-                target_kind="proposal",
-                target_id=request.proposal_id,
-                metadata={
-                    "trip_id": trip_plan.trip_id,
-                    "execution_id": execution_id,
-                    "from_status": None,
-                    "to_status": "submitted",
-                },
-            ),
+        submission_events = audit.proposal_submission_events(
+            proposal_id=request.proposal_id,
+            trip_id=trip_plan.trip_id,
+            execution_id=execution_id,
+            unavailable=unavailable,
         )
         try:
             self._persist_state_with_audit(*submission_events)
         except Exception:
             if prior_plan is None:
-                del self.plans_by_trip_id[trip_plan.trip_id]
+                self.plans_by_trip_id.pop(trip_plan.trip_id, None)
             else:
                 self.plans_by_trip_id[trip_plan.trip_id] = prior_plan
-            if prior_submission is None:
-                del self.proposals_by_execution_id[execution_id]
-            else:
-                self.proposals_by_execution_id[execution_id] = prior_submission
+            del self.proposals_by_execution_id[execution_id]
+            if prior_submission is not None:
+                self.proposals_by_execution_id[prior_execution_id] = prior_submission
             del self.pending_audit_events[prior_pending_count:]
             raise
         return response.model_copy(deep=True)
@@ -1316,6 +1310,7 @@ def _submission_status_request(
         execution_id=execution_id,
         transport_pattern=request.transport_pattern,
         correlation_id=request.correlation_id,
+        service_available=stored.response.submission_status != "unavailable",
     )
 
 

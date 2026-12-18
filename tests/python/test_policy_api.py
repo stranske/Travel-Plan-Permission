@@ -1006,10 +1006,59 @@ def test_submit_proposal_returns_unavailable_contract_when_service_down(
 
     assert response.submission_status == "unavailable"
     assert response.execution_status is None
+    assert response.result_payload["queue_state"] == "unavailable"
     assert response.error is not None
+    assert response.error.code == "planner_transport_unavailable"
     assert response.error.category == "availability"
     assert response.retry is not None
     assert response.retry.retryable is True
+
+
+def test_poll_unavailable_proposal_then_retry_same_proposal(
+    trip_plan: TripPlan, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        policy_api_module,
+        "check_trip_plan",
+        lambda _plan: PolicyCheckResult(status="pass", issues=[], policy_version="v1"),
+    )
+    submitted_plan = trip_plan.model_copy(update={"status": "submitted"})
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_plan.trip_id,
+        proposal_id="proposal-unavailable",
+        proposal_version="v1",
+        service_available=False,
+    )
+    unavailable = submit_proposal(submitted_plan, request)
+    execution_id = unavailable.result_payload["execution_id"]
+    poll = poll_execution_status(
+        submitted_plan,
+        PlannerProposalStatusRequest(
+            trip_id=request.trip_id,
+            proposal_id=request.proposal_id,
+            proposal_version=request.proposal_version,
+            execution_id=str(execution_id),
+            service_available=False,
+        ),
+    )
+
+    assert poll.operation == "poll_execution_status"
+    assert poll.submission_status == "unavailable"
+    assert poll.result_payload == unavailable.result_payload
+    assert "approval_state" not in poll.result_payload
+    assert "result_endpoint" not in poll.result_payload
+    assert poll.execution_status is None
+    assert poll.proposal_status is None
+    assert poll.retry is not None and poll.retry.retryable
+
+    accepted = submit_proposal(
+        submitted_plan, request.model_copy(update={"service_available": True})
+    )
+    assert accepted.submission_status == "pending"
+    assert accepted.result_payload["queue_state"] == "awaiting_approval"
+    assert accepted.result_payload["execution_id"] == execution_id
+    assert accepted.request_id == unavailable.request_id
+    assert accepted.correlation_id == unavailable.correlation_id
 
 
 def test_poll_execution_status_returns_pending_contract_for_async_trip(
