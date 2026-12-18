@@ -2489,6 +2489,13 @@ def test_portal_and_planner_validation_blocking_parity(
     )
     assert planner_evaluation.status_code == 200
     result = planner_evaluation.json()
+    planner_snapshot = client.get(
+        "/api/planner/policy-snapshot",
+        params={"trip_id": plan.trip_id},
+        headers=AUTH_HEADER,
+    )
+    assert planner_snapshot.status_code == 200
+    snapshot = planner_snapshot.json()
 
     assert portal_submit.status_code == (409 if vetoes else 200)
     assert (
@@ -2497,6 +2504,15 @@ def test_portal_and_planner_validation_blocking_parity(
         == ("failed" if vetoes else "pending")
     )
     assert review.policy_blocking_codes == blocking_codes
+    assert review.policy_snapshot is not None
+    assert (
+        review.policy_snapshot.policy_status
+        == snapshot["policy_status"]
+        == ("fail" if vetoes else "pass")
+    )
+    trip_effectively_blocks = trip_severity == "error" and trip_blocking
+    assert review.policy_snapshot.budget_rules["blocking"] is trip_effectively_blocks
+    assert snapshot["budget_rules"]["blocking"] is trip_effectively_blocks
     assert submission["result_payload"].get("blocking_codes", []) == blocking_codes
     assert status["result_payload"].get("blocking_codes", []) == blocking_codes
     assert [issue["code"] for issue in result["blocking_issues"]] == blocking_codes
@@ -2517,6 +2533,13 @@ def test_portal_and_planner_validation_blocking_parity(
         f"Planned airfare spend {plan.expense_breakdown['airfare']} exceeds limit 1",
     ]
     assert [issue["message"] for issue in issues] == messages
+    snapshot_triggers = [
+        trigger for trigger in snapshot["approval_triggers"] if trigger["code"] == "PARITY-BUDGET"
+    ]
+    assert [(trigger["blocking"], trigger["summary"]) for trigger in snapshot_triggers] == [
+        (severity == "error" and blocking, message)
+        for (severity, blocking), message in zip((trip_rule, airfare_rule), messages, strict=True)
+    ]
     assert [issue["context"]["rule_name"] for issue in issues] == [
         "parity_trip_budget",
         "parity_airfare_budget",

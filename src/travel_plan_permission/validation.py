@@ -351,7 +351,10 @@ class PolicyValidator(YamlConfigLoaderMixin):
         for rule in self.rules:
             if not isinstance(rule, BudgetLimitRule):
                 continue
-            published: dict[str, object] = {"rule_id": rule.code, "blocking": rule.blocking}
+            published: dict[str, object] = {
+                "rule_id": rule.code,
+                "blocking": is_blocking_violation(rule.severity, blocking=rule.blocking),
+            }
             if rule.trip_limit is not None:
                 published["max_trip_total_usd"] = float(rule.trip_limit)
             if rule.category_limits:

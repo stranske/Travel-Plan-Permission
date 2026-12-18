@@ -1318,17 +1318,32 @@ def test_get_evaluation_result_uses_effective_blocking_for_eligibility_and_scori
             proposal_version="proposal-v8-validation",
         ),
     )
+    execution_id = str(submit_response.result_payload["execution_id"])
+    status_response = poll_execution_status(
+        trip_plan,
+        PlannerProposalStatusRequest(
+            trip_id=trip_plan.trip_id,
+            proposal_id="proposal-123",
+            proposal_version="proposal-v8-validation",
+            execution_id=execution_id,
+            requested_at=datetime(2026, 4, 11, 13, 6, tzinfo=UTC),
+        ),
+    )
     request = PlannerProposalEvaluationRequest(
         trip_id=trip_plan.trip_id,
         proposal_id="proposal-123",
         proposal_version="proposal-v8-validation",
-        execution_id=str(submit_response.result_payload["execution_id"]),
+        execution_id=execution_id,
         requested_at=datetime(2026, 4, 11, 13, 6, tzinfo=UTC),
     )
 
     result = get_evaluation_result(trip_plan, request)
 
     assert submit_response.submission_status == ("failed" if vetoes else "pending")
+    assert status_response.submission_status == ("failed" if vetoes else "pending")
+    assert status_response.result_payload.get("blocking_codes", []) == (
+        [issue.code] if vetoes else []
+    )
     assert result.outcome == ("non_compliant" if vetoes else "compliant")
     assert result.policy_result.issues == [issue]
     assert [item.code for item in result.blocking_issues] == ([issue.code] if vetoes else [])
@@ -1337,6 +1352,49 @@ def test_get_evaluation_result_uses_effective_blocking_for_eligibility_and_scori
     assert [effect.category for effect in result.score_explanation.effects] == (
         [category] if category is not None else []
     )
+
+
+@pytest.mark.parametrize(
+    ("severity", "blocking", "vetoes"),
+    [
+        pytest.param("error", True, True, id="blocking-error"),
+        pytest.param("error", False, False, id="non-blocking-error"),
+        pytest.param("warning", True, False, id="warning-with-blocking-flag"),
+        pytest.param("warning", False, False, id="non-blocking-warning"),
+        pytest.param("info", True, False, id="info-with-blocking-flag"),
+    ],
+)
+def test_policy_snapshot_and_check_trip_plan_use_effective_blocking(
+    trip_plan: TripPlan,
+    monkeypatch: pytest.MonkeyPatch,
+    severity: policy_api_module.PolicyIssueSeverity,
+    blocking: bool,
+    vetoes: bool,
+) -> None:
+    monkeypatch.setenv(
+        "POLICY_CONFIG",
+        "rules:\n"
+        "  - type: budget_limit\n"
+        "    name: effective_blocking_budget\n"
+        "    code: BUD-EFFECTIVE\n"
+        f"    severity: {severity}\n"
+        f"    blocking: {str(blocking).lower()}\n"
+        "    trip_limit: 1\n",
+    )
+    policy_result = check_trip_plan(trip_plan)
+    snapshot = get_policy_snapshot(trip_plan)
+
+    budget_issues = [issue for issue in policy_result.issues if issue.code == "BUD-EFFECTIVE"]
+    budget_triggers = [
+        trigger for trigger in snapshot.approval_triggers if trigger.code == "BUD-EFFECTIVE"
+    ]
+    assert len(budget_issues) == 1
+    assert len(budget_triggers) == 1
+    assert budget_issues[0].severity == severity
+    assert budget_issues[0].is_blocking is vetoes
+    assert budget_triggers[0].blocking is vetoes
+    assert budget_triggers[0].summary == budget_issues[0].message
+    assert snapshot.budget_rules["blocking"] is vetoes
 
 
 def test_get_evaluation_result_omits_preference_tradeoffs_when_hard_blocked(
