@@ -131,9 +131,11 @@ def register_planner_api_routes(
     @app.post(
         "/api/planner/proposals",
         response_model=PlannerProposalOperationResponse,
+        responses={503: {"model": PlannerProposalOperationResponse}},
     )
     def proposal_submission(
         request: Request,
+        response: Response,
         payload: PlannerProposalSubmissionHttpRequest,
         authorization: str | None = Header(default=None),
     ) -> PlannerProposalOperationResponse:
@@ -149,12 +151,15 @@ def register_planner_api_routes(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=str(exc),
             ) from exc
-        return proposal_store.record_submission(
+        recorded = proposal_store.record_submission(
             payload.trip_plan,
             payload.request,
             planner_response,
             auth_context=auth_context,
         )
+        if recorded.submission_status == "unavailable":
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return recorded
 
     @app.get(
         "/api/planner/proposals/{proposal_id}/executions/{execution_id}",
@@ -213,6 +218,7 @@ def register_planner_api_routes(
         proposal_id: str | None = Query(default=None),
         authorization: str | None = Header(default=None),
     ) -> PlannerProposalEvaluationResult:
+        """Return the shared policy evaluation, including non-blocking diagnostics."""
         auth_context = _authorize_request(
             authorization,
             required_permission=Permission.VIEW,
@@ -229,6 +235,11 @@ def register_planner_api_routes(
                 detail=f"No stored proposal found for execution_id '{execution_id}'.",
             )
         stored, _ = projection
+        if stored.response.submission_status == "unavailable":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No evaluation result exists for the unavailable submission.",
+            )
         canonical_execution_id = stored.response.result_payload.get("execution_id")
         evaluation_request = _evaluation_request(
             stored,

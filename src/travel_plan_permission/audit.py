@@ -61,6 +61,7 @@ EVENT_RBAC_ROLE_CHANGE = "rbac.role_change"
 EVENT_RBAC_PERMISSION_CHANGE = "rbac.permission_change"
 EVENT_PROPOSAL_STATUS_CHANGE = "proposal.status_change"
 EVENT_PROPOSAL_CREATED = "proposal.created"
+EVENT_PROPOSAL_SUBMISSION_ATTEMPT = "proposal.submission_attempt"
 
 KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -70,6 +71,7 @@ KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
         EVENT_RBAC_PERMISSION_CHANGE,
         EVENT_PROPOSAL_STATUS_CHANGE,
         EVENT_PROPOSAL_CREATED,
+        EVENT_PROPOSAL_SUBMISSION_ATTEMPT,
     }
 )
 
@@ -127,6 +129,43 @@ class AuditEvent:
             "target_id": self.target_id,
             "metadata_json": json.dumps(self.metadata, sort_keys=True, separators=(",", ":")),
         }
+
+
+def proposal_submission_events(
+    *, proposal_id: str, trip_id: str, execution_id: str, unavailable: bool
+) -> tuple[AuditEvent, ...]:
+    """Audit transport outages separately from submitted proposals."""
+
+    metadata: dict[str, object] = {"trip_id": trip_id, "execution_id": execution_id}
+    if unavailable:
+        return (
+            AuditEvent(
+                EVENT_PROPOSAL_SUBMISSION_ATTEMPT,
+                actor_subject="planner-service",
+                outcome="unavailable",
+                target_kind="proposal",
+                target_id=proposal_id,
+                metadata=metadata | {"retryable": True},
+            ),
+        )
+    return (
+        AuditEvent(
+            EVENT_PROPOSAL_CREATED,
+            actor_subject="planner-service",
+            outcome=OUTCOME_SUCCESS,
+            target_kind="proposal",
+            target_id=proposal_id,
+            metadata=metadata,
+        ),
+        AuditEvent(
+            EVENT_PROPOSAL_STATUS_CHANGE,
+            actor_subject="planner-service",
+            outcome="submitted",
+            target_kind="proposal",
+            target_id=proposal_id,
+            metadata=metadata | {"from_status": None, "to_status": "submitted"},
+        ),
+    )
 
 
 @runtime_checkable

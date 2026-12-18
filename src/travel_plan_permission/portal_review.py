@@ -5,9 +5,7 @@ audit events are committed atomically by :class:`http_service.PlannerProposalSto
 via ``_persist_state_with_audit``; this module only computes derived portal
 review context and does not write audit rows directly.
 
-Blocking policy verdicts (``PolicyCheckResult.status == "fail"``) prevent
-workbook artifact generation and block artifact downloads. Advisory-severity
-findings alone do not gate artifact production or download.
+Blocking policy issues prevent workbook artifact generation and downloads.
 """
 
 from __future__ import annotations
@@ -20,12 +18,11 @@ from pydantic import ValidationError
 
 from .canonical import CanonicalTripPlan, canonical_trip_plan_to_model
 from .models import TripPlan
-from .policy import Severity
+from .planner_status import blocking_codes
 from .policy_api import (
     PlannerPolicySnapshot,
     PlannerPolicySnapshotRequest,
     PlannerProposalOperationResponse,
-    PolicyCheckResult,
     check_trip_plan,
     get_policy_snapshot,
     render_travel_spreadsheet_bytes,
@@ -131,27 +128,6 @@ def _portal_artifacts(
     }
 
 
-def _blocking_policy_codes(policy_result: PolicyCheckResult | None) -> list[str]:
-    if policy_result is None:
-        return []
-    codes: list[str] = []
-    for issue in policy_result.issues:
-        context = issue.context or {}
-        if context.get("blocking") is True:
-            codes.append(issue.code)
-            continue
-        if context.get("blocking") is False:
-            continue
-        raw_severity = context.get("severity")
-        if raw_severity is not None and str(raw_severity).lower() == Severity.BLOCKING:
-            codes.append(issue.code)
-            continue
-        # Synthetic portal-review tests use severity=error without context.
-        if issue.severity == "error" and not context:
-            codes.append(issue.code)
-    return codes
-
-
 def portal_validation_state(
     answers: dict[str, object],
     *,
@@ -248,7 +224,7 @@ def portal_review_state(
             PlannerPolicySnapshotRequest(trip_id=trip_plan.trip_id),
         )
         policy_result = check_trip_plan(trip_plan)
-        policy_blocking_codes = _blocking_policy_codes(policy_result)
+        policy_blocking_codes = blocking_codes(policy_result)
         if not policy_blocking_codes and generate_artifacts:
             artifacts = _portal_artifacts(
                 canonical=canonical_plan,

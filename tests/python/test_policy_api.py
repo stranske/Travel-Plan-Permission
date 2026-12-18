@@ -1006,10 +1006,59 @@ def test_submit_proposal_returns_unavailable_contract_when_service_down(
 
     assert response.submission_status == "unavailable"
     assert response.execution_status is None
+    assert response.result_payload["queue_state"] == "unavailable"
     assert response.error is not None
+    assert response.error.code == "planner_transport_unavailable"
     assert response.error.category == "availability"
     assert response.retry is not None
     assert response.retry.retryable is True
+
+
+def test_poll_unavailable_proposal_then_retry_same_proposal(
+    trip_plan: TripPlan, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        policy_api_module,
+        "check_trip_plan",
+        lambda _plan: PolicyCheckResult(status="pass", issues=[], policy_version="v1"),
+    )
+    submitted_plan = trip_plan.model_copy(update={"status": "submitted"})
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_plan.trip_id,
+        proposal_id="proposal-unavailable",
+        proposal_version="v1",
+        service_available=False,
+    )
+    unavailable = submit_proposal(submitted_plan, request)
+    execution_id = unavailable.result_payload["execution_id"]
+    poll = poll_execution_status(
+        submitted_plan,
+        PlannerProposalStatusRequest(
+            trip_id=request.trip_id,
+            proposal_id=request.proposal_id,
+            proposal_version=request.proposal_version,
+            execution_id=str(execution_id),
+            service_available=False,
+        ),
+    )
+
+    assert poll.operation == "poll_execution_status"
+    assert poll.submission_status == "unavailable"
+    assert poll.result_payload == unavailable.result_payload
+    assert "approval_state" not in poll.result_payload
+    assert "result_endpoint" not in poll.result_payload
+    assert poll.execution_status is None
+    assert poll.proposal_status is None
+    assert poll.retry is not None and poll.retry.retryable
+
+    accepted = submit_proposal(
+        submitted_plan, request.model_copy(update={"service_available": True})
+    )
+    assert accepted.submission_status == "pending"
+    assert accepted.result_payload["queue_state"] == "awaiting_approval"
+    assert accepted.result_payload["execution_id"] == execution_id
+    assert accepted.request_id == unavailable.request_id
+    assert accepted.correlation_id == unavailable.correlation_id
 
 
 def test_poll_execution_status_returns_pending_contract_for_async_trip(
@@ -1276,48 +1325,154 @@ def test_get_evaluation_result_returns_non_compliant_contract(
     )
 
 
-def test_get_evaluation_result_applies_soft_policy_penalty(
-    trip_plan: TripPlan, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("severity", "blocking", "vetoes", "score", "categories"),
+    [
+        pytest.param("error", True, True, 0, ["hard_block"], id="blocking-error"),
+        pytest.param("error", False, False, 95, ["preference_tradeoff"], id="non-blocking-error"),
+        pytest.param(
+            "warning",
+            True,
+            False,
+            85,
+            ["soft_penalty", "preference_tradeoff"],
+            id="warning-with-blocking-flag",
+        ),
+        pytest.param(
+            "warning",
+            False,
+            False,
+            85,
+            ["soft_penalty", "preference_tradeoff"],
+            id="non-blocking-warning",
+        ),
+        pytest.param(
+            "info", True, False, 95, ["preference_tradeoff"], id="info-with-blocking-flag"
+        ),
+    ],
+)
+def test_get_evaluation_result_uses_effective_blocking_for_eligibility_and_scoring(
+    trip_plan: TripPlan,
+    monkeypatch: pytest.MonkeyPatch,
+    severity: policy_api_module.PolicyIssueSeverity,
+    blocking: bool,
+    vetoes: bool,
+    score: int,
+    categories: list[str],
 ) -> None:
+    issue = PolicyIssue(
+        code="advance_booking",
+        message="Booked inside the preferred advance window.",
+        severity=severity,
+        context={"rule_id": "advance_booking", "blocking": blocking},
+    )
     monkeypatch.setattr(
         policy_api_module,
         "check_trip_plan",
         lambda _plan: PolicyCheckResult(
-            status="pass",
-            issues=[
-                PolicyIssue(
-                    code="advance_booking",
-                    message="Booked inside the preferred advance window.",
-                    severity="warning",
-                    context={"rule_id": "advance_booking", "severity": "advisory"},
-                )
-            ],
+            status="fail" if vetoes else "pass",
+            issues=[issue],
             policy_version="v1",
         ),
     )
+    plan = trip_plan.model_copy(
+        update={"selected_fare": Decimal("325.00"), "lowest_fare": Decimal("300.00")}
+    )
     submit_response = submit_proposal(
-        trip_plan,
+        plan,
         PlannerProposalSubmissionRequest(
-            trip_id=trip_plan.trip_id,
+            trip_id=plan.trip_id,
             proposal_id="proposal-123",
-            proposal_version="proposal-v8-soft",
+            proposal_version="proposal-v8-validation",
+        ),
+    )
+    execution_id = str(submit_response.result_payload["execution_id"])
+    status_response = poll_execution_status(
+        plan,
+        PlannerProposalStatusRequest(
+            trip_id=plan.trip_id,
+            proposal_id="proposal-123",
+            proposal_version="proposal-v8-validation",
+            execution_id=execution_id,
+            requested_at=datetime(2026, 4, 11, 13, 6, tzinfo=UTC),
         ),
     )
     request = PlannerProposalEvaluationRequest(
-        trip_id=trip_plan.trip_id,
+        trip_id=plan.trip_id,
         proposal_id="proposal-123",
-        proposal_version="proposal-v8-soft",
-        execution_id=str(submit_response.result_payload["execution_id"]),
+        proposal_version="proposal-v8-validation",
+        execution_id=execution_id,
         requested_at=datetime(2026, 4, 11, 13, 6, tzinfo=UTC),
     )
 
-    result = get_evaluation_result(trip_plan, request)
+    result = get_evaluation_result(plan, request)
 
-    assert result.outcome == "compliant"
-    assert result.score_explanation.hard_blocked is False
-    assert result.score_explanation.final_preference_score == 90
-    assert result.score_explanation.effects[0].category == "soft_penalty"
-    assert result.score_explanation.effects[0].score_delta == -10
+    assert submit_response.submission_status == ("failed" if vetoes else "pending")
+    assert status_response.submission_status == ("failed" if vetoes else "pending")
+    assert status_response.result_payload.get("blocking_codes", []) == (
+        [issue.code] if vetoes else []
+    )
+    assert result.outcome == ("non_compliant" if vetoes else "compliant")
+    assert result.policy_result.issues == [issue]
+    assert [item.code for item in result.blocking_issues] == ([issue.code] if vetoes else [])
+    assert result.score_explanation.hard_blocked is vetoes
+    assert result.score_explanation.final_preference_score == score
+    assert [effect.category for effect in result.score_explanation.effects] == categories
+
+
+@pytest.mark.parametrize(
+    ("severity", "blocking", "vetoes"),
+    [
+        pytest.param("error", True, True, id="blocking-error"),
+        pytest.param("error", False, False, id="non-blocking-error"),
+        pytest.param("warning", True, False, id="warning-with-blocking-flag"),
+        pytest.param("warning", False, False, id="non-blocking-warning"),
+        pytest.param("info", True, False, id="info-with-blocking-flag"),
+    ],
+)
+def test_policy_snapshot_and_check_trip_plan_use_effective_blocking(
+    trip_plan: TripPlan,
+    monkeypatch: pytest.MonkeyPatch,
+    severity: policy_api_module.PolicyIssueSeverity,
+    blocking: bool,
+    vetoes: bool,
+) -> None:
+    monkeypatch.setenv(
+        "POLICY_CONFIG",
+        "rules:\n"
+        "  - type: budget_limit\n"
+        "    name: effective_blocking_budget\n"
+        "    code: BUD-EFFECTIVE\n"
+        f"    severity: {severity}\n"
+        f"    blocking: {str(blocking).lower()}\n"
+        "    trip_limit: 1\n",
+    )
+    compliant_plan = trip_plan.model_copy(
+        update={
+            "selected_fare": Decimal("325.00"),
+            "lowest_fare": Decimal("300.00"),
+            "cabin_class": "economy",
+            "flight_duration_hours": 3.0,
+            "fare_evidence_attached": True,
+            "expenses": [],
+        }
+    )
+    policy_result = check_trip_plan(compliant_plan)
+    snapshot = get_policy_snapshot(compliant_plan)
+
+    budget_issues = [issue for issue in policy_result.issues if issue.code == "BUD-EFFECTIVE"]
+    budget_triggers = [
+        trigger for trigger in snapshot.approval_triggers if trigger.code == "BUD-EFFECTIVE"
+    ]
+    assert policy_result.status == ("fail" if vetoes else "pass")
+    assert snapshot.policy_status == ("fail" if vetoes else "pass")
+    assert len(budget_issues) == 1
+    assert len(budget_triggers) == 1
+    assert budget_issues[0].severity == severity
+    assert budget_issues[0].is_blocking is vetoes
+    assert budget_triggers[0].blocking is vetoes
+    assert budget_triggers[0].summary == budget_issues[0].message
+    assert snapshot.budget_rules["blocking"] is vetoes
 
 
 def test_get_evaluation_result_omits_preference_tradeoffs_when_hard_blocked(

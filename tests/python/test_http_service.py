@@ -749,6 +749,110 @@ def test_submission_status_and_evaluation_routes_round_trip(monkeypatch) -> None
     )
 
 
+@pytest.mark.parametrize("legacy_id", [False, True], ids=["canonical", "legacy"])
+def test_unavailable_proposal_poll_and_retry_are_idempotent_after_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy_id: bool
+) -> None:
+    _set_runtime_env(monkeypatch)
+    state_path = tmp_path / "proposal-state.sqlite3"
+    audit_path = tmp_path / "proposal-audit.sqlite3"
+    monkeypatch.setenv(audit.AUDIT_PATH_ENV_VAR, str(audit_path))
+    trip_plan = _load_fixture("proposal_submission.json")
+    departure = date.today() + timedelta(days=45)
+    trip_plan.update(
+        departure_date=departure.isoformat(),
+        return_date=(departure + timedelta(days=2)).isoformat(),
+        booking_date=date.today().isoformat(),
+        expenses=[
+            {
+                "category": "airfare",
+                "description": "Round-trip economy airfare",
+                "amount": "420.50",
+                "expense_date": departure.isoformat(),
+            }
+        ],
+    )
+    request = {
+        "trip_id": trip_plan["trip_id"],
+        "proposal_id": "proposal-unavailable",
+        "proposal_version": "v1",
+        "request_id": "submit-unavailable-proposal",
+        "service_available": False,
+    }
+    submission = {"trip_plan": trip_plan, "request": request}
+    with monkeypatch.context() as patch:
+        if legacy_id:
+            patch.setattr(
+                policy_api_module,
+                "_stable_operation_id",
+                policy_api_module._legacy_stable_operation_id,
+            )
+        with TestClient(create_app(PlannerProposalStore(state_path=state_path))) as client:
+            failed = client.post("/api/planner/proposals", headers=AUTH_HEADER, json=submission)
+    unavailable = failed.json()
+    execution_id = unavailable["result_payload"]["execution_id"]
+    status_url = unavailable["status_endpoint"].removeprefix("GET ")
+    evaluation_url = f"/api/planner/executions/{execution_id}/evaluation-result"
+
+    store = PlannerProposalStore(state_path=state_path)
+    with TestClient(create_app(store)) as client:
+        persisted = store.lookup_submission(execution_id)
+        assert persisted is not None
+        assert persisted.response.model_dump(mode="json") == unavailable
+        assert store.lookup_trip_plan(str(trip_plan["trip_id"])) is None
+        polled = client.get(status_url, headers=AUTH_HEADER)
+        assert polled.status_code == 200
+        poll = polled.json()
+        assert poll["submission_status"] == "unavailable"
+        assert poll["result_payload"]["queue_state"] == "unavailable"
+        assert "approval_state" not in poll["result_payload"]
+        assert poll["execution_status"] is None
+        assert poll["proposal_status"] is None
+        assert poll["retry"]["retryable"] is True
+        assert failed.status_code == 503
+        assert unavailable["error"]["code"] == "planner_transport_unavailable"
+        assert client.get(evaluation_url, headers=AUTH_HEADER).status_code == 404
+
+        retry = {
+            "trip_plan": trip_plan,
+            "request": request | {"service_available": True},
+        }
+        accepted = client.post("/api/planner/proposals", headers=AUTH_HEADER, json=retry)
+        assert accepted.status_code == 200
+        assert accepted.json()["submission_status"] == "pending"
+        accepted_execution_id = accepted.json()["result_payload"]["execution_id"]
+        assert (accepted_execution_id != execution_id) == legacy_id
+        assert accepted.json()["request_id"] == unavailable["request_id"]
+        assert (
+            client.get(status_url, headers=AUTH_HEADER).json()["result_payload"]["queue_state"]
+            == "awaiting_approval"
+        )
+        assert client.get(evaluation_url, headers=AUTH_HEADER).status_code == 200
+
+    store = PlannerProposalStore(state_path=state_path)
+    with TestClient(create_app(store)) as client:
+        for payload in (retry, submission):
+            replay = client.post("/api/planner/proposals", headers=AUTH_HEADER, json=payload)
+            assert replay.status_code == 200
+            assert replay.json() == accepted.json()
+        assert set(store.proposals_by_execution_id) == {accepted_execution_id}
+        assert store.list_manager_reviews() == []
+
+    audit_store = audit.SQLiteAuditEventStore(audit_path)
+    audit_store.initialize()
+    try:
+        events = [
+            event for event in audit_store.query() if event.target_id == request["proposal_id"]
+        ]
+    finally:
+        audit_store.close()
+    assert [(event.event_type, event.outcome) for event in events] == [
+        (audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT, "unavailable"),
+        (audit.EVENT_PROPOSAL_CREATED, audit.OUTCOME_SUCCESS),
+        (audit.EVENT_PROPOSAL_STATUS_CHANGE, "submitted"),
+    ]
+
+
 def test_readyz_reports_invalid_oidc_provider(monkeypatch) -> None:
     _set_runtime_env(monkeypatch, provider="github")
 
@@ -2500,6 +2604,202 @@ def test_portal_submit_rejects_blocking_policy_verdict(monkeypatch) -> None:
     assert submit.json()["detail"]["blocking_codes"] == ["fare_evidence"]
     assert store.lookup_manager_review_for_draft(draft_id) is None
     assert store.proposals_by_execution_id == {}
+
+
+@pytest.mark.parametrize(
+    ("trip_rule", "airfare_rule", "blocking_codes", "score_effects"),
+    [
+        pytest.param(
+            ("error", True),
+            ("error", True),
+            ["PARITY-BUDGET", "PARITY-BUDGET"],
+            [("hard_block", True), ("hard_block", True)],
+            id="blocking-error",
+        ),
+        pytest.param(("error", False), ("error", False), [], [], id="non-blocking-error"),
+        pytest.param(
+            ("warning", True),
+            ("warning", True),
+            [],
+            [("soft_penalty", False), ("soft_penalty", False)],
+            id="warning-with-blocking-flag",
+        ),
+        pytest.param(
+            ("warning", False),
+            ("warning", False),
+            [],
+            [("soft_penalty", False), ("soft_penalty", False)],
+            id="non-blocking-warning",
+        ),
+        pytest.param(("info", True), ("info", True), [], [], id="info-with-blocking-flag"),
+        pytest.param(
+            ("error", False), ("warning", True), [], [("soft_penalty", False)], id="mixed-severity"
+        ),
+        pytest.param(
+            ("error", True),
+            ("warning", True),
+            ["PARITY-BUDGET"],
+            [("hard_block", True), ("soft_penalty", False)],
+            id="one-effective-blocker",
+        ),
+    ],
+)
+def test_portal_and_planner_validation_blocking_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    trip_rule: tuple[str, bool],
+    airfare_rule: tuple[str, bool],
+    blocking_codes: list[str],
+    score_effects: list[tuple[str, bool]],
+) -> None:
+    vetoes = bool(blocking_codes)
+    _set_runtime_env(monkeypatch)
+    trip_severity, trip_blocking = trip_rule
+    airfare_severity, airfare_blocking = airfare_rule
+    monkeypatch.setenv(
+        "POLICY_CONFIG",
+        "rules:\n"
+        "  - type: budget_limit\n"
+        "    name: parity_trip_budget\n"
+        "    code: PARITY-BUDGET\n"
+        f"    severity: {trip_severity}\n"
+        f"    blocking: {str(trip_blocking).lower()}\n"
+        "    trip_limit: 1\n"
+        "  - type: budget_limit\n"
+        "    name: parity_airfare_budget\n"
+        "    code: PARITY-BUDGET\n"
+        f"    severity: {airfare_severity}\n"
+        f"    blocking: {str(airfare_blocking).lower()}\n"
+        "    category_limits: {airfare: 1}\n",
+    )
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+    draft_id, _location = _create_portal_draft(client)
+    draft = store.lookup_portal_draft(draft_id)
+    assert draft is not None
+    review = portal_review.portal_review_state_for_persisted_draft(
+        draft,
+        store,
+        required_fields=http_service._PORTAL_REQUIRED_FIELDS,
+        canonical_payload_builder=http_service._canonical_payload_from_answers,
+        generate_artifacts=False,
+    )
+    plan = review.trip_plan
+    assert plan is not None
+    portal_review_response = _get_portal_review(client, draft_id)
+    assert portal_review_response.status_code == 200
+    assert ("Submit request" in portal_review_response.text) is (not vetoes)
+    portal_artifact = client.get(
+        f"/portal/review/{draft_id}/artifacts/itinerary", headers=AUTH_HEADER
+    )
+    assert portal_artifact.status_code == (403 if vetoes else 200)
+    if vetoes:
+        assert portal_artifact.json()["detail"]["blocking_codes"] == blocking_codes
+
+    portal_submit = client.post(f"/portal/review/{draft_id}/submit", headers=AUTH_HEADER)
+    planner_submit = client.post(
+        "/api/planner/proposals",
+        headers=AUTH_HEADER,
+        json={
+            "trip_plan": plan.model_dump(mode="json"),
+            "request": {
+                "trip_id": plan.trip_id,
+                "proposal_id": "proposal-validation-parity",
+                "proposal_version": "v1",
+            },
+        },
+    )
+    assert planner_submit.status_code == 200
+    submission = planner_submit.json()
+    execution_id = submission["result_payload"]["execution_id"]
+    planner_status = client.get(
+        f"/api/planner/proposals/proposal-validation-parity/executions/{execution_id}",
+        headers=AUTH_HEADER,
+    )
+    assert planner_status.status_code == 200
+    status = planner_status.json()
+    planner_evaluation = client.get(
+        f"/api/planner/executions/{execution_id}/evaluation-result", headers=AUTH_HEADER
+    )
+    assert planner_evaluation.status_code == 200
+    result = planner_evaluation.json()
+    planner_snapshot = client.get(
+        "/api/planner/policy-snapshot",
+        params={"trip_id": plan.trip_id},
+        headers=AUTH_HEADER,
+    )
+    assert planner_snapshot.status_code == 200
+    snapshot = planner_snapshot.json()
+
+    assert portal_submit.status_code == (409 if vetoes else 200)
+    assert (
+        submission["submission_status"]
+        == status["submission_status"]
+        == ("failed" if vetoes else "pending")
+    )
+    assert review.policy_blocking_codes == blocking_codes
+    assert review.policy_snapshot is not None
+    assert (
+        review.policy_snapshot.policy_status
+        == snapshot["policy_status"]
+        == ("fail" if vetoes else "pass")
+    )
+    trip_effectively_blocks = trip_severity == "error" and trip_blocking
+    assert review.policy_snapshot.budget_rules["blocking"] is trip_effectively_blocks
+    assert snapshot["budget_rules"]["blocking"] is trip_effectively_blocks
+    assert submission["result_payload"].get("blocking_codes", []) == blocking_codes
+    assert status["result_payload"].get("blocking_codes", []) == blocking_codes
+    assert [issue["code"] for issue in result["blocking_issues"]] == blocking_codes
+    if vetoes:
+        assert portal_submit.json()["detail"]["blocking_codes"] == blocking_codes
+    manager_review = store.lookup_manager_review_for_draft(draft_id)
+    assert (manager_review is None) is vetoes
+    assert result["outcome"] == ("non_compliant" if vetoes else "compliant")
+    assert result["policy_result"]["status"] == ("fail" if vetoes else "pass")
+    score = result["score_explanation"]
+    assert score["hard_blocked"] is vetoes
+    assert (score["final_preference_score"] == 0) is vetoes
+    assert any(effect["category"] == "preference_tradeoff" for effect in score["effects"]) is (
+        not vetoes
+    )
+
+    issues = [
+        issue for issue in result["policy_result"]["issues"] if issue["code"] == "PARITY-BUDGET"
+    ]
+    messages = [
+        f"Estimated cost {plan.estimated_cost} exceeds trip limit 1",
+        f"Planned airfare spend {plan.expense_breakdown['airfare']} exceeds limit 1",
+    ]
+    assert [issue["message"] for issue in issues] == messages
+    if manager_review is not None:
+        assert manager_review.policy_snapshot.policy_status == "pass"
+        assert manager_review.policy_result.status == "pass"
+        assert [
+            issue.message
+            for issue in manager_review.policy_result.issues
+            if issue.code == "PARITY-BUDGET"
+        ] == messages
+    snapshot_triggers = [
+        trigger for trigger in snapshot["approval_triggers"] if trigger["code"] == "PARITY-BUDGET"
+    ]
+    assert [(trigger["blocking"], trigger["summary"]) for trigger in snapshot_triggers] == [
+        (severity == "error" and blocking, message)
+        for (severity, blocking), message in zip((trip_rule, airfare_rule), messages, strict=True)
+    ]
+    assert [issue["context"]["rule_name"] for issue in issues] == [
+        "parity_trip_budget",
+        "parity_airfare_budget",
+    ]
+    assert [
+        (effect["category"], effect["blocking"])
+        for effect in score["effects"]
+        if effect["code"] == "PARITY-BUDGET"
+    ] == score_effects
+    for issue, (severity, blocking) in zip(issues, (trip_rule, airfare_rule), strict=True):
+        assert issue["severity"] == severity
+        assert issue["context"]["blocking"] is blocking
+        assert issue["message"] in portal_review_response.text
+        if not vetoes:
+            assert issue["message"] in portal_submit.text
 
 
 def test_portal_draft_submission_redirects_without_authorization_header(
