@@ -743,6 +743,110 @@ def test_submission_status_and_evaluation_routes_round_trip(monkeypatch) -> None
     )
 
 
+@pytest.mark.parametrize("legacy_id", [False, True], ids=["canonical", "legacy"])
+def test_unavailable_proposal_poll_and_retry_are_idempotent_after_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy_id: bool
+) -> None:
+    _set_runtime_env(monkeypatch)
+    state_path = tmp_path / "proposal-state.sqlite3"
+    audit_path = tmp_path / "proposal-audit.sqlite3"
+    monkeypatch.setenv(audit.AUDIT_PATH_ENV_VAR, str(audit_path))
+    trip_plan = _load_fixture("proposal_submission.json")
+    departure = date.today() + timedelta(days=45)
+    trip_plan.update(
+        departure_date=departure.isoformat(),
+        return_date=(departure + timedelta(days=2)).isoformat(),
+        booking_date=date.today().isoformat(),
+        expenses=[
+            {
+                "category": "airfare",
+                "description": "Round-trip economy airfare",
+                "amount": "420.50",
+                "expense_date": departure.isoformat(),
+            }
+        ],
+    )
+    request = {
+        "trip_id": trip_plan["trip_id"],
+        "proposal_id": "proposal-unavailable",
+        "proposal_version": "v1",
+        "request_id": "submit-unavailable-proposal",
+        "service_available": False,
+    }
+    submission = {"trip_plan": trip_plan, "request": request}
+    with monkeypatch.context() as patch:
+        if legacy_id:
+            patch.setattr(
+                policy_api_module,
+                "_stable_operation_id",
+                policy_api_module._legacy_stable_operation_id,
+            )
+        with TestClient(create_app(PlannerProposalStore(state_path=state_path))) as client:
+            failed = client.post("/api/planner/proposals", headers=AUTH_HEADER, json=submission)
+    unavailable = failed.json()
+    execution_id = unavailable["result_payload"]["execution_id"]
+    status_url = unavailable["status_endpoint"].removeprefix("GET ")
+    evaluation_url = f"/api/planner/executions/{execution_id}/evaluation-result"
+
+    store = PlannerProposalStore(state_path=state_path)
+    with TestClient(create_app(store)) as client:
+        persisted = store.lookup_submission(execution_id)
+        assert persisted is not None
+        assert persisted.response.model_dump(mode="json") == unavailable
+        assert store.lookup_trip_plan(str(trip_plan["trip_id"])) is None
+        polled = client.get(status_url, headers=AUTH_HEADER)
+        assert polled.status_code == 200
+        poll = polled.json()
+        assert poll["submission_status"] == "unavailable"
+        assert poll["result_payload"]["queue_state"] == "unavailable"
+        assert "approval_state" not in poll["result_payload"]
+        assert poll["execution_status"] is None
+        assert poll["proposal_status"] is None
+        assert poll["retry"]["retryable"] is True
+        assert failed.status_code == 503
+        assert unavailable["error"]["code"] == "planner_transport_unavailable"
+        assert client.get(evaluation_url, headers=AUTH_HEADER).status_code == 404
+
+        retry = {
+            "trip_plan": trip_plan,
+            "request": request | {"service_available": True},
+        }
+        accepted = client.post("/api/planner/proposals", headers=AUTH_HEADER, json=retry)
+        assert accepted.status_code == 200
+        assert accepted.json()["submission_status"] == "pending"
+        accepted_execution_id = accepted.json()["result_payload"]["execution_id"]
+        assert (accepted_execution_id != execution_id) == legacy_id
+        assert accepted.json()["request_id"] == unavailable["request_id"]
+        assert (
+            client.get(status_url, headers=AUTH_HEADER).json()["result_payload"]["queue_state"]
+            == "awaiting_approval"
+        )
+        assert client.get(evaluation_url, headers=AUTH_HEADER).status_code == 200
+
+    store = PlannerProposalStore(state_path=state_path)
+    with TestClient(create_app(store)) as client:
+        for payload in (retry, submission):
+            replay = client.post("/api/planner/proposals", headers=AUTH_HEADER, json=payload)
+            assert replay.status_code == 200
+            assert replay.json() == accepted.json()
+        assert set(store.proposals_by_execution_id) == {accepted_execution_id}
+        assert store.list_manager_reviews() == []
+
+    audit_store = audit.SQLiteAuditEventStore(audit_path)
+    audit_store.initialize()
+    try:
+        events = [
+            event for event in audit_store.query() if event.target_id == request["proposal_id"]
+        ]
+    finally:
+        audit_store.close()
+    assert [(event.event_type, event.outcome) for event in events] == [
+        (audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT, "unavailable"),
+        (audit.EVENT_PROPOSAL_CREATED, audit.OUTCOME_SUCCESS),
+        (audit.EVENT_PROPOSAL_STATUS_CHANGE, "submitted"),
+    ]
+
+
 def test_readyz_reports_invalid_oidc_provider(monkeypatch) -> None:
     _set_runtime_env(monkeypatch, provider="github")
 
