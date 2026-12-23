@@ -3649,25 +3649,28 @@ def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -
         assert response.status_code == 422, response.text
         stored = store.lookup_exception_request(draft_id, exception_index=0)
         assert stored is not None
-        assert stored.status.value == "pending"
+        assert stored.status is ExceptionStatus.PENDING
         assert store.list_audit_events() == audit_baseline
         assert _exception_outcome_events(store.list_audit_events()) == _exception_outcome_events(
             audit_baseline
         )
         reopened = PlannerProposalStore(state_path=state_path)
-        persisted = reopened.lookup_exception_request(draft_id, exception_index=0)
-        assert persisted is not None
-        assert persisted.status.value == "pending"
-        assert reopened.list_audit_events() == audit_baseline
-        assert _exception_outcome_events(reopened.list_audit_events()) == _exception_outcome_events(
-            audit_baseline
-        )
+        try:
+            persisted = reopened.lookup_exception_request(draft_id, exception_index=0)
+            assert persisted is not None
+            assert persisted.status is ExceptionStatus.PENDING
+            assert reopened.list_audit_events() == audit_baseline
+            assert _exception_outcome_events(
+                reopened.list_audit_events()
+            ) == _exception_outcome_events(audit_baseline)
+        finally:
+            reopened.close()
 
     approved = _decide_exception(client, draft_id, 0, approver, decision="approve")
     assert approved.status_code == 303
     final = store.lookup_exception_request(draft_id, exception_index=0)
     assert final is not None
-    assert final.status.value == "approved"
+    assert final.status is ExceptionStatus.APPROVED
     assert final.approval is not None
     assert final.approval.approver_id == "entitled-approver"
 
