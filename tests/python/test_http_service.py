@@ -2889,16 +2889,27 @@ def _decide_exception(
     decision: str = "approve",
     actor_role: str = "approver",
     form_actor: str | None = None,
+    omit_decision: bool = False,
+    form_body: str | None = None,
 ):
-    payload: dict[str, str] = {"decision": decision, "notes": "Tier authority check."}
+    url = f"/portal/admin/exceptions/{draft_id}/{index}/decision?actor_role={actor_role}"
+    if form_body is not None:
+        encoded_headers = {
+            **headers,
+            "content-type": "application/x-www-form-urlencoded",
+        }
+        return client.post(
+            url,
+            headers=encoded_headers,
+            content=form_body,
+            follow_redirects=False,
+        )
+    payload: dict[str, str] = {"notes": "Tier authority check."}
+    if not omit_decision:
+        payload["decision"] = decision
     if form_actor is not None:
         payload["actor_id"] = form_actor
-    return client.post(
-        f"/portal/admin/exceptions/{draft_id}/{index}/decision?actor_role={actor_role}",
-        headers=headers,
-        data=payload,
-        follow_redirects=False,
-    )
+    return client.post(url, headers=headers, data=payload, follow_redirects=False)
 
 
 def _set_tier_entitlements(monkeypatch, mapping: dict[str, str]) -> None:
@@ -3597,6 +3608,53 @@ def test_exception_decision_updates_review_detail_and_audit_log(monkeypatch) -> 
     assert decision.status_code == 200
     assert "approved by approver-7" in decision.text
     assert "exception · approved by approver-7" in decision.text
+
+
+def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "invalid-decision.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store), raise_server_exceptions=False)
+    draft_id, _location = _create_portal_draft(client)
+    creator = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    _seed_tiered_exception(
+        client, draft_id, creator, exception_type="advance_booking", amount="250"
+    )
+    approver = _bootstrap_auth_header(
+        subject="entitled-approver", permissions=(Permission.APPROVE,)
+    )
+    audit_baseline = store.list_audit_events()
+    invalid_cases: list[tuple[str, dict[str, object]]] = [
+        ("missing", {"omit_decision": True}),
+        ("blank", {"decision": ""}),
+        ("typo", {"decision": "aprove"}),
+        (
+            "conflicting",
+            {
+                "form_body": "decision=approve&decision=reject&notes=Tier+authority+check.",
+            },
+        ),
+    ]
+    for _case_id, kwargs in invalid_cases:
+        response = _decide_exception(client, draft_id, 0, approver, **kwargs)
+        assert 400 <= response.status_code < 500, response.text
+        stored = store.lookup_exception_request(draft_id, exception_index=0)
+        assert stored is not None
+        assert stored.status.value == "pending"
+        assert store.list_audit_events() == audit_baseline
+        reopened = PlannerProposalStore(state_path=state_path)
+        persisted = reopened.lookup_exception_request(draft_id, exception_index=0)
+        assert persisted is not None
+        assert persisted.status.value == "pending"
+        assert reopened.list_audit_events() == audit_baseline
+
+    approved = _decide_exception(client, draft_id, 0, approver, decision="approve")
+    assert approved.status_code == 303
+    final = store.lookup_exception_request(draft_id, exception_index=0)
+    assert final is not None
+    assert final.status.value == "approved"
+    assert final.approval is not None
+    assert final.approval.approver_id == "entitled-approver"
 
 
 @pytest.mark.parametrize("first_decision", ["approve", "reject"])
