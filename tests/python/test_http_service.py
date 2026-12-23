@@ -3646,7 +3646,7 @@ def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -
     ]
     for _case_id, kwargs in invalid_cases:
         response = _decide_exception(client, draft_id, 0, approver, **kwargs)
-        assert 400 <= response.status_code < 500, response.text
+        assert response.status_code == 422, response.text
         stored = store.lookup_exception_request(draft_id, exception_index=0)
         assert stored is not None
         assert stored.status.value == "pending"

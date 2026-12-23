@@ -38,4 +38,4 @@ def test_validated_portal_exception_decision_rejects_invalid_input(
 ) -> None:
     with pytest.raises(HTTPException) as exc_info:
         validated_portal_exception_decision(parsed)
-    assert 400 <= exc_info.value.status_code < 500
+    assert exc_info.value.status_code == 422

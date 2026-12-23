@@ -1160,13 +1160,30 @@ def test_exception_decision_rejects_blank_without_mutating_receipt(app_client, t
     audit_baseline = store.list_audit_events()
     approver_headers = auth("approver", (Permission.VIEW, Permission.APPROVE))
     url = f"/portal/admin/exceptions/{draft_id}/0/decision?actor_role=approver"
-    for payload in (
-        {"notes": "missing decision"},
-        {"decision": "", "notes": "blank decision"},
-        {"decision": "aprove", "notes": "typo"},
-    ):
-        response = client.post(url, headers=approver_headers, data=payload, follow_redirects=False)
-        assert 400 <= response.status_code < 500, response.text
+    invalid_posts = [
+        ("missing", {"notes": "missing decision"}),
+        ("blank", {"decision": "", "notes": "blank decision"}),
+        ("typo", {"decision": "aprove", "notes": "typo"}),
+        (
+            "conflicting",
+            "decision=approve&decision=reject&notes=Explicit+conflict.",
+        ),
+    ]
+    for entry in invalid_posts:
+        if len(entry) == 2 and isinstance(entry[1], str):
+            _case_id, form_body = entry
+            response = client.post(
+                url,
+                headers={**approver_headers, "content-type": "application/x-www-form-urlencoded"},
+                content=form_body,
+                follow_redirects=False,
+            )
+        else:
+            _case_id, payload = entry
+            response = client.post(
+                url, headers=approver_headers, data=payload, follow_redirects=False
+            )
+        assert response.status_code == 422, response.text
         recorded = store.exception_requests_by_draft_id[draft_id][0]
         assert recorded.status.value == "pending"
         assert store.list_audit_events() == audit_baseline
