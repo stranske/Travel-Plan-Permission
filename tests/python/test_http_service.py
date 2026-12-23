@@ -3624,6 +3624,15 @@ def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -
         subject="entitled-approver", permissions=(Permission.APPROVE,)
     )
     audit_baseline = store.list_audit_events()
+
+    def _exception_outcome_events(events):
+        return [
+            event
+            for event in events
+            if event.event_type is AuditEventType.EXCEPTION
+            and event.outcome in {"approved", "rejected"}
+        ]
+
     invalid_cases: list[tuple[str, dict[str, object]]] = [
         ("missing", {"omit_decision": True}),
         ("blank", {"decision": ""}),
@@ -3642,11 +3651,17 @@ def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -
         assert stored is not None
         assert stored.status.value == "pending"
         assert store.list_audit_events() == audit_baseline
+        assert _exception_outcome_events(store.list_audit_events()) == _exception_outcome_events(
+            audit_baseline
+        )
         reopened = PlannerProposalStore(state_path=state_path)
         persisted = reopened.lookup_exception_request(draft_id, exception_index=0)
         assert persisted is not None
         assert persisted.status.value == "pending"
         assert reopened.list_audit_events() == audit_baseline
+        assert _exception_outcome_events(reopened.list_audit_events()) == _exception_outcome_events(
+            audit_baseline
+        )
 
     approved = _decide_exception(client, draft_id, 0, approver, decision="approve")
     assert approved.status_code == 303

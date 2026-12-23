@@ -1146,6 +1146,51 @@ def test_exception_decision_rejects_foreign_namespace(
     store.close()
 
 
+def test_exception_decision_rejects_blank_without_mutating_receipt(app_client, tmp_path) -> None:
+    client, store = app_client
+    draft = prepare(client)
+    draft_id = draft["draft_id"]
+    created = client.post(
+        f"/portal/review/{draft_id}/exceptions",
+        headers=auth(),
+        data=_exception_form(),
+        follow_redirects=False,
+    )
+    assert created.status_code == 303, created.text
+    audit_baseline = store.list_audit_events()
+    approver_headers = auth("approver", (Permission.VIEW, Permission.APPROVE))
+    url = f"/portal/admin/exceptions/{draft_id}/0/decision?actor_role=approver"
+    for payload in (
+        {"notes": "missing decision"},
+        {"decision": "", "notes": "blank decision"},
+        {"decision": "aprove", "notes": "typo"},
+    ):
+        response = client.post(url, headers=approver_headers, data=payload, follow_redirects=False)
+        assert 400 <= response.status_code < 500, response.text
+        recorded = store.exception_requests_by_draft_id[draft_id][0]
+        assert recorded.status.value == "pending"
+        assert store.list_audit_events() == audit_baseline
+        reopened = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+        try:
+            persisted = reopened.exception_requests_by_draft_id[draft_id][0]
+            assert persisted.status.value == "pending"
+            assert reopened.list_audit_events() == audit_baseline
+        finally:
+            reopened.close()
+
+    approved = client.post(
+        url,
+        headers=approver_headers,
+        data={"decision": "approve", "notes": "Explicit approve"},
+        follow_redirects=False,
+    )
+    assert approved.status_code == 303, approved.text
+    recorded = store.exception_requests_by_draft_id[draft_id][0]
+    assert recorded.status.value == "approved"
+    assert recorded.approval.approver_id == "approver"
+    store.close()
+
+
 @pytest.mark.parametrize("decision", ["approve", "reject"])
 def test_exception_decision_reaches_typed_planner_readback(app_client, tmp_path, decision):
     client, store = app_client
