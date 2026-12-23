@@ -41,6 +41,7 @@ from .exception_decisions import (
     decide_portal_exception,
     escalate_all_draft_exceptions,
     escalate_draft_exceptions,
+    validated_portal_exception_decision,
 )
 from .expense_review import build_expense_review_state
 from .export import ExportService
@@ -2216,36 +2217,6 @@ def register_manager_routes(app: FastAPI, proposal_store: PlannerProposalStore) 
         )
 
 
-def _validated_portal_exception_decision(parsed: dict[str, list[str]]) -> bool:
-    """Require exactly one explicit approve or reject decision value."""
-
-    raw_values = parsed.get("decision")
-    if not raw_values:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Exception decision must be approve or reject.",
-        )
-    stripped = [value.strip() for value in raw_values]
-    if any(not value for value in stripped):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Exception decision must be approve or reject.",
-        )
-    unique = set(stripped)
-    if len(unique) != 1:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Exception decision must include a single approve or reject value.",
-        )
-    decision = unique.pop()
-    if decision not in {"approve", "reject"}:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Exception decision must be approve or reject.",
-        )
-    return decision == "approve"
-
-
 def register_admin_routes(app: FastAPI, proposal_store: PlannerProposalStore) -> None:
     """Register admin exception decision and dashboard routes."""
 
@@ -2271,7 +2242,7 @@ def register_admin_routes(app: FastAPI, proposal_store: PlannerProposalStore) ->
             draft_id,
             exception_index=exception_index,
             auth_context=auth_context,
-            approved=_validated_portal_exception_decision(parsed),
+            approved=validated_portal_exception_decision(parsed),
             notes=parsed.get("notes", [""])[-1].strip() or None,
         )
         review = proposal_store.lookup_manager_review_for_draft(draft_id)
