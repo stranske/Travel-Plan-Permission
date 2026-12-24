@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 from fastapi.testclient import TestClient
-from tests.python.test_http_service import (
+from .test_http_service import (
     AUTH_HEADER,
     _create_portal_draft,
     _get_portal_review,
