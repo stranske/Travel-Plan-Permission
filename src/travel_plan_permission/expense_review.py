@@ -35,15 +35,27 @@ def _format_currency_amount(amount: Decimal) -> str:
     return f"{amount:f}"
 
 
+def _amount_discrepancy_explanation(answers: dict[str, object]) -> str:
+    """Return reviewer notes that explain a claimed amount above the receipt total."""
+
+    for key in ("manager_disposition", "accounting_disposition"):
+        value = answers.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
 def _receipt_review_warnings(
     *,
     expense_amount: Decimal,
     receipt: Receipt,
     receipt_extraction: ReceiptExtractionResult | None,
-) -> list[str]:
-    """Collect reviewer warnings comparing an attached receipt to OCR and claimed amounts."""
+    amount_discrepancy_explanation: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Collect reviewer warnings and validation errors for an attached receipt."""
 
     warnings: list[str] = []
+    validation_errors: list[str] = []
     if receipt_extraction is not None:
         mismatches = [
             name
@@ -60,13 +72,17 @@ def _receipt_review_warnings(
             )
     if expense_amount.is_finite() and receipt.total.is_finite() and expense_amount != receipt.total:
         relation = "exceeds" if expense_amount > receipt.total else "is less than"
-        warnings.append(
+        message = (
             "Amount mismatch: claimed expense amount "
             f"({_format_currency_amount(expense_amount)}) {relation} "
             f"attached receipt total ({_format_currency_amount(receipt.total)}); "
             "verify the discrepancy before reimbursement."
         )
-    return warnings
+        if expense_amount > receipt.total and not (amount_discrepancy_explanation or "").strip():
+            validation_errors.append(message)
+        else:
+            warnings.append(message)
+    return warnings, validation_errors
 
 
 def build_expense_review_state[StoreT](
@@ -127,13 +143,14 @@ def build_expense_review_state[StoreT](
                         paid_by_third_party=bool(answers.get("receipt_paid_by_third_party")),
                     )
                     receipt_state = "attached"
-                    review_warnings.extend(
-                        _receipt_review_warnings(
-                            expense_amount=expense_amount,
-                            receipt=receipt,
-                            receipt_extraction=receipt_extraction,
-                        )
+                    receipt_warnings, receipt_errors = _receipt_review_warnings(
+                        expense_amount=expense_amount,
+                        receipt=receipt,
+                        receipt_extraction=receipt_extraction,
+                        amount_discrepancy_explanation=_amount_discrepancy_explanation(answers),
                     )
+                    review_warnings.extend(receipt_warnings)
+                    validation_errors.extend(receipt_errors)
             else:
                 review_warnings.append(
                     "Receipt missing: reviewers should hold reimbursement until the traveler uploads support."
