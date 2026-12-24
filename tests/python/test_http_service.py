@@ -2400,6 +2400,30 @@ def test_conflicting_chosen_or_lowest_fare_fields_are_flagged(monkeypatch, tmp_p
     store.close()
 
 
+def test_portal_draft_mirrors_itinerary_fare_fields_into_policy_answers(
+    monkeypatch, tmp_path
+) -> None:
+    """The portal form collects each fare once; validation mirrors policy-readiness keys."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore(state_path=tmp_path / "fare-mirror.sqlite3")
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(
+        subject="traveler", permissions=(Permission.VIEW, Permission.CREATE)
+    )
+    payload = _portal_form_payload()
+    payload.pop("selected_fare", None)
+    payload.pop("lowest_fare", None)
+
+    draft_id, _ = _create_portal_draft(client, payload=payload, headers=traveler)
+    draft = store.lookup_portal_draft(draft_id)
+    assert draft is not None
+    assert draft.answers["flight_pref_outbound.roundtrip_cost"] == "455.25"
+    assert draft.answers["lowest_cost_roundtrip"] == "430.00"
+    assert draft.answers["selected_fare"] == "455.25"
+    assert draft.answers["lowest_fare"] == "430.00"
+    store.close()
+
+
 def test_portal_review_allows_optional_fields_to_remain_blank(monkeypatch) -> None:
     _set_runtime_env(monkeypatch)
     client = TestClient(create_app(PlannerProposalStore()))

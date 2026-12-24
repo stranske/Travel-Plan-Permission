@@ -145,7 +145,7 @@ def register_portal_draft_edit_routes(app: FastAPI, proposal_store: PlannerPropo
             return response
         proposal_store.update_portal_draft_for_changes_requested(
             draft_id,
-            answers,
+            review.answers,
             auth_context=auth_context,
             base_answers=draft.answers,
         )

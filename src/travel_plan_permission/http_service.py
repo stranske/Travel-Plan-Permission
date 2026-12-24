@@ -1816,7 +1816,7 @@ def register_portal_routes(
                 ),
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        draft = proposal_store.save_portal_draft(answers)
+        draft = proposal_store.save_portal_draft(review.answers)
         if review.artifacts:
             proposal_store.cache_portal_artifacts(draft.draft_id, review.artifacts)
         response = RedirectResponse(
@@ -1874,7 +1874,7 @@ def register_portal_routes(
                     context=context,
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
-        draft = proposal_store.save_portal_draft(answers, owner=owner)
+        draft = proposal_store.save_portal_draft(review.answers, owner=owner)
         if review.artifacts:
             proposal_store.cache_portal_artifacts(draft.draft_id, review.artifacts)
         response = RedirectResponse(
