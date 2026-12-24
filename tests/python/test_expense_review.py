@@ -3,11 +3,16 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
+import pytest
+import yaml
+
+from travel_plan_permission import expense_review
 from travel_plan_permission.expense_review import (
     _build_report_with_non_reimbursable_policy,
     _evaluate_non_reimbursable_rule,
 )
 from travel_plan_permission.models import ApprovalStatus, ExpenseCategory, ExpenseItem
+from travel_plan_permission.policy import PolicyEngine
 
 
 def test_evaluate_non_reimbursable_rule_blocks_keywords_from_policy_yaml() -> None:
@@ -87,3 +92,58 @@ def test_build_report_suppresses_artifacts_when_policy_blocks() -> None:
     assert artifacts == {}
     assert any("non-reimbursable" in error.lower() for error in validation_errors)
     assert any("Policy block (non_reimbursable)" in warning for warning in review_warnings)
+
+
+def _reimbursable_meal_expense() -> ExpenseItem:
+    return ExpenseItem(
+        category=ExpenseCategory.MEALS,
+        description="Team lunch at airport cafe",
+        amount=Decimal("24.50"),
+        expense_date=date.today(),
+    )
+
+
+def test_build_report_records_error_when_policy_config_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _raise_missing(_: object = None) -> PolicyEngine:
+        raise FileNotFoundError("policy.yaml missing")
+
+    monkeypatch.setattr(expense_review.PolicyEngine, "from_file", staticmethod(_raise_missing))
+    validation_errors: list[str] = []
+    review_warnings: list[str] = []
+
+    report, artifacts = _build_report_with_non_reimbursable_policy(
+        draft_id="draft-policy-missing",
+        expense=_reimbursable_meal_expense(),
+        answers={"trip_id": "TRIP-1", "traveler_name": "Traveler", "cost_center": ""},
+        validation_errors=validation_errors,
+        review_warnings=review_warnings,
+        artifact_builder=lambda **_: {"csv": "ok"},
+    )
+
+    assert report.approval_status in {ApprovalStatus.AUTO_APPROVED, ApprovalStatus.FLAGGED}
+    assert artifacts == {"csv": "ok"}
+    assert any("Policy configuration is unavailable" in error for error in validation_errors)
+    assert review_warnings == []
+
+
+def test_build_report_records_error_when_policy_config_invalid_yaml(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _raise_yaml(_: object = None) -> PolicyEngine:
+        raise yaml.YAMLError("invalid policy yaml")
+
+    monkeypatch.setattr(expense_review.PolicyEngine, "from_file", staticmethod(_raise_yaml))
+    validation_errors: list[str] = []
+
+    _build_report_with_non_reimbursable_policy(
+        draft_id="draft-policy-invalid",
+        expense=_reimbursable_meal_expense(),
+        answers={"trip_id": "TRIP-1", "traveler_name": "Traveler", "cost_center": ""},
+        validation_errors=validation_errors,
+        review_warnings=[],
+        artifact_builder=lambda **_: {},
+    )
+
+    assert any("not valid YAML" in error for error in validation_errors)
