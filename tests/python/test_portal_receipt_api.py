@@ -29,7 +29,7 @@ from travel_plan_permission.policy_api import (
     acceptable_proposal_execution_ids,
     submit_proposal,
 )
-from travel_plan_permission.security import Permission
+from travel_plan_permission.security import AuditEventType, Permission
 
 from .portal_postgres_fixtures import configure_resolved_portal_backend
 from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
@@ -1158,6 +1158,10 @@ def test_exception_decision_rejects_blank_without_mutating_receipt(app_client, t
     )
     assert created.status_code == 303, created.text
     audit_baseline = store.list_audit_events()
+
+    def _exception_audit_events(events):
+        return [event for event in events if event.event_type is AuditEventType.EXCEPTION]
+
     approver_headers = auth("approver", (Permission.VIEW, Permission.APPROVE))
     url = f"/portal/admin/exceptions/{draft_id}/0/decision?actor_role=approver"
     invalid_posts = [
@@ -1171,7 +1175,7 @@ def test_exception_decision_rejects_blank_without_mutating_receipt(app_client, t
     ]
     for entry in invalid_posts:
         if len(entry) == 2 and isinstance(entry[1], str):
-            _case_id, form_body = entry
+            case_id, form_body = entry
             response = client.post(
                 url,
                 headers={**approver_headers, "content-type": "application/x-www-form-urlencoded"},
@@ -1179,19 +1183,25 @@ def test_exception_decision_rejects_blank_without_mutating_receipt(app_client, t
                 follow_redirects=False,
             )
         else:
-            _case_id, payload = entry
+            case_id, payload = entry
             response = client.post(
                 url, headers=approver_headers, data=payload, follow_redirects=False
             )
-        assert response.status_code == 422, response.text
+        assert response.status_code == 422, f"{case_id}: {response.text}"
         recorded = store.exception_requests_by_draft_id[draft_id][0]
         assert recorded.status.value == "pending"
         assert store.list_audit_events() == audit_baseline
+        assert _exception_audit_events(store.list_audit_events()) == _exception_audit_events(
+            audit_baseline
+        )
         reopened = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
         try:
             persisted = reopened.exception_requests_by_draft_id[draft_id][0]
             assert persisted.status.value == "pending"
             assert reopened.list_audit_events() == audit_baseline
+            assert _exception_audit_events(reopened.list_audit_events()) == _exception_audit_events(
+                audit_baseline
+            )
         finally:
             reopened.close()
 
