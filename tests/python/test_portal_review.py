@@ -54,6 +54,45 @@ def _advisory_policy_result() -> PolicyCheckResult:
     )
 
 
+def test_align_portal_fare_answers_mirrors_single_chosen_fare() -> None:
+    aligned = portal_review._align_portal_fare_answers(
+        {"flight_pref_outbound.roundtrip_cost": "512.40"}
+    )
+    assert aligned["flight_pref_outbound.roundtrip_cost"] == "512.40"
+    assert aligned["selected_fare"] == "512.40"
+
+
+def test_align_portal_fare_answers_mirrors_single_lowest_fare() -> None:
+    aligned = portal_review._align_portal_fare_answers({"lowest_cost_roundtrip": "389.90"})
+    assert aligned["lowest_cost_roundtrip"] == "389.90"
+    assert aligned["lowest_fare"] == "389.90"
+
+
+def test_reconcile_portal_fare_posted_fields_drops_stale_policy_fare() -> None:
+    reconciled = portal_review._reconcile_portal_fare_posted_fields(
+        {
+            "flight_pref_outbound.roundtrip_cost": "900.00",
+            "selected_fare": "512.40",
+        },
+        {"flight_pref_outbound.roundtrip_cost"},
+    )
+    assert reconciled["flight_pref_outbound.roundtrip_cost"] == "900.00"
+    assert "selected_fare" not in reconciled
+
+
+def test_portal_fare_field_conflicts_reports_both_pairs() -> None:
+    errors = portal_review._portal_fare_field_conflicts(
+        {
+            "flight_pref_outbound.roundtrip_cost": "900.00",
+            "selected_fare": "512.40",
+            "lowest_cost_roundtrip": "389.90",
+            "lowest_fare": "800.00",
+        }
+    )
+    assert len(errors) == 2
+    assert all("Conflicting fare fields" in message for message in errors)
+
+
 def test_workbook_is_not_generated_for_a_blocking_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
     _set_runtime_env(monkeypatch)
     monkeypatch.setattr(
