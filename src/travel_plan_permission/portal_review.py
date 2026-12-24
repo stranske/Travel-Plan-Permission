@@ -57,6 +57,20 @@ def _portal_decimal_answer(value: object) -> Decimal | None:
     return amount.quantize(Decimal("0.01"))
 
 
+def _align_portal_fare_answers(answers: dict[str, object]) -> dict[str, object]:
+    """Mirror a single fare entry across itinerary and policy-readiness answer keys."""
+
+    aligned = dict(answers)
+    for itinerary_field, policy_field in _PORTAL_FARE_FIELD_PAIRS:
+        itinerary_amount = _portal_decimal_answer(aligned.get(itinerary_field))
+        policy_amount = _portal_decimal_answer(aligned.get(policy_field))
+        if itinerary_amount is not None and policy_amount is None:
+            aligned[policy_field] = aligned[itinerary_field]
+        elif policy_amount is not None and itinerary_amount is None:
+            aligned[itinerary_field] = aligned[policy_field]
+    return aligned
+
+
 def _portal_fare_field_conflicts(answers: dict[str, object]) -> list[str]:
     """Flag disagreeing canonical itinerary fares vs policy-readiness fare answers."""
 
@@ -177,6 +191,7 @@ def portal_validation_state(
     required_fields: tuple[str, ...],
     canonical_payload_builder: Callable[[dict[str, object]], dict[str, object]],
 ) -> PortalReviewState:
+    answers = _align_portal_fare_answers(answers)
     missing_fields = required_field_gaps(answers, required_fields=required_fields)
     next_questions: list[dict[str, object]] = [
         {
