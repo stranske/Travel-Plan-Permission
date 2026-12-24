@@ -35,6 +35,66 @@ def _parse_decimal_input(value: object) -> Decimal:
         raise ValueError("One or more currency amounts are not valid decimal values.") from exc
 
 
+def _build_report_with_non_reimbursable_policy(
+    *,
+    draft_id: str,
+    expense: ExpenseItem,
+    answers: dict[str, object],
+    validation_errors: list[str],
+    review_warnings: list[str],
+    artifact_builder: Callable[..., dict[str, Any]],
+) -> tuple[ExpenseReport, dict[str, object]]:
+    """Evaluate approval and non-reimbursable policy, then build export artifacts."""
+
+    expenses = [expense]
+    non_reimbursable_result: PolicyResult | None
+    try:
+        non_reimbursable_result = _evaluate_non_reimbursable_rule(expenses)
+    except FileNotFoundError:
+        validation_errors.append(
+            "Policy configuration is unavailable; expense policy review cannot be completed."
+        )
+        non_reimbursable_result = None
+    except yaml.YAMLError:
+        validation_errors.append(
+            "Policy configuration is not valid YAML; expense policy review cannot be completed."
+        )
+        non_reimbursable_result = None
+
+    policy_blocks_export = (
+        non_reimbursable_result is not None
+        and not non_reimbursable_result.passed
+        and non_reimbursable_result.severity == Severity.BLOCKING
+    )
+
+    expense_report = ApprovalEngine.from_runtime_config().evaluate_report(
+        ExpenseReport(
+            report_id=f"EXP-{draft_id.upper()}",
+            trip_id=str(answers["trip_id"]),
+            traveler_name=str(answers["traveler_name"]),
+            cost_center=str(answers.get("cost_center") or "") or None,
+            expenses=expenses,
+        )
+    )
+    if policy_blocks_export:
+        assert non_reimbursable_result is not None
+        validation_errors.append(non_reimbursable_result.message)
+        review_warnings.append(
+            "Policy block (non_reimbursable): " + non_reimbursable_result.message
+        )
+        flagged_report = expense_report.model_copy(
+            update={"approval_status": ApprovalStatus.FLAGGED}
+        )
+        return flagged_report, {}
+
+    if expense_report.approval_status == ApprovalStatus.FLAGGED:
+        review_warnings.append(
+            "Policy warning: manager or accounting review is required before reimbursement."
+        )
+    artifacts = artifact_builder(draft_id=draft_id, expense_report=expense_report)
+    return expense_report, artifacts
+
+
 def build_expense_review_state[StoreT](
     draft_id: str,
     answers: dict[str, object],
@@ -130,50 +190,14 @@ def build_expense_review_state[StoreT](
                         else None
                     ),
                 )
-                expenses = [expense]
-                try:
-                    non_reimbursable_result = _evaluate_non_reimbursable_rule(expenses)
-                except FileNotFoundError:
-                    validation_errors.append(
-                        "Policy configuration is unavailable; expense policy review cannot be completed."
-                    )
-                    non_reimbursable_result = None
-                except yaml.YAMLError:
-                    validation_errors.append(
-                        "Policy configuration is not valid YAML; expense policy review cannot be completed."
-                    )
-                    non_reimbursable_result = None
-
-                policy_blocks_export = (
-                    non_reimbursable_result is not None
-                    and not non_reimbursable_result.passed
-                    and non_reimbursable_result.severity == Severity.BLOCKING
+                expense_report, artifacts = _build_report_with_non_reimbursable_policy(
+                    draft_id=draft_id,
+                    expense=expense,
+                    answers=answers,
+                    validation_errors=validation_errors,
+                    review_warnings=review_warnings,
+                    artifact_builder=artifact_builder,
                 )
-
-                expense_report = ApprovalEngine.from_runtime_config().evaluate_report(
-                    ExpenseReport(
-                        report_id=f"EXP-{draft_id.upper()}",
-                        trip_id=str(answers["trip_id"]),
-                        traveler_name=str(answers["traveler_name"]),
-                        cost_center=str(answers.get("cost_center") or "") or None,
-                        expenses=expenses,
-                    )
-                )
-                if policy_blocks_export:
-                    validation_errors.append(non_reimbursable_result.message)
-                    review_warnings.append(
-                        "Policy block (non_reimbursable): " + non_reimbursable_result.message
-                    )
-                    expense_report = expense_report.model_copy(
-                        update={"approval_status": ApprovalStatus.FLAGGED}
-                    )
-                    artifacts = {}
-                else:
-                    if expense_report.approval_status == ApprovalStatus.FLAGGED:
-                        review_warnings.append(
-                            "Policy warning: manager or accounting review is required before reimbursement."
-                        )
-                    artifacts = artifact_builder(draft_id=draft_id, expense_report=expense_report)
         except ValidationError as exc:
             validation_errors.extend(
                 f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
