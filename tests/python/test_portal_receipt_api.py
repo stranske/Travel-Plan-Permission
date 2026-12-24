@@ -1162,11 +1162,20 @@ def test_exception_decision_rejects_blank_without_mutating_receipt(app_client, t
     def _exception_audit_events(events):
         return [event for event in events if event.event_type is AuditEventType.EXCEPTION]
 
+    def _exception_outcome_events(events):
+        return [
+            event
+            for event in events
+            if event.event_type is AuditEventType.EXCEPTION
+            and event.outcome in {"approved", "rejected"}
+        ]
+
     approver_headers = auth("approver", (Permission.VIEW, Permission.APPROVE))
     url = f"/portal/admin/exceptions/{draft_id}/0/decision?actor_role=approver"
     invalid_posts = [
         ("missing", {"notes": "missing decision"}),
         ("blank", {"decision": "", "notes": "blank decision"}),
+        ("whitespace", {"decision": " ", "notes": "whitespace decision"}),
         ("typo", {"decision": "aprove", "notes": "typo"}),
         (
             "conflicting",
@@ -1194,6 +1203,9 @@ def test_exception_decision_rejects_blank_without_mutating_receipt(app_client, t
         assert _exception_audit_events(store.list_audit_events()) == _exception_audit_events(
             audit_baseline
         )
+        assert _exception_outcome_events(store.list_audit_events()) == _exception_outcome_events(
+            audit_baseline
+        )
         reopened = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
         try:
             persisted = reopened.exception_requests_by_draft_id[draft_id][0]
@@ -1202,6 +1214,9 @@ def test_exception_decision_rejects_blank_without_mutating_receipt(app_client, t
             assert _exception_audit_events(reopened.list_audit_events()) == _exception_audit_events(
                 audit_baseline
             )
+            assert _exception_outcome_events(
+                reopened.list_audit_events()
+            ) == _exception_outcome_events(audit_baseline)
         finally:
             reopened.close()
 

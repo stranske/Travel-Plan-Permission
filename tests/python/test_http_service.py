@@ -3639,6 +3639,7 @@ def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -
     invalid_cases: list[tuple[str, dict[str, object]]] = [
         ("missing", {"omit_decision": True}),
         ("blank", {"decision": ""}),
+        ("whitespace", {"decision": " "}),
         ("typo", {"decision": "aprove"}),
         (
             "conflicting",
