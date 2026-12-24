@@ -1709,6 +1709,9 @@ def test_expense_review_flags_amount_vs_receipt_total_mismatch(
         "expense_amount": "477.00",
         "receipt_total": "47.70",
         "receipt_ocr_text": "Pine Street Suites\nTotal: 47.70\n2025-10-09",
+        # Disposition explains the over-receipt claim so the review page shows a warning, not a
+        # validation error (see test_expense_review_validation_error_when_expense_exceeds_receipt_*).
+        "manager_disposition": "Approved bundled resort fees beyond receipt scan total.",
     }
     exceeds_response = client.post(
         "/portal/expenses/review",
