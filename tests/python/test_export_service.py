@@ -292,6 +292,18 @@ class TestExportService:
         assert elapsed < 5, f"Exports took too long: {elapsed:.2f}s"
 
 
+@pytest.mark.parametrize(
+    ("currency", "expected_format"),
+    [
+        ("USD", "$#,##0.00"),
+        ("CAD", "[$CAD ]#,##0.00"),
+        ("EUR", "[$EUR ]#,##0.00"),
+    ],
+)
+def test_excel_amount_number_format_matches_iso_code(currency: str, expected_format: str) -> None:
+    assert export_module._excel_amount_number_format(currency) == expected_format
+
+
 def test_non_usd_expense_not_formatted_as_usd_dollars(receipt_hosted_delivery) -> None:
     """Foreign-currency Excel amounts must not use the USD dollar number format."""
     service = ExportService(receipt_delivery=receipt_hosted_delivery)
