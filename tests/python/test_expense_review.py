@@ -39,6 +39,23 @@ def test_evaluate_non_reimbursable_rule_passes_reimbursable_meal() -> None:
     assert result.passed
 
 
+def test_evaluate_non_reimbursable_rule_blocks_alcohol_from_policy_yaml() -> None:
+    """Blocked keywords must come from config/policy.yaml via PolicyEngine, not local lists."""
+
+    expense = ExpenseItem(
+        category=ExpenseCategory.MEALS,
+        description="Conference dinner with alcohol tasting",
+        amount=Decimal("62.00"),
+        expense_date=date.today(),
+    )
+
+    result = _evaluate_non_reimbursable_rule([expense])
+
+    assert result is not None
+    assert not result.passed
+    assert "alcohol" in result.message.lower()
+
+
 def test_build_report_suppresses_artifacts_when_policy_blocks() -> None:
     expense = ExpenseItem(
         category=ExpenseCategory.MEALS,
