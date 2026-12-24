@@ -2469,6 +2469,37 @@ def test_draft_correction_reconciles_stale_policy_fare_before_validation(
     store.close()
 
 
+def test_draft_correction_rejects_conflicting_fare_fields(monkeypatch, tmp_path) -> None:
+    """Correction posts with disagreeing itinerary and policy fares must not save."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore(state_path=tmp_path / "fare-edit-conflict.sqlite3")
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(
+        subject="traveler", permissions=(Permission.VIEW, Permission.CREATE)
+    )
+    manager = _bootstrap_auth_header(
+        subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
+    )
+    draft_id = _draft_in_changes_requested(client, store, _portal_form_payload(), traveler, manager)
+    before = store.lookup_portal_draft(draft_id).answers
+    edited = client.post(
+        f"/portal/draft/{draft_id}/edit",
+        headers=traveler,
+        data={
+            **_portal_form_payload(),
+            "flight_pref_outbound.roundtrip_cost": "900.00",
+            "selected_fare": "512.40",
+            "lowest_cost_roundtrip": "389.90",
+            "lowest_fare": "800.00",
+        },
+    )
+
+    assert edited.status_code == 400
+    assert "Conflicting fare fields" in edited.text
+    assert store.lookup_portal_draft(draft_id).answers == before
+    store.close()
+
+
 def test_portal_review_allows_optional_fields_to_remain_blank(monkeypatch) -> None:
     _set_runtime_env(monkeypatch)
     client = TestClient(create_app(PlannerProposalStore()))
