@@ -22,6 +22,7 @@ from .test_http_service import (
     AUTH_HEADER,
     _create_portal_draft,
     _get_portal_review,
+    _portal_form_payload,
     _seed_manager_review,
     _set_runtime_env,
 )
@@ -92,6 +93,31 @@ def test_portal_fare_field_conflicts_reports_both_pairs() -> None:
     )
     assert len(errors) == 2
     assert all("Conflicting fare fields" in message for message in errors)
+
+
+def test_portal_validation_state_rejects_conflicting_fare_pairs() -> None:
+    """Conflicting itinerary vs policy fares must block canonical payload construction."""
+    from travel_plan_permission.http_service import (
+        _PORTAL_REQUIRED_FIELDS,
+        _canonical_payload_from_answers,
+    )
+
+    answers = {
+        **_portal_form_payload(),
+        "flight_pref_outbound.roundtrip_cost": "900.00",
+        "selected_fare": "512.40",
+        "lowest_cost_roundtrip": "389.90",
+        "lowest_fare": "800.00",
+    }
+    state = portal_review.portal_validation_state(
+        answers,
+        required_fields=_PORTAL_REQUIRED_FIELDS,
+        canonical_payload_builder=_canonical_payload_from_answers,
+    )
+
+    assert state.canonical_plan is None
+    assert state.canonical_payload is None
+    assert any("Conflicting fare fields" in message for message in state.validation_errors)
 
 
 def test_workbook_is_not_generated_for_a_blocking_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
