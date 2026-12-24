@@ -5,12 +5,12 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
 
 from .models import ExceptionRequest, InvalidExceptionTransition
 from .planner_auth import PlannerAuthContext
-from .portal_receipts import identity_namespace
-from .security import AuditEventType
+from .portal_receipts import identity_namespace, portal_draft_visible
+from .security import AuditEventType, Permission
 
 if TYPE_CHECKING:
     from .http_service import PlannerProposalStore
@@ -161,3 +161,33 @@ def decide_portal_exception(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+
+
+def exception_decision_redirect_url(
+    request: Request,
+    proposal_store: PlannerProposalStore,
+    draft_id: str,
+    auth_context: PlannerAuthContext,
+    *,
+    actor_role: str,
+) -> str:
+    """Send the decider to a page their own permissions can open after the decision.
+
+    Before submission there is no manager review, and the admin console needs
+    ``CONFIGURE``, which approvers and finance admins do not hold.
+    """
+
+    review = proposal_store.lookup_manager_review_for_draft(draft_id)
+    if review is not None:
+        url = request.url_for("portal_manager_review_detail", review_id=review.review_id)
+        return f"{url}?actor_role={actor_role}"
+    if auth_context.can(Permission.CONFIGURE):
+        return f"{request.url_for('portal_admin_dashboard')}?actor_role={actor_role}"
+    draft = proposal_store.lookup_portal_draft(draft_id)
+    if (
+        draft is not None
+        and auth_context.can(Permission.VIEW)
+        and portal_draft_visible(draft, auth_context)
+    ):
+        return str(request.url_for("portal_review_detail", draft_id=draft_id))
+    return str(request.url_for("portal_manager_review_queue"))

@@ -2988,6 +2988,99 @@ def test_approved_advance_booking_exception_unblocks_submit_and_downloads(
         assert itinerary.json()["detail"]["blocking_codes"] == ["ADV-001"]
 
 
+def _role_auth_header(subject: str, role: RoleName) -> dict[str, str]:
+    return _bootstrap_auth_header(
+        subject=subject,
+        permissions=tuple(sorted(DEFAULT_ROLES[role].permissions, key=lambda p: p.value)),
+    )
+
+
+def test_exception_decision_redirect_succeeds_for_approver_without_configure(
+    monkeypatch,
+) -> None:
+    """A pre-submission decision must land on a page the decider is allowed to open."""
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+    traveler = _role_auth_header("traveler-1", RoleName.TRAVELER)
+    cases = [
+        ("approver-1", RoleName.APPROVER, "approver", "/portal/review/{draft_id}"),
+        ("finance-1", RoleName.FINANCE_ADMIN, "finance_admin", "/portal/review/{draft_id}"),
+        ("system-1", RoleName.SYSTEM_ADMIN, "approver", "/portal/admin"),
+    ]
+    for subject, role, actor_role, expected_path in cases:
+        draft_id, _location = _create_portal_draft(
+            client,
+            payload=_short_notice_portal_payload("Denver, CO", 3),
+            headers=traveler,
+        )
+        _seed_tiered_exception(
+            client, draft_id, traveler, exception_type="advance_booking", amount="450"
+        )
+        assert store.lookup_manager_review_for_draft(draft_id) is None
+
+        decision = client.post(
+            f"/portal/admin/exceptions/{draft_id}/0/decision?actor_role={actor_role}",
+            headers=_role_auth_header(subject, role),
+            data={"decision": "approve", "notes": "Approved"},
+            follow_redirects=True,
+        )
+
+        assert [hop.status_code for hop in decision.history] == [303], role
+        assert decision.status_code == 200, (role, decision.text)
+        assert decision.url.path == expected_path.format(draft_id=draft_id), role
+        assert store.list_exception_requests(draft_id)[0].status == ExceptionStatus.APPROVED
+
+
+def test_manager_decision_redirects_stay_open_to_approver_without_configure(
+    monkeypatch,
+) -> None:
+    """After submission, every approver decision redirect resolves to a 200 page."""
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+    traveler = _role_auth_header("traveler-1", RoleName.TRAVELER)
+    approver = _role_auth_header("approver-1", RoleName.APPROVER)
+    draft_id, _location = _create_portal_draft(
+        client,
+        payload=_short_notice_portal_payload("Denver, CO", 3),
+        headers=traveler,
+    )
+    _seed_tiered_exception(
+        client, draft_id, traveler, exception_type="advance_booking", amount="450"
+    )
+    _seed_tiered_exception(
+        client, draft_id, traveler, exception_type="advance_booking", amount="300"
+    )
+    assert _decide_exception(client, draft_id, 0, approver).status_code == 303
+    submit = client.post(f"/portal/review/{draft_id}/submit", headers=traveler)
+    assert submit.status_code == 200, submit.text
+    review = store.lookup_manager_review_for_draft(draft_id)
+    assert review is not None
+    review_path = f"/portal/manager/reviews/{review.review_id}"
+
+    exception_decision = client.post(
+        f"/portal/admin/exceptions/{draft_id}/1/decision?actor_role=approver",
+        headers=approver,
+        data={"decision": "reject", "notes": "Second request not needed."},
+        follow_redirects=True,
+    )
+    assert exception_decision.status_code == 200, exception_decision.text
+    assert exception_decision.url.path == review_path
+
+    review_decision = client.post(
+        f"{review_path}/decision?actor_role=approver",
+        headers=approver,
+        data={"action": "approve", "rationale": "Within policy."},
+        follow_redirects=True,
+    )
+    assert [hop.status_code for hop in review_decision.history] == [303]
+    assert review_decision.status_code == 200, review_decision.text
+    assert review_decision.url.path == review_path
+
+
 def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
     """Routed exception levels must be backed by authenticated tier entitlement."""
 

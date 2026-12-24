@@ -41,6 +41,7 @@ from .exception_decisions import (
     decide_portal_exception,
     escalate_all_draft_exceptions,
     escalate_draft_exceptions,
+    exception_decision_redirect_url,
 )
 from .expense_review import build_expense_review_state
 from .export import ExportService
@@ -2244,16 +2245,14 @@ def register_admin_routes(app: FastAPI, proposal_store: PlannerProposalStore) ->
             approved=parsed.get("decision", ["reject"])[-1].strip() == "approve",
             notes=parsed.get("notes", [""])[-1].strip() or None,
         )
-        review = proposal_store.lookup_manager_review_for_draft(draft_id)
-        resolved_role = _resolve_role_view(actor_role).role.value
-        if review is not None:
-            return RedirectResponse(
-                url=str(request.url_for("portal_manager_review_detail", review_id=review.review_id))
-                + f"?actor_role={resolved_role}",
-                status_code=status.HTTP_303_SEE_OTHER,
-            )
         return RedirectResponse(
-            url=str(request.url_for("portal_admin_dashboard")) + f"?actor_role={resolved_role}",
+            url=exception_decision_redirect_url(
+                request,
+                proposal_store,
+                draft_id,
+                auth_context,
+                actor_role=_resolve_role_view(actor_role).role.value,
+            ),
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
