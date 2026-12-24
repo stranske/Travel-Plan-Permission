@@ -57,6 +57,23 @@ def _portal_decimal_answer(value: object) -> Decimal | None:
     return amount.quantize(Decimal("0.01"))
 
 
+def _reconcile_portal_fare_posted_fields(
+    answers: dict[str, object],
+    posted_fields: set[str],
+) -> dict[str, object]:
+    """Drop stale mirrored fare keys when the form posted only one side of a pair."""
+
+    reconciled = dict(answers)
+    for itinerary_field, policy_field in _PORTAL_FARE_FIELD_PAIRS:
+        itinerary_posted = itinerary_field in posted_fields
+        policy_posted = policy_field in posted_fields
+        if itinerary_posted and not policy_posted:
+            reconciled.pop(policy_field, None)
+        elif policy_posted and not itinerary_posted:
+            reconciled.pop(itinerary_field, None)
+    return reconciled
+
+
 def _align_portal_fare_answers(answers: dict[str, object]) -> dict[str, object]:
     """Mirror a single fare entry across itinerary and policy-readiness answer keys."""
 

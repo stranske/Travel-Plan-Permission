@@ -5316,10 +5316,12 @@ def test_draft_correction_policy_blocking_change_invalidates_stale_artifacts(
 
     blocking_payload = {
         **payload,
-        "selected_fare": "900.00",
-        "lowest_fare": "300.00",
+        "flight_pref_outbound.roundtrip_cost": "900.00",
+        "lowest_cost_roundtrip": "300.00",
         "fare_evidence_attached": "false",
     }
+    blocking_payload.pop("selected_fare", None)
+    blocking_payload.pop("lowest_fare", None)
     edited = client.post(
         f"/portal/draft/{draft_id}/edit",
         headers=traveler,
