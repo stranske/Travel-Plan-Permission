@@ -80,11 +80,17 @@ def _row(result: PolicyResult | ValidationResult) -> str:
         # Convert ValidationSeverity to a string that matches our CSS classes
         severity_str = result.severity.value
         # For validation results, outcome is derived from is_blocking
-        outcome = "FAILED" if result.is_blocking else "PASSED"
+        # Use lowercase for CSS class names, and display severity for non-blocking
+        if result.is_blocking:
+            outcome = "FAILED"
+            outcome_class = "failed"
+        else:
+            # Non-blocking: display the severity level, not "PASSED"
+            outcome = outcome_class = severity_str
         return (
             "<tr>"
             f'<td class="rule">{html.escape(result.code)}</td>'
-            f'<td class="outcome outcome-{html.escape(outcome)}">'
+            f'<td class="outcome outcome-{html.escape(outcome_class)}">'
             f"{html.escape(outcome)}</td>"
             f'<td class="severity">{html.escape(severity_str)}</td>'
             f'<td class="message">{html.escape(result.message)}</td>'
@@ -143,6 +149,7 @@ th, td {{ border: 1px solid #d4d4d4; padding: 0.45rem 0.6rem;
 th {{ background: #f4f4f5; }}
 .outcome-failed, .outcome-missing_data {{ font-weight: 700; color: #7f1d1d; }}
 .outcome-passed {{ color: #14532d; }}
+.outcome-warning {{ color: #92400e; }}
 .meta {{ color: #52525b; font-size: 0.88rem; }}
 </style>
 </head>

@@ -172,7 +172,7 @@ def test_cli_rejects_non_object_json(payload, tmp_path: Path) -> None:
     assert not output.exists()
 
 
-def test_report_verdict_matches_check_trip_plan_with_budget_violation(renderer, tmp_path: Path) -> None:
+def test_report_verdict_matches_check_trip_plan_with_budget_violation(renderer, tmp_path: Path, capsys) -> None:
     """The offline HTML report must apply the same budget validation as the planner.
 
     This test creates a trip plan with lodging of $3000 (exceeds the $2500 limit in
@@ -208,12 +208,16 @@ def test_report_verdict_matches_check_trip_plan_with_budget_violation(renderer, 
     assert "BUD-001" in markup
 
     # Assert the CLI output also has the correct verdict
+    captured = capsys.readouterr()
+    assert captured.out.startswith(f"{expected_verdict} — wrote")
+
+    # Also verify evaluate_plan returns the correct verdict
     plan_out, policy_results, validation_results = renderer.evaluate_plan(payload)
     cli_verdict = renderer.verdict_for(policy_results, validation_results)
     assert cli_verdict == expected_verdict
 
 
-def test_report_verdict_matches_check_trip_plan_within_budget(renderer, tmp_path: Path) -> None:
+def test_report_verdict_matches_check_trip_plan_within_budget(renderer, tmp_path: Path, capsys) -> None:
     """Control test: the $610 lodging from the original fixture stays COMPLIANT.
 
     This test verifies that trips within budget limits pass both the planner's
@@ -244,6 +248,59 @@ def test_report_verdict_matches_check_trip_plan_within_budget(renderer, tmp_path
     assert "BUD-001" not in markup
 
     # Assert the CLI output also has the correct verdict
+    captured = capsys.readouterr()
+    assert captured.out.startswith(f"{expected_verdict} — wrote")
+
+    # Also verify evaluate_plan returns the correct verdict
     plan_out, policy_results, validation_results = renderer.evaluate_plan(payload)
     cli_verdict = renderer.verdict_for(policy_results, validation_results)
     assert cli_verdict == expected_verdict
+
+
+def test_report_verdict_with_advisory_validation(renderer, tmp_path: Path, capsys) -> None:
+    """Advisory-only validation violations must render as warnings, not as PASSED.
+
+    This test creates a trip plan with a duration that exceeds the advisory limit
+    (DUR-001, 14 days) but stays within budget. The validation result should appear
+    in the HTML with its severity (warning) and not be marked as PASSED, while the
+    overall verdict stays COMPLIANT since the violation is non-blocking.
+    """
+
+    # Build the payload from proposal_submission.json with date adjustment
+    payload = _proposal_submission_trip_plan()
+    # Modify to have a long trip (15 days exceeds the 14-day advisory limit)
+    # Original: depart 2027-06-15, return 2027-06-18 (3 days)
+    # New: depart 2027-06-15, return 2027-07-01 (16 days total)
+    payload["departure_date"] = "2027-06-15"
+    payload["return_date"] = "2027-07-01"
+    # Keep costs within limits
+    payload["estimated_cost"] = 1190.5
+
+    # Get the expected verdict from check_trip_plan (should be COMPLIANT since non-blocking)
+    plan = load_trip_plan_input(payload).plan
+    check_result = check_trip_plan(plan)
+    expected_verdict = "BLOCKED" if check_result.status == "fail" else "COMPLIANT"
+
+    # Render the HTML report
+    output = tmp_path / "policy-report-advisory.html"
+    input_file = tmp_path / "input3.json"
+    input_file.write_text(json.dumps(payload), encoding="utf-8")
+    assert renderer.main([str(input_file), str(output)]) == 0
+
+    markup = output.read_text(encoding="utf-8")
+
+    # Overall verdict should be COMPLIANT (no blocking violations)
+    assert f'<span class="verdict verdict-{expected_verdict}">{expected_verdict}</span>' in markup
+
+    # DUR-001 should appear in the markup (validation rule code)
+    assert "DUR-001" in markup
+
+    # The advisory violation should be rendered with its severity (warning), not as PASSED
+    assert "outcome-warning" in markup
+    # Make sure we don't have PASSED for the advisory violation
+    # The row should show "warning" as the outcome, not "PASSED"
+    assert 'class="outcome outcome-warning">warning</td>' in markup
+
+    # Assert the CLI output also has the correct verdict
+    captured = capsys.readouterr()
+    assert captured.out.startswith(f"{expected_verdict} — wrote")
