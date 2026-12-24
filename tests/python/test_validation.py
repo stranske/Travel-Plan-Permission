@@ -20,6 +20,7 @@ from travel_plan_permission.validation import (
     ProviderApprovalRule,
     ValidationResult,
     ValidationSeverity,
+    _destination_components,
 )
 
 
@@ -137,6 +138,21 @@ def test_shipped_advance_booking_rule_treats_foreign_destinations_as_internation
     assert len(advance_results) == 1
     assert advance_results[0].is_blocking
     assert "at least 14 days" in advance_results[0].message
+
+
+@pytest.mark.parametrize(
+    ("destination", "expected_components"),
+    [
+        ("Toronto, ON, Canada 80202", {"toronto", "on", "canada"}),
+        ("Tokyo, Japan 10001", {"tokyo", "japan"}),
+        ("International Falls, MN 56649", {"international falls", "mn"}),
+        ("New Canada, ME 04426", {"new canada", "me"}),
+    ],
+)
+def test_destination_components_strip_trailing_zip_from_segments(
+    destination: str, expected_components: set[str]
+) -> None:
+    assert _destination_components(destination) == expected_components
 
 
 def test_canonical_foreign_destination_with_zip_triggers_adv_001() -> None:
