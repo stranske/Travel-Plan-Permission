@@ -2398,6 +2398,37 @@ def test_conflicting_chosen_or_lowest_fare_fields_are_flagged(monkeypatch, tmp_p
     store.close()
 
 
+def test_handoff_draft_rejects_conflicting_fare_fields(monkeypatch) -> None:
+    """Trip-planner handoff saves must reject divergent itinerary and policy fare pairs."""
+    _set_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+    prefill = client.post(
+        "/portal/handoff",
+        data={"business_purpose": "Regional partner summit"},
+    )
+    assert prefill.status_code == 200
+
+    payload = _portal_form_payload()
+    payload.update(
+        {
+            "flight_pref_outbound.roundtrip_cost": "900.00",
+            "selected_fare": "512.40",
+            "lowest_cost_roundtrip": "389.90",
+            "lowest_fare": "800.00",
+        }
+    )
+    response = client.post("/portal/handoff/draft", data=payload)
+
+    assert response.status_code == 400
+    assert 'data-template="validation-feedback"' in response.text
+    assert store.portal_drafts_by_id == {}
+    assert "Conflicting fare fields" in response.text
+    assert (
+        "flight_pref_outbound.roundtrip_cost is 900.00 but selected_fare is 512.40" in response.text
+    )
+
+
 def test_portal_draft_mirrors_itinerary_fare_fields_into_policy_answers(
     monkeypatch, tmp_path
 ) -> None:
