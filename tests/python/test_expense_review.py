@@ -1,0 +1,58 @@
+"""Unit tests for expense-review warning helpers."""
+
+from datetime import date
+from decimal import Decimal
+
+from travel_plan_permission.expense_review import _receipt_review_warnings
+from travel_plan_permission.receipts import Receipt, ReceiptExtractionResult
+
+
+def _receipt(*, total: str) -> Receipt:
+    return Receipt.from_manual_entry(
+        total=Decimal(total),
+        date=date(2025, 10, 9),
+        vendor="Pine Street Suites",
+        file_reference="receipt.pdf",
+        file_size_bytes=1024,
+    )
+
+
+def test_receipt_review_warnings_flags_expense_over_receipt_total() -> None:
+    warnings = _receipt_review_warnings(
+        expense_amount=Decimal("477.00"),
+        receipt=_receipt(total="47.70"),
+        receipt_extraction=None,
+    )
+
+    assert warnings == [
+        "Amount mismatch: claimed expense amount (477.00) exceeds "
+        "attached receipt total (47.70); verify the discrepancy before reimbursement."
+    ]
+
+
+def test_receipt_review_warnings_flags_expense_under_receipt_total() -> None:
+    warnings = _receipt_review_warnings(
+        expense_amount=Decimal("50.00"),
+        receipt=_receipt(total="80.00"),
+        receipt_extraction=None,
+    )
+
+    assert warnings == [
+        "Amount mismatch: claimed expense amount (50.00) is less than "
+        "attached receipt total (80.00); verify the discrepancy before reimbursement."
+    ]
+
+
+def test_receipt_review_warnings_silent_when_amounts_match() -> None:
+    warnings = _receipt_review_warnings(
+        expense_amount=Decimal("80.00"),
+        receipt=_receipt(total="80.00"),
+        receipt_extraction=ReceiptExtractionResult(
+            text="Pine Street Suites\nTotal: 80.00\n2025-10-09",
+            total=Decimal("80.00"),
+            date=date(2025, 10, 9),
+            vendor="Pine Street Suites",
+        ),
+    )
+
+    assert warnings == []
