@@ -123,7 +123,7 @@ def register_portal_draft_edit_routes(app: FastAPI, proposal_store: PlannerPropo
             try:
                 _apply_policy_answers(
                     canonical_trip_plan_to_model(review.canonical_plan),
-                    answers,
+                    review.answers,
                 )
             except ValidationError as exc:
                 review = replace(review, validation_errors=_review_validation_errors(exc))
