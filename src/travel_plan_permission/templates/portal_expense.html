@@ -112,11 +112,25 @@
           {% endif %}
 
           {% if review.validation_errors %}
-            <div class="callout" style="margin-top: 16px;">
+            <div class="callout warn" role="alert" style="margin-top: 16px;">
               <h3>Validation notes</h3>
               <ul>
                 {% for error in review.validation_errors %}
                   <li>{{ error }}</li>
+                {% endfor %}
+              </ul>
+            </div>
+          {% endif %}
+
+          {% if review.review_warnings %}
+            <div class="callout warn" role="alert" style="margin-top: 16px;">
+              <div class="label-row">
+                <h3>Reviewer warnings</h3>
+                <span class="badge warn">{{ review.review_warnings|length }} warning{% if review.review_warnings|length != 1 %}s{% endif %}</span>
+              </div>
+              <ul>
+                {% for warning in review.review_warnings %}
+                  <li>{{ warning }}</li>
                 {% endfor %}
               </ul>
             </div>
@@ -136,17 +150,6 @@
               </dl>
             {% endif %}
           </div>
-
-          {% if review.review_warnings %}
-            <div class="callout" style="margin-top: 16px;">
-              <h3>Reviewer warnings</h3>
-              <ul>
-                {% for warning in review.review_warnings %}
-                  <li>{{ warning }}</li>
-                {% endfor %}
-              </ul>
-            </div>
-          {% endif %}
         {% else %}
           <p style="margin-top: 10px;">Save a draft to see receipt coverage, policy warnings, and accounting handoff artifacts.</p>
         {% endif %}
