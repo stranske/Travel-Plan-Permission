@@ -320,6 +320,7 @@ _EXPENSE_FIELDS: tuple[str, ...] = (
     "cost_center",
     "expense_description",
     "expense_category",
+    "expense_currency",
     "expense_amount",
     "expense_date",
     "expense_vendor",
@@ -352,6 +353,7 @@ _EXPENSE_STATUS_OPTIONS: tuple[str, ...] = (
     "export_ready",
     "reimbursed",
 )
+_EXPENSE_CURRENCY_OPTIONS: tuple[str, ...] = ("USD", "CAD", "EUR", "GBP")
 
 
 def _route_identifier(request: Request) -> str:
@@ -1643,6 +1645,7 @@ def _expense_template_context(
         "answers": answers,
         "review": review,
         "expense_categories": tuple(category.value for category in ExpenseCategory),
+        "expense_currency_options": _EXPENSE_CURRENCY_OPTIONS,
         "reimbursement_status_options": _EXPENSE_STATUS_OPTIONS,
     }
 

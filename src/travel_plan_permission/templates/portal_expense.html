@@ -44,6 +44,14 @@
                   {% endfor %}
                 </select>
               </label>
+              <label>
+                <div class="label-row"><span>Currency</span><span class="optional">Defaults to USD</span></div>
+                <select name="expense_currency">
+                  {% for option in expense_currency_options %}
+                    <option value="{{ option }}" {% if (answers.get('expense_currency') or 'USD') == option %}selected{% endif %}>{{ option }}</option>
+                  {% endfor %}
+                </select>
+              </label>
               <label><div class="label-row"><span>Amount</span></div><input type="number" step="0.01" name="expense_amount" value="{{ answers.get('expense_amount', '') }}" /></label>
               <label><div class="label-row"><span>Expense date</span></div><input type="date" name="expense_date" value="{{ answers.get('expense_date', '') }}" /></label>
               <label><div class="label-row"><span>Vendor</span><span class="optional">Optional</span></div><input name="expense_vendor" value="{{ answers.get('expense_vendor', '') }}" /></label>

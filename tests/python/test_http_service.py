@@ -1579,6 +1579,9 @@ def test_expense_portal_form_renders() -> None:
     assert response.status_code == 200
     assert "Prepare an expense report from an approved request." in response.text
     assert "Receipt intake" in response.text
+    assert 'name="expense_currency"' in response.text
+    assert '<option value="USD"' in response.text
+    assert '<option value="CAD"' in response.text
 
 
 def test_expense_portal_review_surfaces_missing_receipt_warning(
@@ -2289,7 +2292,26 @@ def test_expense_review_state_emits_artifacts_when_linkage_valid(
     ]
     assert linkage_errors == []
     assert state.expense_report is not None
+    assert state.expense_report.expenses[0].currency == "USD"
     assert state.artifacts != {}
+
+
+def test_expense_review_state_honors_selected_currency(
+    receipt_hosted_delivery,
+) -> None:
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    answers = {**_expense_form_payload(), "expense_currency": "EUR"}
+
+    state = http_service._expense_review_state(
+        "draft-410",
+        answers,
+        proposal_store=store,
+        export_service=http_service.ExportService(receipt_delivery=receipt_hosted_delivery),
+    )
+
+    assert state.expense_report is not None
+    assert state.expense_report.expenses[0].currency == "EUR"
 
 
 def test_expense_portal_detail_surfaces_validation_errors_when_approval_rescinded(
