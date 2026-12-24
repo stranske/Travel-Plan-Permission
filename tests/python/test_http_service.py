@@ -251,8 +251,6 @@ def _portal_form_payload() -> dict[str, str]:
         "parking_estimate": "35.00",
         "event_registration_cost": "320.00",
         "booking_date": booking_date.isoformat(),
-        "selected_fare": "455.25",
-        "lowest_fare": "430.00",
         "cabin_class": "economy",
         "flight_duration_hours": "2.5",
         "fare_evidence_attached": "true",
@@ -2454,8 +2452,10 @@ def test_portal_review_allows_optional_fields_to_remain_blank(monkeypatch) -> No
 
     assert response.status_code == 200
     assert 'data-template="review-summary"' in response.text
-    assert "Generated artifacts" in response.text
     assert "Missing required inputs" not in response.text
+    # Without a lowest roundtrip fare, policy comparison may block artifact generation.
+    assert "Policy-lite posture" in response.text
+    assert "Generated artifacts" not in response.text
 
 
 def test_portal_review_persists_policy_readiness_answers(monkeypatch) -> None:
