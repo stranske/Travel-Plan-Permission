@@ -4,13 +4,6 @@ from copy import deepcopy
 
 import pytest
 from fastapi.testclient import TestClient
-from .test_http_service import (
-    AUTH_HEADER,
-    _create_portal_draft,
-    _get_portal_review,
-    _seed_manager_review,
-    _set_runtime_env,
-)
 
 from travel_plan_permission import portal_review
 from travel_plan_permission.http_service import (
@@ -23,6 +16,14 @@ from travel_plan_permission.review_workflow import (
     ReviewAction,
     ReviewStatus,
     apply_review_action,
+)
+
+from .test_http_service import (
+    AUTH_HEADER,
+    _create_portal_draft,
+    _get_portal_review,
+    _seed_manager_review,
+    _set_runtime_env,
 )
 
 
