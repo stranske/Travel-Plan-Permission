@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable
 from datetime import date
 from decimal import Decimal
@@ -16,6 +17,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from .config_loader import YamlConfigLoaderMixin, load_rules
 from .models import ExpenseCategory
 from .providers import ProviderRegistry, provider_type_for_category
+
+# Portal destinations end with the traveler-entered ZIP ("London, United Kingdom 98101").
+_TRAILING_ZIP = re.compile(r"\s+[0-9]{5}(?:-[0-9]{4})?$")
 
 if TYPE_CHECKING:
     from .models import TripPlan
@@ -114,7 +118,10 @@ class AdvanceBookingRule(ValidationRule):
     )
 
     def _is_international(self, plan: TripPlan) -> bool:
-        components = {component.strip().casefold() for component in plan.destination.split(",")}
+        components = {
+            _TRAILING_ZIP.sub("", component.strip()).casefold()
+            for component in plan.destination.split(",")
+        }
         return any(
             keyword.strip() and keyword.strip().casefold() in components
             for keyword in self.international_destinations
