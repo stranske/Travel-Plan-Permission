@@ -2422,6 +2422,53 @@ def test_portal_draft_mirrors_itinerary_fare_fields_into_policy_answers(
     store.close()
 
 
+def test_draft_correction_reconciles_stale_policy_fare_before_validation(
+    monkeypatch, tmp_path
+) -> None:
+    """Legacy stored policy fares must not block correction when only itinerary fares post."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore(state_path=tmp_path / "fare-edit-reconcile.sqlite3")
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(
+        subject="traveler", permissions=(Permission.VIEW, Permission.CREATE)
+    )
+    manager = _bootstrap_auth_header(
+        subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
+    )
+    payload = _portal_form_payload()
+    draft_id = _draft_in_changes_requested(client, store, payload, traveler, manager)
+    draft = store.lookup_portal_draft(draft_id)
+    assert draft is not None
+    store.portal_drafts_by_id[draft_id] = replace(
+        draft,
+        answers={
+            **draft.answers,
+            "selected_fare": "512.40",
+            "lowest_fare": "800.00",
+        },
+    )
+    browser_post = {
+        key: value for key, value in payload.items() if key not in {"selected_fare", "lowest_fare"}
+    }
+    browser_post["flight_pref_outbound.roundtrip_cost"] = "500.00"
+    browser_post["lowest_cost_roundtrip"] = "410.00"
+
+    edited = client.post(
+        f"/portal/draft/{draft_id}/edit",
+        headers=traveler,
+        data=browser_post,
+        follow_redirects=False,
+    )
+
+    assert edited.status_code == 303
+    answers = store.lookup_portal_draft(draft_id).answers
+    assert answers["flight_pref_outbound.roundtrip_cost"] == "500.00"
+    assert answers["selected_fare"] == "500.00"
+    assert answers["lowest_cost_roundtrip"] == "410.00"
+    assert answers["lowest_fare"] == "410.00"
+    store.close()
+
+
 def test_portal_review_allows_optional_fields_to_remain_blank(monkeypatch) -> None:
     _set_runtime_env(monkeypatch)
     client = TestClient(create_app(PlannerProposalStore()))
