@@ -1722,11 +1722,13 @@ def test_expense_review_flags_amount_vs_receipt_total_mismatch(
     assert exceeds_response.status_code == 200
     assert 'class="callout warn" role="alert"' in exceeds_response.text
     assert "Reviewer warnings" in exceeds_response.text
-    assert (
+    mismatch_over = (
         "Amount mismatch: claimed expense amount (477.00) exceeds "
         "attached receipt total (47.70); verify the discrepancy before reimbursement."
-        in exceeds_response.text
     )
+    assert mismatch_over in exceeds_response.text
+    assert "477.00" in exceeds_response.text
+    assert "47.70" in exceeds_response.text
 
     lower_payload = {
         **_expense_form_payload(),
@@ -1743,11 +1745,13 @@ def test_expense_review_flags_amount_vs_receipt_total_mismatch(
     assert lower_response.status_code == 200
     assert 'class="callout warn" role="alert"' in lower_response.text
     assert "Reviewer warnings" in lower_response.text
-    assert (
+    mismatch_under = (
         "Amount mismatch: claimed expense amount (50.00) is less than "
         "attached receipt total (80.00); verify the discrepancy before reimbursement."
-        in lower_response.text
     )
+    assert mismatch_under in lower_response.text
+    assert "50.00" in lower_response.text
+    assert "80.00" in lower_response.text
 
     exact_payload = {
         **_expense_form_payload(),
