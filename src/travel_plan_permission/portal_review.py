@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from .canonical import CanonicalTripPlan, canonical_trip_plan_to_model
-from .models import TripPlan
+from .models import ExceptionRequest, TripPlan
 from .planner_status import blocking_codes
 from .policy_api import (
     PlannerPolicySnapshot,
@@ -179,6 +179,7 @@ def portal_review_state(
     generate_artifacts: bool = True,
     submission_response: PlannerProposalOperationResponse | None = None,
     manager_review: ReviewRequest | None = None,
+    exception_requests: list[ExceptionRequest] | None = None,
 ) -> PortalReviewState:
     validation_state = portal_validation_state(
         answers,
@@ -219,6 +220,11 @@ def portal_review_state(
             trip_plan = trip_plan.model_copy(update={"trip_id": established_trip_id})
         if trip_plan.expenses is None:
             trip_plan = trip_plan.model_copy(update={"expenses": []})
+        if exception_requests:
+            # Approved exceptions can waive blocking rules, so attach them before evaluation.
+            trip_plan = trip_plan.model_copy(
+                update={"exception_requests": [item.model_copy() for item in exception_requests]}
+            )
         policy_snapshot = get_policy_snapshot(
             trip_plan,
             PlannerPolicySnapshotRequest(trip_id=trip_plan.trip_id),
@@ -276,4 +282,5 @@ def portal_review_state_for_persisted_draft(
             if manager_review is not None
             else proposal_store.lookup_manager_review_for_draft(draft.draft_id)
         ),
+        exception_requests=proposal_store.list_exception_requests(draft.draft_id),
     )

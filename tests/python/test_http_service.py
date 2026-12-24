@@ -59,10 +59,12 @@ from travel_plan_permission.policy_api import (
 )
 from travel_plan_permission.security import (
     API_ENDPOINT_PERMISSIONS,
+    DEFAULT_ROLES,
     EXCEPTION_TIER_ENTITLEMENT_ENV_VAR,
     PLANNED_ENDPOINT_PERMISSIONS,
     AuditEventType,
     Permission,
+    RoleName,
 )
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "planner_integration"
@@ -2903,6 +2905,87 @@ def _decide_exception(
 
 def _set_tier_entitlements(monkeypatch, mapping: dict[str, str]) -> None:
     monkeypatch.setenv(EXCEPTION_TIER_ENTITLEMENT_ENV_VAR, json.dumps(mapping))
+
+
+def _short_notice_portal_payload(city_state: str, notice_days: int) -> dict[str, str]:
+    today = date.today()
+    depart_date = today + timedelta(days=notice_days)
+    return_date = depart_date + timedelta(days=4)
+    payload = _portal_form_payload()
+    payload.update(
+        {
+            "city_state": city_state,
+            "hotel.city_state": city_state,
+            "event_dates": (
+                f"{(depart_date + timedelta(days=1)).strftime('%m/%d/%Y')} - "
+                f"{(depart_date + timedelta(days=3)).strftime('%m/%d/%Y')}"
+            ),
+            "depart_date": depart_date.isoformat(),
+            "return_date": return_date.isoformat(),
+            "flight_pref_outbound.depart_time": f"{depart_date.isoformat()}T07:15",
+            "flight_pref_outbound.arrive_time": f"{depart_date.isoformat()}T09:40",
+            "flight_pref_return.depart_time": f"{return_date.isoformat()}T18:10",
+            "flight_pref_return.arrive_time": f"{return_date.isoformat()}T20:30",
+            "booking_date": today.isoformat(),
+        }
+    )
+    return payload
+
+
+@pytest.mark.parametrize(
+    ("city_state", "notice_days"),
+    [("Denver, CO", 3), ("London, United Kingdom", 10)],
+    ids=["domestic-3-days", "international-10-days"],
+)
+@pytest.mark.parametrize("decision", ["approve", "reject", None], ids=lambda d: d or "pending")
+def test_approved_advance_booking_exception_unblocks_submit_and_downloads(
+    monkeypatch, city_state: str, notice_days: int, decision: str | None
+) -> None:
+    """Only an approved advance_booking exception waives the blocking ADV-001 gate."""
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    client = TestClient(create_app(PlannerProposalStore()))
+    traveler = _bootstrap_auth_header(
+        subject="traveler-1",
+        permissions=tuple(
+            sorted(DEFAULT_ROLES[RoleName.TRAVELER].permissions, key=lambda p: p.value)
+        ),
+    )
+    approver = _bootstrap_auth_header(
+        subject="approver-1",
+        permissions=tuple(
+            sorted(DEFAULT_ROLES[RoleName.APPROVER].permissions, key=lambda p: p.value)
+        ),
+    )
+    draft_id, _location = _create_portal_draft(
+        client,
+        payload=_short_notice_portal_payload(city_state, notice_days),
+        headers=traveler,
+    )
+
+    blocked_submit = client.post(f"/portal/review/{draft_id}/submit", headers=traveler)
+    assert blocked_submit.status_code == 409
+    assert blocked_submit.json()["detail"]["blocking_codes"] == ["ADV-001"]
+
+    _seed_tiered_exception(
+        client, draft_id, traveler, exception_type="advance_booking", amount="450"
+    )
+    if decision is not None:
+        assert (
+            _decide_exception(client, draft_id, 0, approver, decision=decision).status_code == 303
+        )
+
+    submit = client.post(f"/portal/review/{draft_id}/submit", headers=traveler)
+    itinerary = client.get(f"/portal/review/{draft_id}/artifacts/itinerary", headers=traveler)
+    if decision == "approve":
+        assert submit.status_code == 200, submit.text
+        assert itinerary.status_code == 200
+        assert itinerary.content.startswith(b"PK")
+    else:
+        assert submit.status_code == 409
+        assert submit.json()["detail"]["blocking_codes"] == ["ADV-001"]
+        assert itinerary.status_code == 403
+        assert itinerary.json()["detail"]["blocking_codes"] == ["ADV-001"]
 
 
 def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:

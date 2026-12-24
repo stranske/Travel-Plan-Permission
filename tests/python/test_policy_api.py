@@ -42,6 +42,8 @@ from travel_plan_permission import (
     reconcile,
     submit_proposal,
 )
+from travel_plan_permission.models import ExceptionStatus
+from travel_plan_permission.planner_status import blocking_codes
 
 
 def test_module_sizes_stay_under_threshold() -> None:
@@ -535,6 +537,80 @@ def test_check_trip_plan_uses_validation_notice_thresholds(
     assert [
         issue.code for issue in result.issues if issue.code in {"advance_booking", "ADV-001"}
     ] == expected_codes
+
+
+def _exception_request(exception_type: ExceptionType, status: ExceptionStatus) -> ExceptionRequest:
+    return ExceptionRequest(
+        type=exception_type,
+        justification="Urgent invitation received three days prior to the workshop start.",
+        requestor="alex.rivera",
+    ).model_copy(update={"status": status})
+
+
+@pytest.mark.parametrize(
+    ("status", "waived"),
+    [
+        (ExceptionStatus.APPROVED, True),
+        (ExceptionStatus.PENDING, False),
+        (ExceptionStatus.ESCALATED, False),
+        (ExceptionStatus.REJECTED, False),
+    ],
+)
+def test_approved_advance_booking_exception_waives_adv_001(
+    trip_plan: TripPlan,
+    evaluation_date: date,
+    status: ExceptionStatus,
+    waived: bool,
+) -> None:
+    plan = trip_plan.model_copy(
+        update={
+            "departure_date": evaluation_date + timedelta(days=3),
+            "return_date": evaluation_date + timedelta(days=5),
+            "exception_requests": [_exception_request(ExceptionType.ADVANCE_BOOKING, status)],
+        }
+    )
+
+    result = check_trip_plan(plan)
+    snapshot = get_policy_snapshot(plan)
+
+    advance_issues = [issue for issue in result.issues if issue.code == "ADV-001"]
+    assert len(advance_issues) == 1
+    assert advance_issues[0].is_blocking is not waived
+    assert ("ADV-001" in blocking_codes(result)) is not waived
+    # The snapshot verdict must agree with check_trip_plan once ADV-001 is waived.
+    assert snapshot.policy_status == ("fail" if blocking_codes(result) else "pass")
+    advance_triggers = [
+        trigger for trigger in snapshot.approval_triggers if trigger.code == "ADV-001"
+    ]
+    assert [trigger.blocking for trigger in advance_triggers] == [not waived]
+    if waived:
+        assert advance_issues[0].message.endswith(
+            "provided. Waived by approved advance_booking exception."
+        )
+
+
+def test_approved_exception_does_not_waive_other_blocking_rules(
+    trip_plan: TripPlan,
+    evaluation_date: date,
+) -> None:
+    plan = trip_plan.model_copy(
+        update={
+            "departure_date": evaluation_date + timedelta(days=3),
+            "return_date": evaluation_date + timedelta(days=5),
+            "estimated_cost": Decimal("99999.00"),
+            "exception_requests": [
+                _exception_request(ExceptionType.ADVANCE_BOOKING, ExceptionStatus.APPROVED),
+                _exception_request(ExceptionType.MEAL_PER_DIEM, ExceptionStatus.APPROVED),
+            ],
+        }
+    )
+
+    result = check_trip_plan(plan)
+
+    assert result.status == "fail"
+    assert "ADV-001" not in blocking_codes(result)
+    assert "BUD-001" in blocking_codes(result)
+    assert get_policy_snapshot(plan).policy_status == "fail"
 
 
 def test_check_trip_plan_skips_cost_comparison_when_estimates_missing(
