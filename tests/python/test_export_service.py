@@ -347,6 +347,9 @@ def test_non_usd_expense_not_formatted_as_usd_dollars(receipt_hosted_delivery) -
     eur_cell = sheet.cell(row=3, column=amount_column)
     usd_cell = sheet.cell(row=4, column=amount_column)
 
+    assert cad_cell.value == 60.0
+    assert eur_cell.value == 45.5
+    assert usd_cell.value == 99.0
     assert cad_cell.number_format != usd_format
     assert eur_cell.number_format != usd_format
     assert cad_cell.number_format == "[$CAD ]#,##0.00"
