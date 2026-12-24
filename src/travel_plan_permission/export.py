@@ -43,6 +43,14 @@ def _preserve_xlsx_carriage_returns(content: bytes) -> bytes:
     return output.getvalue()
 
 
+def _excel_amount_number_format(currency: str) -> str:
+    """Return an Excel number format matching the expense ISO currency code."""
+
+    if currency == "USD":
+        return "$#,##0.00"
+    return f"[${currency} ]#,##0.00"
+
+
 def _is_receipt_hyperlink(value: str) -> bool:
     """Keep malformed or non-web receipt text visible without a clickable target."""
     try:
@@ -77,7 +85,9 @@ class ExportService:
             )
         return self.receipt_delivery.resolve(reference, now)
 
-    def _iter_rows(self, reports: list[ExpenseReport], now: datetime) -> Iterator[ExportRow]:
+    def _iter_rows(
+        self, reports: list[ExpenseReport], now: datetime
+    ) -> Iterator[tuple[ExportRow, str]]:
         for report in reports:
             for expense in report.expenses:
                 reimbursable_amount = expense.reimbursable_amount()
@@ -92,14 +102,17 @@ class ExportService:
                 receipt_link = (
                     self._receipt_reference(expense.receipt_url, now) if expense.receipt_url else ""
                 )
-                yield {
-                    "date": expense.expense_date.isoformat(),
-                    "vendor": expense.vendor or "",
-                    "amount": f"{amount:.2f}",
-                    "category": expense.category.value,
-                    "cost_center": report.cost_center or "",
-                    "receipt_link": receipt_link,
-                }
+                yield (
+                    {
+                        "date": expense.expense_date.isoformat(),
+                        "vendor": expense.vendor or "",
+                        "amount": f"{amount:.2f}",
+                        "category": expense.category.value,
+                        "cost_center": report.cost_center or "",
+                        "receipt_link": receipt_link,
+                    },
+                    expense.currency,
+                )
 
     def to_csv(
         self,
@@ -117,7 +130,7 @@ class ExportService:
         output = io.StringIO(newline="")
         writer = csv.DictWriter(output, fieldnames=self.schema)
         writer.writeheader()
-        for row in rows:
+        for row, _currency in rows:
             for field in ("vendor", "cost_center", "receipt_link"):
                 row[field] = csv_literal_text(row[field])
             writer.writerow(row)
@@ -144,7 +157,8 @@ class ExportService:
         ws = wb.active
         ws.title = "Expenses"
         ws.append(self.schema)
-        for row in rows:
+        amount_column = self.schema.index("amount") + 1
+        for row, currency in rows:
             ws.append(
                 [
                     row["date"],
@@ -156,6 +170,9 @@ class ExportService:
                 ]
             )
             appended_row = ws.max_row
+            ws.cell(row=appended_row, column=amount_column).number_format = (
+                _excel_amount_number_format(currency)
+            )
             # Override openpyxl's formula/error inference for untrusted text.
             for field in ("vendor", "cost_center", "receipt_link"):
                 ws.cell(row=appended_row, column=self.schema.index(field) + 1).data_type = "s"
@@ -163,11 +180,6 @@ class ExportService:
             if _is_receipt_hyperlink(row["receipt_link"]):
                 receipt_cell.hyperlink = row["receipt_link"]
                 receipt_cell.style = "Hyperlink"
-        amount_column = self.schema.index("amount") + 1
-        currency_format = "$#,##0.00"
-        for cell in ws.iter_cols(min_col=amount_column, max_col=amount_column, min_row=2):
-            for amt_cell in cell:
-                amt_cell.number_format = currency_format
         ws.column_dimensions["A"].width = 12
         ws.column_dimensions["B"].width = 20
         ws.column_dimensions["C"].width = 14
