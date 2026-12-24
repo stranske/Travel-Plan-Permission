@@ -2357,6 +2357,49 @@ def test_portal_draft_validation_rejects_invalid_present_payload_without_saving(
     assert '<ul class="validation-errors">' in response.text
 
 
+def test_conflicting_chosen_or_lowest_fare_fields_are_flagged(monkeypatch, tmp_path) -> None:
+    """Disagreeing itinerary vs policy fare fields must block save and submission."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore(state_path=tmp_path / "fare-conflict.sqlite3")
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(
+        subject="traveler", permissions=(Permission.VIEW, Permission.CREATE)
+    )
+    payload = _portal_form_payload()
+    payload.update(
+        {
+            "flight_pref_outbound.roundtrip_cost": "900.00",
+            "selected_fare": "512.40",
+            "lowest_cost_roundtrip": "389.90",
+            "lowest_fare": "800.00",
+        }
+    )
+
+    response = client.post("/portal/draft", data=payload, headers=traveler)
+
+    assert response.status_code == 400
+    assert 'data-template="validation-feedback"' in response.text
+    assert store.portal_drafts_by_id == {}
+    assert "Conflicting fare fields" in response.text
+    assert (
+        "flight_pref_outbound.roundtrip_cost is 900.00 but selected_fare is 512.40" in response.text
+    )
+    assert "lowest_cost_roundtrip is 389.90 but lowest_fare is 800.00" in response.text
+
+    draft_id, _ = _create_portal_draft(client, payload=_portal_form_payload(), headers=traveler)
+    draft = store.lookup_portal_draft(draft_id)
+    assert draft is not None
+    store.portal_drafts_by_id[draft_id] = replace(draft, answers=dict(payload))
+    submit = client.post(f"/portal/review/{draft_id}/submit", headers=traveler)
+    assert submit.status_code == 409
+    assert "Conflicting fare fields" in submit.json()["detail"]
+    assert (
+        client.get(f"/portal/review/{draft_id}/artifacts/itinerary", headers=traveler).status_code
+        == 409
+    )
+    store.close()
+
+
 def test_portal_review_allows_optional_fields_to_remain_blank(monkeypatch) -> None:
     _set_runtime_env(monkeypatch)
     client = TestClient(create_app(PlannerProposalStore()))

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
@@ -31,6 +32,48 @@ from .prompt_flow import build_output_bundle, generate_questions, required_field
 
 if TYPE_CHECKING:
     from .review_workflow import ReviewRequest
+
+
+_PORTAL_FARE_FIELD_PAIRS: tuple[tuple[str, str], ...] = (
+    ("flight_pref_outbound.roundtrip_cost", "selected_fare"),
+    ("lowest_cost_roundtrip", "lowest_fare"),
+)
+
+
+def _portal_decimal_answer(value: object) -> Decimal | None:
+    if value is None:
+        return None
+    if isinstance(value, Decimal):
+        amount = value
+    elif isinstance(value, int | float):
+        amount = Decimal(str(value))
+    elif isinstance(value, str):
+        try:
+            amount = Decimal(value)
+        except Exception:
+            return None
+    else:
+        return None
+    return amount.quantize(Decimal("0.01"))
+
+
+def _portal_fare_field_conflicts(answers: dict[str, object]) -> list[str]:
+    """Flag disagreeing canonical itinerary fares vs policy-readiness fare answers."""
+
+    errors: list[str] = []
+    for itinerary_field, policy_field in _PORTAL_FARE_FIELD_PAIRS:
+        itinerary_amount = _portal_decimal_answer(answers.get(itinerary_field))
+        policy_amount = _portal_decimal_answer(answers.get(policy_field))
+        if (
+            itinerary_amount is not None
+            and policy_amount is not None
+            and itinerary_amount != policy_amount
+        ):
+            errors.append(
+                f"Conflicting fare fields: {itinerary_field} is {itinerary_amount} "
+                f"but {policy_field} is {policy_amount}."
+            )
+    return errors
 
 
 _POLICY_ANSWER_FIELDS: tuple[str, ...] = (
@@ -143,11 +186,11 @@ def portal_validation_state(
         }
         for question in generate_questions(answers, max_questions=4)
     ]
-    validation_errors: list[str] = []
+    validation_errors: list[str] = _portal_fare_field_conflicts(answers)
     canonical_payload: dict[str, object] | None = None
     canonical_plan: CanonicalTripPlan | None = None
 
-    if not missing_fields:
+    if not missing_fields and not validation_errors:
         canonical_payload = canonical_payload_builder(answers)
         try:
             canonical_plan = CanonicalTripPlan.model_validate(canonical_payload)
