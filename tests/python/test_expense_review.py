@@ -56,3 +56,20 @@ def test_receipt_review_warnings_silent_when_amounts_match() -> None:
     )
 
     assert warnings == []
+
+
+def test_receipt_review_warnings_ocr_override_without_amount_mismatch() -> None:
+    warnings = _receipt_review_warnings(
+        expense_amount=Decimal("80.00"),
+        receipt=_receipt(total="80.00"),
+        receipt_extraction=ReceiptExtractionResult(
+            text="Pine Street Suites\nTotal: 47.70\n2025-10-09",
+            total=Decimal("47.70"),
+            date=date(2025, 10, 9),
+            vendor="Pine Street Suites",
+        ),
+    )
+
+    assert len(warnings) == 1
+    assert warnings[0].startswith("Manual receipt entry overrides OCR values for total.")
+    assert "Amount mismatch" not in warnings[0]
