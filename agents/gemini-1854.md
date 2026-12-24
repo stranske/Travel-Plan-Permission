@@ -19,21 +19,27 @@ Result: FAIL — `assert 'class="callout warn" role="alert"' in exceeds_response
 
 Restored comparison logic; named test PASS again.
 
-## Task reconciliation (keepalive 2026-12-24)
+## Task reconciliation (keepalive 2026-12-24, round 2)
 
-Verified on branch `gemini/issue-1854` (commits through `a6c4264`):
+Verified on branch `gemini/issue-1854`:
 
-- `_receipt_review_warnings` compares claimed `expense_amount` to `receipt.total` when a receipt is attached; exceeds-without-explanation → validation error, otherwise reviewer warning naming both amounts.
-- `portal_expense.html` renders validation errors and reviewer warnings in `callout warn` blocks above receipt state (`portal_base.html` warn styling).
+- `_receipt_review_warnings` (expense_review.py) compares claimed `expense_amount` to `receipt.total` when a receipt is attached; exceeds-without-explanation → validation error, otherwise reviewer warning naming both amounts. `_amount_discrepancy_explanation` accepts `manager_disposition` or `accounting_disposition`.
+- `portal_expense.html` (lines 114–136) renders validation errors and reviewer warnings in prominent `callout warn` blocks with warning count badge above receipt state.
 
 **Tests**
 
 ```bash
-pytest tests/python/test_http_service.py::test_expense_review_flags_amount_vs_receipt_total_mismatch -m "not slow" -v
+pytest tests/python/test_http_service.py::test_expense_review_flags_amount_vs_receipt_total_mismatch \
+  tests/python/test_http_service.py::test_expense_review_warning_when_expense_exceeds_with_accounting_disposition_only \
+  tests/python/test_http_service.py::test_expense_review_validation_error_when_expense_exceeds_receipt_without_explanation \
+  -m "not slow" -v
 pytest tests/python/test_expense_review.py -m "not slow" -v
+ruff check tests/python/test_http_service.py
 black --check --line-length 100 --exclude '(\.workflows-lib|node_modules)' .
 ```
 
-Results: all PASS (HTTP named test + 6 unit tests); Black check PASS.
+Results: all PASS (named HTTP test + accounting-disposition HTTP path + validation-error HTTP path + 6 unit tests); ruff and Black PASS.
 
-PR task checkboxes: 6/6 complete (duplicate “Additional PR tasks” reconciled with primary Tasks).
+**Deliberate-break (round 2):** Commented out the `expense_amount != receipt.total` branch in `_receipt_review_warnings`; named test failed on missing warn callout. Restored; PASS.
+
+Primary Tasks (issue-derived): 2/2 complete. Duplicate “Additional PR tasks” in the PR body (outside auto-status-summary) still mirror the same two items — check those boxes on PR #1864 to reach 6/6 in keepalive progress reporting.

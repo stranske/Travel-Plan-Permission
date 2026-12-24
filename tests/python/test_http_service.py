@@ -1801,6 +1801,38 @@ def test_expense_review_validation_error_when_expense_exceeds_receipt_without_ex
     )
 
 
+def test_expense_review_warning_when_expense_exceeds_with_accounting_disposition_only(
+    expense_auth_header,
+) -> None:
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=expense_auth_header)
+
+    payload = {
+        **_expense_form_payload(),
+        "expense_amount": "477.00",
+        "receipt_total": "47.70",
+        "receipt_ocr_text": "Pine Street Suites\nTotal: 47.70\n2025-10-09",
+        "manager_disposition": "",
+        "accounting_disposition": "Bundled resort taxes not shown on receipt scan.",
+    }
+    response = client.post(
+        "/portal/expenses/review",
+        data=payload,
+        follow_redirects=True,
+    )
+
+    assert response.status_code == 200
+    assert "Validation notes" not in response.text
+    assert 'class="callout warn" role="alert"' in response.text
+    assert "Reviewer warnings" in response.text
+    assert (
+        "Amount mismatch: claimed expense amount (477.00) exceeds "
+        "attached receipt total (47.70); verify the discrepancy before reimbursement."
+        in response.text
+    )
+
+
 def test_expense_portal_invalid_amount_returns_validation_error(
     expense_auth_header,
 ) -> None:
