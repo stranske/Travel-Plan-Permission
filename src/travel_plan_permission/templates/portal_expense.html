@@ -113,7 +113,10 @@
 
           {% if review.validation_errors %}
             <div class="callout warn" role="alert" style="margin-top: 16px;">
-              <h3>Validation notes</h3>
+              <div class="label-row">
+                <h3>Validation notes</h3>
+                <span class="badge warn">{{ review.validation_errors|length }} issue{% if review.validation_errors|length != 1 %}s{% endif %}</span>
+              </div>
               <ul>
                 {% for error in review.validation_errors %}
                   <li>{{ error }}</li>

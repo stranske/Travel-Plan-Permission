@@ -1799,13 +1799,16 @@ def test_expense_review_validation_error_when_expense_exceeds_receipt_without_ex
     )
 
     assert response.status_code == 400
+    assert 'class="callout warn" role="alert"' in response.text
     assert "Validation notes" in response.text
     assert "Reviewer warnings" not in response.text
-    assert (
+    mismatch_message = (
         "Amount mismatch: claimed expense amount (477.00) exceeds "
         "attached receipt total (47.70); verify the discrepancy before reimbursement."
-        in response.text
     )
+    assert mismatch_message in response.text
+    receipt_state_marker = "<h3>Receipt state</h3>"
+    assert response.text.index(mismatch_message) < response.text.index(receipt_state_marker)
 
 
 def test_expense_review_warning_when_expense_exceeds_with_accounting_disposition_only(
