@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from travel_plan_permission.canonical import load_trip_plan_input
 from travel_plan_permission.models import ExpenseCategory, TripPlan
 from travel_plan_permission.providers import ProviderRegistry, ProviderType
 from travel_plan_permission.validation import (
@@ -136,6 +137,39 @@ def test_shipped_advance_booking_rule_treats_foreign_destinations_as_internation
     assert len(advance_results) == 1
     assert advance_results[0].is_blocking
     assert "at least 14 days" in advance_results[0].message
+
+
+def test_canonical_foreign_destination_with_zip_triggers_adv_001() -> None:
+    validator = PolicyValidator.from_file()
+    reference_date = date(2026, 1, 1)
+    departure = date(2026, 1, 11)
+    return_date = date(2026, 1, 15)
+
+    def validate_canonical(city_state: str, destination_zip: str) -> list[ValidationResult]:
+        payload: dict[str, object] = {
+            "type": "trip",
+            "traveler_name": "Alex Doe",
+            "business_purpose": "Conference",
+            "destination_zip": destination_zip,
+            "city_state": city_state,
+            "depart_date": departure.isoformat(),
+            "return_date": return_date.isoformat(),
+        }
+        plan = load_trip_plan_input(payload).plan
+        return validator.validate_plan(plan, reference_date=reference_date)
+
+    for city_state, destination_zip in (
+        ("Toronto, ON, Canada", "80202"),
+        ("Tokyo, Japan", "10001"),
+    ):
+        results = validate_canonical(city_state, destination_zip)
+        advance_results = [result for result in results if result.code == "ADV-001"]
+        assert len(advance_results) == 1
+        assert advance_results[0].is_blocking
+        assert "at least 14 days" in advance_results[0].message
+
+    domestic_results = validate_canonical("International Falls, MN", "56649")
+    assert all(result.code != "ADV-001" for result in domestic_results)
 
 
 @pytest.mark.parametrize(
