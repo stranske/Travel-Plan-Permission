@@ -12,6 +12,7 @@ import json
 import re
 import subprocess
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -25,11 +26,17 @@ from travel_plan_permission.policy import (  # noqa: E402
     RuleOutcome,
     Severity,
 )
-from travel_plan_permission.policy_api import _context_from_plan  # noqa: E402
+from travel_plan_permission.policy_api import (  # noqa: E402
+    _context_from_plan,
+    check_trip_plan,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "render_policy_report.py"
 FIXTURE = ROOT / "tests" / "fixtures" / "sample_trip_plan_minimal.json"
+PROPOSAL_FIXTURE = (
+    ROOT / "src" / "travel_plan_permission" / "fixtures" / "planner_integration" / "proposal_submission.json"
+)
 
 
 def _load_module():
@@ -40,6 +47,30 @@ def _load_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _proposal_submission_trip_plan(today: date | None = None) -> dict[str, object]:
+    """Load the proposal_submission.json fixture and adjust dates relative to today."""
+
+    import json
+
+    trip_plan = json.loads(PROPOSAL_FIXTURE.read_text(encoding="utf-8"))
+    today = today or date.today()
+    depart_date = today + timedelta(days=45)
+    return_date = depart_date + timedelta(days=3)
+    trip_plan["departure_date"] = depart_date.isoformat()
+    trip_plan["return_date"] = return_date.isoformat()
+    expenses = trip_plan.get("expenses")
+    if isinstance(expenses, list):
+        trip_plan["expenses"] = [
+            (
+                {**item, "expense_date": depart_date.isoformat()}
+                if isinstance(item, dict) and "expense_date" in item
+                else item
+            )
+            for item in expenses
+        ]
+    return trip_plan
 
 
 @pytest.fixture(scope="module")
@@ -118,7 +149,7 @@ def test_report_renders_exact_verdict(renderer, severity, outcome, expected) -> 
         message="policy result",
         outcome=outcome,
     )
-    markup = renderer.render_html(object(), [result], source=FIXTURE)
+    markup = renderer.render_html(object(), [result], [], source=FIXTURE)
     assert f'<span class="verdict verdict-{expected}">{expected}</span>' in markup
 
 
@@ -139,3 +170,80 @@ def test_cli_rejects_non_object_json(payload, tmp_path: Path) -> None:
     assert "TripPlan JSON must be an object" in completed.stderr
     assert "Traceback" not in completed.stderr
     assert not output.exists()
+
+
+def test_report_verdict_matches_check_trip_plan_with_budget_violation(renderer, tmp_path: Path) -> None:
+    """The offline HTML report must apply the same budget validation as the planner.
+
+    This test creates a trip plan with lodging of $3000 (exceeds the $2500 limit in
+    validation.yaml), which should trigger BUD-001 and result in a BLOCKED verdict.
+    The expected verdict comes from check_trip_plan, not from the report script itself.
+    """
+
+    # Build the payload from proposal_submission.json with date adjustment
+    payload = _proposal_submission_trip_plan()
+    # Modify to have $3000 lodging (exceeds $2500 limit) and $3580.50 total (exceeds $5000 limit)
+    payload["expected_costs"]["lodging"] = 3000.0
+    payload["expense_breakdown"]["lodging"] = 3000.0
+    # Recompute estimated_cost: 420.5 + 3000 + 160 = 3580.5
+    payload["estimated_cost"] = 3580.5
+
+    # Get the expected verdict from check_trip_plan (the planner's reference)
+    plan = load_trip_plan_input(payload).plan
+    check_result = check_trip_plan(plan)
+    expected_verdict = "BLOCKED" if check_result.status == "fail" else "COMPLIANT"
+
+    # Render the HTML report
+    output = tmp_path / "policy-report-budget-violation.html"
+    input_file = tmp_path / "input.json"
+    input_file.write_text(json.dumps(payload), encoding="utf-8")
+    assert renderer.main([str(input_file), str(output)]) == 0
+
+    markup = output.read_text(encoding="utf-8")
+
+    # Assert the verdict matches check_trip_plan
+    assert f'<span class="verdict verdict-{expected_verdict}">{expected_verdict}</span>' in markup
+
+    # Assert BUD-001 appears in the markup (validation rule code)
+    assert "BUD-001" in markup
+
+    # Assert the CLI output also has the correct verdict
+    plan_out, policy_results, validation_results = renderer.evaluate_plan(payload)
+    cli_verdict = renderer.verdict_for(policy_results, validation_results)
+    assert cli_verdict == expected_verdict
+
+
+def test_report_verdict_matches_check_trip_plan_within_budget(renderer, tmp_path: Path) -> None:
+    """Control test: the $610 lodging from the original fixture stays COMPLIANT.
+
+    This test verifies that trips within budget limits pass both the planner's
+    check_trip_plan and the offline HTML report, with no BUD-001 violation.
+    """
+
+    # Build the payload from proposal_submission.json with date adjustment
+    payload = _proposal_submission_trip_plan()
+    # The original fixture has lodging at $610, which is within the $2500 limit
+    # Total is $1190.50, which is within the $5000 limit
+
+    # Get the expected verdict from check_trip_plan (the planner's reference)
+    plan = load_trip_plan_input(payload).plan
+    check_result = check_trip_plan(plan)
+    expected_verdict = "BLOCKED" if check_result.status == "fail" else "COMPLIANT"
+
+    # Render the HTML report
+    output = tmp_path / "policy-report-within-budget.html"
+    (tmp_path / "input2.json").write_text(json.dumps(payload), encoding="utf-8")
+    assert renderer.main([str(tmp_path / "input2.json"), str(output)]) == 0
+
+    markup = output.read_text(encoding="utf-8")
+
+    # Assert the verdict matches check_trip_plan
+    assert f'<span class="verdict verdict-{expected_verdict}">{expected_verdict}</span>' in markup
+
+    # Assert BUD-001 does NOT appear (no budget violation)
+    assert "BUD-001" not in markup
+
+    # Assert the CLI output also has the correct verdict
+    plan_out, policy_results, validation_results = renderer.evaluate_plan(payload)
+    cli_verdict = renderer.verdict_for(policy_results, validation_results)
+    assert cli_verdict == expected_verdict
