@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 import yaml
@@ -13,6 +14,13 @@ from travel_plan_permission.expense_review import (
 )
 from travel_plan_permission.models import ApprovalStatus, ExpenseCategory, ExpenseItem
 from travel_plan_permission.policy import PolicyEngine
+
+
+def test_expense_review_does_not_duplicate_blocked_keyword_config() -> None:
+    """Blocked keywords must live in PolicyEngine / policy.yaml, not expense_review."""
+
+    source = Path(expense_review.__file__).read_text(encoding="utf-8")
+    assert "blocked_keywords" not in source
 
 
 def test_evaluate_non_reimbursable_rule_blocks_keywords_from_policy_yaml() -> None:
