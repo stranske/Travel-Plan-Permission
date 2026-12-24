@@ -3625,6 +3625,9 @@ def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -
     )
     audit_baseline = store.list_audit_events()
 
+    def _exception_audit_events(events):
+        return [event for event in events if event.event_type is AuditEventType.EXCEPTION]
+
     def _exception_outcome_events(events):
         return [
             event
@@ -3644,13 +3647,16 @@ def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -
             },
         ),
     ]
-    for _case_id, kwargs in invalid_cases:
+    for case_id, kwargs in invalid_cases:
         response = _decide_exception(client, draft_id, 0, approver, **kwargs)
-        assert response.status_code == 422, response.text
+        assert response.status_code == 422, f"{case_id}: {response.text}"
         stored = store.lookup_exception_request(draft_id, exception_index=0)
         assert stored is not None
         assert stored.status is ExceptionStatus.PENDING
         assert store.list_audit_events() == audit_baseline
+        assert _exception_audit_events(store.list_audit_events()) == _exception_audit_events(
+            audit_baseline
+        )
         assert _exception_outcome_events(store.list_audit_events()) == _exception_outcome_events(
             audit_baseline
         )
@@ -3660,6 +3666,9 @@ def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -
             assert persisted is not None
             assert persisted.status is ExceptionStatus.PENDING
             assert reopened.list_audit_events() == audit_baseline
+            assert _exception_audit_events(reopened.list_audit_events()) == _exception_audit_events(
+                audit_baseline
+            )
             assert _exception_outcome_events(
                 reopened.list_audit_events()
             ) == _exception_outcome_events(audit_baseline)
