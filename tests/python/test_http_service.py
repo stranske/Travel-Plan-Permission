@@ -2419,7 +2419,7 @@ def test_portal_generates_review_artifacts_and_submission(monkeypatch) -> None:
 
     assert response.status_code == 200
     assert 'data-template="review-summary"' in response.text
-    assert "Policy-lite posture" in response.text
+    assert "Policy check" in response.text
     assert "Generated artifacts" in response.text
     assert "dev-token" not in response.text
     assert "planner-static-client" in response.text
@@ -4556,12 +4556,66 @@ def test_portal_review_shows_auth_posture_and_hides_submit_for_view_only(
     assert view_only.status_code == 200
     assert "planner-reviewer" in view_only.text
     assert "via google" in view_only.text
-    assert "Permission posture:" in view_only.text
+    assert "Your permissions:" in view_only.text
     assert "Submit request" not in view_only.text
-    assert "Submission stays hidden until the caller has `create` permission." in view_only.text
+    assert (
+        "Submit stays hidden until your account has permission to create travel requests."
+        in view_only.text
+    )
     assert creator.status_code == 200
     assert "planner-author" in creator.text
     assert "Submit request" in creator.text
+
+
+_REVIEW_SUMMARY_INTERNAL_JARGON = (
+    "Policy-lite posture",
+    "Canonical payload",
+    "Review surface",
+    "Access posture",
+    "Permission posture",
+    "bootstrap-token",
+)
+
+
+def test_review_summary_uses_plain_language_without_internal_jargon(
+    monkeypatch,
+) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    client = TestClient(create_app(PlannerProposalStore()))
+
+    draft_id, _location = _create_portal_draft(client)
+    traveler = _get_portal_review(
+        client,
+        draft_id,
+        headers=_bootstrap_auth_header(
+            subject="traveler-alex",
+            permissions=tuple(
+                sorted(
+                    DEFAULT_ROLES[RoleName.TRAVELER].permissions,
+                    key=lambda permission: permission.value,
+                )
+            ),
+        ),
+    )
+    view_only = _get_portal_review(
+        client,
+        draft_id,
+        headers=_bootstrap_auth_header(
+            subject="planner-reviewer",
+            permissions=(Permission.VIEW,),
+        ),
+    )
+
+    for label, response in (
+        ("traveler", traveler),
+        ("view-only reviewer", view_only),
+    ):
+        assert response.status_code == 200, label
+        assert "Policy check" in response.text, label
+        assert "Your access" in response.text, label
+        assert "Passed" in response.text or "Needs attention" in response.text, label
+        for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+            assert jargon not in response.text, f"{label}: found {jargon!r}"
 
 
 def test_portal_review_detail_and_artifacts_require_view_permission(
