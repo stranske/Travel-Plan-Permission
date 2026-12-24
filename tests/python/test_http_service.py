@@ -1610,6 +1610,47 @@ def test_expense_portal_review_surfaces_missing_receipt_warning(
     assert store.expense_drafts_by_id
 
 
+@pytest.mark.parametrize(
+    ("description", "amount"),
+    [
+        ("Hotel bar wine and liquor", "19.00"),
+        ("Personal spa massage", "45.00"),
+    ],
+)
+def test_expense_review_blocks_non_reimbursable_items(
+    expense_auth_header,
+    description: str,
+    amount: str,
+) -> None:
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=expense_auth_header)
+    payload = _expense_form_payload()
+    payload["expense_description"] = description
+    payload["expense_amount"] = amount
+    payload["receipt_total"] = amount
+
+    response = client.post("/portal/expenses/review", data=payload, follow_redirects=False)
+
+    assert response.status_code == 400
+    body = html.unescape(response.text)
+    assert "non_reimbursable" in body.lower()
+    assert "Policy block (non_reimbursable)" in body
+    assert "auto_approved" not in body
+    assert "flagged" in body
+    assert "Download CSV" not in body
+    assert not store.expense_drafts_by_id
+
+    draft = store.save_expense_draft(payload)
+    csv_export = client.get(f"/portal/expenses/{draft.draft_id}/artifacts/expense-csv")
+    excel_export = client.get(f"/portal/expenses/{draft.draft_id}/artifacts/expense-xlsx")
+
+    assert csv_export.status_code == 400
+    assert excel_export.status_code == 400
+    assert "non-reimbursable" in csv_export.json()["detail"].lower()
+    assert excel_export.json()["detail"] == csv_export.json()["detail"]
+
+
 def test_expense_portal_generates_exports_and_policy_warning(
     expense_auth_header,
 ) -> None:
