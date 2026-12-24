@@ -91,6 +91,34 @@ def test_portal_review_state_mirrors_single_fare_inputs_in_answers() -> None:
     assert state.trip_plan.lowest_fare == Decimal(state.answers["lowest_fare"])
 
 
+def test_portal_review_field_values_match_policy_check_context() -> None:
+    """Workbook field extraction and policy checks must share aligned portal fares."""
+    from travel_plan_permission.http_service import (
+        _PORTAL_REQUIRED_FIELDS,
+        _canonical_payload_from_answers,
+    )
+    from travel_plan_permission.policy_api import _context_from_plan, _plan_field_values
+
+    answers = _portal_form_payload()
+    answers.pop("selected_fare", None)
+    answers.pop("lowest_fare", None)
+    state = portal_review.portal_review_state(
+        "policy-fare-sync",
+        answers,
+        required_fields=_PORTAL_REQUIRED_FIELDS,
+        canonical_payload_builder=_canonical_payload_from_answers,
+        generate_artifacts=False,
+    )
+    assert state.trip_plan is not None
+    assert state.canonical_plan is not None
+
+    policy_context = _context_from_plan(state.trip_plan)
+    workbook_fields = _plan_field_values(state.trip_plan, canonical_plan=state.canonical_plan)
+
+    assert policy_context.selected_fare == workbook_fields["flight_pref_outbound.roundtrip_cost"]
+    assert policy_context.lowest_fare == workbook_fields["lowest_cost_roundtrip"]
+
+
 def test_align_portal_fare_answers_mirrors_single_lowest_fare() -> None:
     aligned = portal_review._align_portal_fare_answers({"lowest_cost_roundtrip": "389.90"})
     assert aligned["lowest_cost_roundtrip"] == "389.90"
