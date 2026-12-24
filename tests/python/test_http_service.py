@@ -1729,6 +1729,10 @@ def test_expense_review_flags_amount_vs_receipt_total_mismatch(
     assert mismatch_over in exceeds_response.text
     assert "477.00" in exceeds_response.text
     assert "47.70" in exceeds_response.text
+    receipt_state_marker = "<h3>Receipt state</h3>"
+    assert exceeds_response.text.index(mismatch_over) < exceeds_response.text.index(
+        receipt_state_marker
+    )
 
     lower_payload = {
         **_expense_form_payload(),
@@ -1752,6 +1756,9 @@ def test_expense_review_flags_amount_vs_receipt_total_mismatch(
     assert mismatch_under in lower_response.text
     assert "50.00" in lower_response.text
     assert "80.00" in lower_response.text
+    assert lower_response.text.index(mismatch_under) < lower_response.text.index(
+        receipt_state_marker
+    )
 
     exact_payload = {
         **_expense_form_payload(),

@@ -42,4 +42,18 @@ Results: all PASS (named HTTP test + accounting-disposition HTTP path + validati
 
 **Deliberate-break (round 2):** Commented out the `expense_amount != receipt.total` branch in `_receipt_review_warnings`; named test failed on missing warn callout. Restored; PASS.
 
-Primary Tasks (issue-derived): 2/2 complete. Duplicate “Additional PR tasks” in the PR body (outside auto-status-summary) still mirror the same two items — check those boxes on PR #1864 to reach 6/6 in keepalive progress reporting.
+Primary Tasks (issue-derived): 2/2 complete. Duplicate “Additional PR tasks” mirror the same two items; implementation verified (same as above). Progress: **6/6** for keepalive once PR #1864 body checks those duplicate boxes (API token unavailable in this runner).
+
+## Task reconciliation (keepalive 2026-12-24, round 3)
+
+- Checked recent commits `ad22a1c` / `40f18eb`: accounting-disposition HTTP + unit coverage only; core mismatch logic unchanged from verified state.
+- Named acceptance test extended to assert amount-mismatch copy renders **above** the receipt-state panel (prominent placement on `portal_expense.html`).
+- **Tests (round 3):**
+
+```bash
+pytest tests/python/test_http_service.py::test_expense_review_flags_amount_vs_receipt_total_mismatch -m "not slow" -v
+black --check --line-length 100 --exclude '(\.workflows-lib|node_modules)' tests/python/test_http_service.py
+ruff check tests/python/test_http_service.py
+```
+
+**Deliberate-break (round 3):** N/A (reused round 2 revert evidence; named test still guards behaviour).
