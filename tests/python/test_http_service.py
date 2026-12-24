@@ -3610,7 +3610,67 @@ def test_exception_decision_updates_review_detail_and_audit_log(monkeypatch) -> 
     assert "exception · approved by approver-7" in decision.text
 
 
-def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -> None:
+_INVALID_PORTAL_EXCEPTION_DECISION_CASES = [
+    pytest.param("missing", {"omit_decision": True}, id="missing"),
+    pytest.param("blank", {"decision": ""}, id="blank"),
+    pytest.param("whitespace", {"decision": " "}, id="whitespace"),
+    pytest.param("typo", {"decision": "aprove"}, id="typo"),
+    pytest.param(
+        "conflicting",
+        {
+            "form_body": "decision=approve&decision=reject&notes=Tier+authority+check.",
+        },
+        id="conflicting",
+    ),
+]
+
+
+def _assert_exception_pending_after_invalid_decision(
+    store: PlannerProposalStore,
+    state_path: Path,
+    draft_id: str,
+    audit_baseline: list,
+) -> None:
+    def _exception_audit_events(events):
+        return [event for event in events if event.event_type is AuditEventType.EXCEPTION]
+
+    def _exception_outcome_events(events):
+        return [
+            event
+            for event in events
+            if event.event_type is AuditEventType.EXCEPTION
+            and event.outcome in {"approved", "rejected"}
+        ]
+
+    stored = store.lookup_exception_request(draft_id, exception_index=0)
+    assert stored is not None
+    assert stored.status is ExceptionStatus.PENDING
+    assert store.list_audit_events() == audit_baseline
+    assert _exception_audit_events(store.list_audit_events()) == _exception_audit_events(
+        audit_baseline
+    )
+    assert _exception_outcome_events(store.list_audit_events()) == _exception_outcome_events(
+        audit_baseline
+    )
+    reopened = PlannerProposalStore(state_path=state_path)
+    try:
+        persisted = reopened.lookup_exception_request(draft_id, exception_index=0)
+        assert persisted is not None
+        assert persisted.status is ExceptionStatus.PENDING
+        assert reopened.list_audit_events() == audit_baseline
+        assert _exception_audit_events(reopened.list_audit_events()) == _exception_audit_events(
+            audit_baseline
+        )
+        assert _exception_outcome_events(reopened.list_audit_events()) == _exception_outcome_events(
+            audit_baseline
+        )
+    finally:
+        reopened.close()
+
+
+def _seed_invalid_exception_decision_fixture(
+    monkeypatch, tmp_path: Path
+) -> tuple[PlannerProposalStore, TestClient, str, dict[str, str], list]:
     _set_bootstrap_runtime_env(monkeypatch)
     state_path = tmp_path / "invalid-decision.sqlite3"
     store = PlannerProposalStore(state_path=state_path)
@@ -3623,58 +3683,37 @@ def test_exception_decision_rejects_invalid_input(monkeypatch, tmp_path: Path) -
     approver = _bootstrap_auth_header(
         subject="entitled-approver", permissions=(Permission.APPROVE,)
     )
-    audit_baseline = store.list_audit_events()
+    return store, client, draft_id, approver, store.list_audit_events()
 
-    def _exception_audit_events(events):
-        return [event for event in events if event.event_type is AuditEventType.EXCEPTION]
 
-    def _exception_outcome_events(events):
-        return [
-            event
-            for event in events
-            if event.event_type is AuditEventType.EXCEPTION
-            and event.outcome in {"approved", "rejected"}
-        ]
+@pytest.mark.parametrize("case_id,kwargs", _INVALID_PORTAL_EXCEPTION_DECISION_CASES)
+def test_exception_decision_rejects_invalid_input(
+    monkeypatch, tmp_path: Path, case_id: str, kwargs: dict[str, object]
+) -> None:
+    store, client, draft_id, approver, audit_baseline = _seed_invalid_exception_decision_fixture(
+        monkeypatch, tmp_path
+    )
+    response = _decide_exception(client, draft_id, 0, approver, **kwargs)
+    assert response.status_code == 422, f"{case_id}: {response.text}"
+    _assert_exception_pending_after_invalid_decision(
+        store, tmp_path / "invalid-decision.sqlite3", draft_id, audit_baseline
+    )
 
-    invalid_cases: list[tuple[str, dict[str, object]]] = [
-        ("missing", {"omit_decision": True}),
-        ("blank", {"decision": ""}),
-        ("whitespace", {"decision": " "}),
-        ("typo", {"decision": "aprove"}),
-        (
-            "conflicting",
-            {
-                "form_body": "decision=approve&decision=reject&notes=Tier+authority+check.",
-            },
-        ),
-    ]
-    for case_id, kwargs in invalid_cases:
+
+def test_exception_decision_explicit_approve_after_invalid_inputs(
+    monkeypatch, tmp_path: Path
+) -> None:
+    store, client, draft_id, approver, audit_baseline = _seed_invalid_exception_decision_fixture(
+        monkeypatch, tmp_path
+    )
+    state_path = tmp_path / "invalid-decision.sqlite3"
+    for case in _INVALID_PORTAL_EXCEPTION_DECISION_CASES:
+        case_id, kwargs = case.values
         response = _decide_exception(client, draft_id, 0, approver, **kwargs)
         assert response.status_code == 422, f"{case_id}: {response.text}"
-        stored = store.lookup_exception_request(draft_id, exception_index=0)
-        assert stored is not None
-        assert stored.status is ExceptionStatus.PENDING
-        assert store.list_audit_events() == audit_baseline
-        assert _exception_audit_events(store.list_audit_events()) == _exception_audit_events(
-            audit_baseline
+        _assert_exception_pending_after_invalid_decision(
+            store, state_path, draft_id, audit_baseline
         )
-        assert _exception_outcome_events(store.list_audit_events()) == _exception_outcome_events(
-            audit_baseline
-        )
-        reopened = PlannerProposalStore(state_path=state_path)
-        try:
-            persisted = reopened.lookup_exception_request(draft_id, exception_index=0)
-            assert persisted is not None
-            assert persisted.status is ExceptionStatus.PENDING
-            assert reopened.list_audit_events() == audit_baseline
-            assert _exception_audit_events(reopened.list_audit_events()) == _exception_audit_events(
-                audit_baseline
-            )
-            assert _exception_outcome_events(
-                reopened.list_audit_events()
-            ) == _exception_outcome_events(audit_baseline)
-        finally:
-            reopened.close()
 
     approved = _decide_exception(client, draft_id, 0, approver, decision="approve")
     assert approved.status_code == 303
