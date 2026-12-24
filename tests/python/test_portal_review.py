@@ -64,6 +64,33 @@ def test_align_portal_fare_answers_mirrors_single_chosen_fare() -> None:
     assert aligned["selected_fare"] == "512.40"
 
 
+def test_portal_review_state_mirrors_single_fare_inputs_in_answers() -> None:
+    """Review state must reuse aligned fares so policy checks and UI answers agree."""
+    from decimal import Decimal
+
+    from travel_plan_permission.http_service import (
+        _PORTAL_REQUIRED_FIELDS,
+        _canonical_payload_from_answers,
+    )
+
+    answers = _portal_form_payload()
+    answers.pop("selected_fare", None)
+    answers.pop("lowest_fare", None)
+    state = portal_review.portal_review_state(
+        "mirror-fares",
+        answers,
+        required_fields=_PORTAL_REQUIRED_FIELDS,
+        canonical_payload_builder=_canonical_payload_from_answers,
+        generate_artifacts=False,
+    )
+
+    assert state.trip_plan is not None
+    assert state.answers["selected_fare"] == answers["flight_pref_outbound.roundtrip_cost"]
+    assert state.answers["lowest_fare"] == answers["lowest_cost_roundtrip"]
+    assert state.trip_plan.selected_fare == Decimal(state.answers["selected_fare"])
+    assert state.trip_plan.lowest_fare == Decimal(state.answers["lowest_fare"])
+
+
 def test_align_portal_fare_answers_mirrors_single_lowest_fare() -> None:
     aligned = portal_review._align_portal_fare_answers({"lowest_cost_roundtrip": "389.90"})
     assert aligned["lowest_cost_roundtrip"] == "389.90"

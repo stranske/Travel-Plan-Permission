@@ -260,6 +260,7 @@ def portal_review_state(
         required_fields=required_fields,
         canonical_payload_builder=canonical_payload_builder,
     )
+    answers = validation_state.answers
     missing_fields = validation_state.missing_fields
     next_questions = validation_state.next_questions
     validation_errors = validation_state.validation_errors
