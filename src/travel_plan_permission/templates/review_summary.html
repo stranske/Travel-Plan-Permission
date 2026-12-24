@@ -44,7 +44,7 @@
 
       {% if review.canonical_payload %}
         <section class="section-card" style="margin-top: 18px;">
-          <h2>Trip details preview</h2>
+          <h2>Trip details summary</h2>
           <pre>{{ review.canonical_payload | tojson(indent=2) }}</pre>
         </section>
       {% endif %}
