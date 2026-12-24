@@ -223,56 +223,6 @@ class TestExportService:
         assert receipt_cell.hyperlink is not None
         assert receipt_cell.hyperlink.target.startswith("https://")
 
-
-def test_non_usd_expense_not_formatted_as_usd_dollars(receipt_hosted_delivery) -> None:
-    """Foreign-currency Excel amounts must not use the USD dollar number format."""
-    service = ExportService(receipt_delivery=receipt_hosted_delivery)
-    report = ExpenseReport(
-        report_id="EXP-FX",
-        trip_id="TRIP-FX",
-        traveler_name="Taylor Miles",
-        cost_center="ENG",
-        expenses=[
-            ExpenseItem(
-                category=ExpenseCategory.MEALS,
-                description="Client lunch",
-                amount=Decimal("60.00"),
-                currency="CAD",
-                expense_date=date(2025, 6, 1),
-                receipt_attached=False,
-            ),
-            ExpenseItem(
-                category=ExpenseCategory.GROUND_TRANSPORT,
-                description="Airport taxi",
-                amount=Decimal("45.50"),
-                currency="EUR",
-                expense_date=date(2025, 6, 2),
-                receipt_attached=False,
-            ),
-            ExpenseItem(
-                category=ExpenseCategory.LODGING,
-                description="Hotel",
-                amount=Decimal("99.00"),
-                expense_date=date(2025, 6, 3),
-                receipt_attached=False,
-            ),
-        ],
-    )
-    _, content = service.to_excel([report], batch_id="fx-mix")
-    sheet = load_workbook(BytesIO(content)).active
-    amount_column = service.schema.index("amount") + 1
-    usd_format = "$#,##0.00"
-
-    cad_cell = sheet.cell(row=2, column=amount_column)
-    eur_cell = sheet.cell(row=3, column=amount_column)
-    usd_cell = sheet.cell(row=4, column=amount_column)
-
-    assert cad_cell.number_format != usd_format
-    assert eur_cell.number_format != usd_format
-    assert cad_cell.number_format == "[$CAD ]#,##0.00"
-    assert eur_cell.number_format == "[$EUR ]#,##0.00"
-    assert usd_cell.number_format == usd_format
-
     def test_batch_size_limit(self, receipt_hosted_delivery) -> None:
         """Batch export should reject more than 100 reports."""
         service = ExportService(receipt_delivery=receipt_hosted_delivery)
@@ -340,6 +290,56 @@ def test_non_usd_expense_not_formatted_as_usd_dollars(receipt_hosted_delivery) -
         elapsed = perf_counter() - start
 
         assert elapsed < 5, f"Exports took too long: {elapsed:.2f}s"
+
+
+def test_non_usd_expense_not_formatted_as_usd_dollars(receipt_hosted_delivery) -> None:
+    """Foreign-currency Excel amounts must not use the USD dollar number format."""
+    service = ExportService(receipt_delivery=receipt_hosted_delivery)
+    report = ExpenseReport(
+        report_id="EXP-FX",
+        trip_id="TRIP-FX",
+        traveler_name="Taylor Miles",
+        cost_center="ENG",
+        expenses=[
+            ExpenseItem(
+                category=ExpenseCategory.MEALS,
+                description="Client lunch",
+                amount=Decimal("60.00"),
+                currency="CAD",
+                expense_date=date(2025, 6, 1),
+                receipt_attached=False,
+            ),
+            ExpenseItem(
+                category=ExpenseCategory.GROUND_TRANSPORT,
+                description="Airport taxi",
+                amount=Decimal("45.50"),
+                currency="EUR",
+                expense_date=date(2025, 6, 2),
+                receipt_attached=False,
+            ),
+            ExpenseItem(
+                category=ExpenseCategory.LODGING,
+                description="Hotel",
+                amount=Decimal("99.00"),
+                expense_date=date(2025, 6, 3),
+                receipt_attached=False,
+            ),
+        ],
+    )
+    _, content = service.to_excel([report], batch_id="fx-mix")
+    sheet = load_workbook(BytesIO(content)).active
+    amount_column = service.schema.index("amount") + 1
+    usd_format = "$#,##0.00"
+
+    cad_cell = sheet.cell(row=2, column=amount_column)
+    eur_cell = sheet.cell(row=3, column=amount_column)
+    usd_cell = sheet.cell(row=4, column=amount_column)
+
+    assert cad_cell.number_format != usd_format
+    assert eur_cell.number_format != usd_format
+    assert cad_cell.number_format == "[$CAD ]#,##0.00"
+    assert eur_cell.number_format == "[$EUR ]#,##0.00"
+    assert usd_cell.number_format == usd_format
 
 
 def test_receipt_link_requires_real_delivery_mode(tmp_path, receipt_hosted_delivery) -> None:
