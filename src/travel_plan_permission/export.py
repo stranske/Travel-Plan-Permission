@@ -46,9 +46,10 @@ def _preserve_xlsx_carriage_returns(content: bytes) -> bytes:
 def _excel_amount_number_format(currency: str) -> str:
     """Return an Excel number format matching the expense ISO currency code."""
 
-    if currency == "USD":
+    code = currency.strip().upper()
+    if code == "USD":
         return "$#,##0.00"
-    return f"[${currency} ]#,##0.00"
+    return f"[${code} ]#,##0.00"
 
 
 def _is_receipt_hyperlink(value: str) -> bool:

@@ -297,6 +297,7 @@ class TestExportService:
     [
         ("USD", "$#,##0.00"),
         ("CAD", "[$CAD ]#,##0.00"),
+        ("cad", "[$CAD ]#,##0.00"),
         ("EUR", "[$EUR ]#,##0.00"),
     ],
 )
