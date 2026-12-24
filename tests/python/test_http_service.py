@@ -1811,6 +1811,36 @@ def test_expense_review_validation_error_when_expense_exceeds_receipt_without_ex
     assert response.text.index(mismatch_message) < response.text.index(receipt_state_marker)
 
 
+def test_expense_review_validation_error_when_whitespace_disposition_only(
+    expense_auth_header,
+) -> None:
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=expense_auth_header)
+
+    payload = {
+        **_expense_form_payload(),
+        "expense_amount": "477.00",
+        "receipt_total": "47.70",
+        "receipt_ocr_text": "Pine Street Suites\nTotal: 47.70\n2025-10-09",
+        "manager_disposition": "   ",
+        "accounting_disposition": "\t",
+    }
+    response = client.post(
+        "/portal/expenses/review",
+        data=payload,
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 400
+    assert "Validation notes" in response.text
+    assert (
+        "Amount mismatch: claimed expense amount (477.00) exceeds "
+        "attached receipt total (47.70); verify the discrepancy before reimbursement."
+        in response.text
+    )
+
+
 def test_expense_review_warning_when_expense_exceeds_with_accounting_disposition_only(
     expense_auth_header,
 ) -> None:

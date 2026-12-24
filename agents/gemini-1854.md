@@ -57,3 +57,23 @@ ruff check tests/python/test_http_service.py
 ```
 
 **Deliberate-break (round 3):** N/A (reused round 2 revert evidence; named test still guards behaviour).
+
+## Task reconciliation (keepalive 2026-12-24, round 4)
+
+Re-verified expense-vs-receipt mismatch behaviour on `gemini/issue-1854` (logic in `_receipt_review_warnings`; template callouts at `portal_expense.html` 114–139). Added coverage that whitespace-only `manager_disposition` / `accounting_disposition` still trigger validation errors on over-receipt claims (unit + HTTP).
+
+**Tests (round 4):**
+
+```bash
+pytest tests/python/test_expense_review.py \
+  tests/python/test_http_service.py::test_expense_review_flags_amount_vs_receipt_total_mismatch \
+  tests/python/test_http_service.py::test_expense_review_validation_error_when_expense_exceeds_receipt_without_explanation \
+  tests/python/test_http_service.py::test_expense_review_validation_error_when_whitespace_disposition_only \
+  -m "not slow" -v
+black --check --line-length 100 tests/python/test_expense_review.py tests/python/test_http_service.py
+ruff check tests/python/test_expense_review.py tests/python/test_http_service.py
+```
+
+**Deliberate-break (round 4):** Disabled `expense_amount != receipt.total` guard in `_receipt_review_warnings`; named test failed (`callout warn` missing). Restored; PASS.
+
+Issue-derived tasks and acceptance criteria: implementation complete. Unchecked “Additional PR tasks” in the keepalive prompt duplicate the same two items; check them on PR #1864 description (outside `auto-status-summary`) — `gh` unavailable here (empty `GITHUB_TOKEN`).
