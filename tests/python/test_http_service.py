@@ -2309,6 +2309,28 @@ def test_expense_review_state_blocks_artifacts_on_trip_mismatch() -> None:
     assert state.artifacts == {}
 
 
+def test_expense_review_state_blocks_artifacts_when_non_reimbursable() -> None:
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    answers = _expense_form_payload()
+    answers["expense_description"] = "Personal spa massage"
+    answers["expense_amount"] = "45.00"
+    answers["expense_category"] = "meals"
+    answers["receipt_total"] = "45.00"
+
+    state = http_service._expense_review_state(
+        "draft-410",
+        answers,
+        proposal_store=store,
+    )
+
+    assert any("non-reimbursable" in error.lower() for error in state.validation_errors)
+    assert any("Policy block (non_reimbursable)" in warning for warning in state.review_warnings)
+    assert state.expense_report is not None
+    assert state.expense_report.approval_status == ApprovalStatus.FLAGGED
+    assert state.artifacts == {}
+
+
 def test_expense_review_state_emits_artifacts_when_linkage_valid(
     receipt_hosted_delivery,
 ) -> None:
