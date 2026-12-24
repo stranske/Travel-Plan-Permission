@@ -258,11 +258,12 @@ def register_portal_receipt_routes(app: FastAPI, store: PlannerProposalStore) ->
             raise HTTPException(
                 status_code=422, detail="Complete valid portal answers are required."
             )
+        aligned_answers = review.answers
         digest = hashlib.sha256(
-            json.dumps(answers, sort_keys=True, separators=(",", ":")).encode()
+            json.dumps(aligned_answers, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         draft = store.prepare_portal_receipt(
-            answers,
+            aligned_answers,
             binding_for(context, payload.handoff_id, payload.snapshot_version, digest),
         )
         response.headers["Cache-Control"] = "no-store"

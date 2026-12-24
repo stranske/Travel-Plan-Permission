@@ -2453,6 +2453,39 @@ def test_portal_draft_mirrors_itinerary_fare_fields_into_policy_answers(
     store.close()
 
 
+def test_portal_handoff_api_persists_aligned_fare_answers(monkeypatch, tmp_path) -> None:
+    """API handoff preparation must store the same aligned answers used on submit."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore(state_path=tmp_path / "handoff-fare-mirror.sqlite3")
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(
+        subject="traveler", permissions=(Permission.VIEW, Permission.CREATE)
+    )
+    payload = _portal_form_payload()
+    payload.pop("selected_fare", None)
+    payload.pop("lowest_fare", None)
+    response = client.post(
+        "/api/planner/portal-handoffs",
+        headers=traveler,
+        json={
+            "handoff_id": "fare-mirror-handoff",
+            "snapshot_version": "v1",
+            "answers": payload,
+        },
+    )
+    assert response.status_code == 200, response.text
+    draft = store.lookup_portal_draft(response.json()["draft_id"])
+    assert draft is not None
+    assert draft.answers["selected_fare"] == "455.25"
+    assert draft.answers["lowest_fare"] == "430.00"
+    submitted = client.post(
+        f"/portal/review/{draft.draft_id}/submit",
+        headers=traveler,
+    )
+    assert submitted.status_code == 200, submitted.text
+    store.close()
+
+
 def test_draft_correction_reconciles_stale_policy_fare_before_validation(
     monkeypatch, tmp_path
 ) -> None:
