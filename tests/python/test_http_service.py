@@ -4615,7 +4615,10 @@ def test_review_summary_uses_plain_language_without_internal_jargon(
         assert response.status_code == 200, label
         assert "Policy check" in response.text, label
         assert "Your access" in response.text, label
+        assert "What you can do here" in response.text, label
+        assert "Trip details summary" in response.text, label
         assert "Passed" in response.text or "Needs attention" in response.text, label
+        assert "Signed in via" in response.text, label
         for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
             assert jargon not in response.text, f"{label}: found {jargon!r}"
 

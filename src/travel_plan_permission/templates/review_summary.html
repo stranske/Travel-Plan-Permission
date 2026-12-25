@@ -33,7 +33,7 @@
 
       {% if review.next_questions %}
         <section class="section-card" style="margin-top: 18px;">
-          <h2>Next intake questions</h2>
+          <h2>Follow-up questions</h2>
           <ul>
             {% for question in review.next_questions %}
               <li>{{ question.prompt }}{% if question.fields %} <code>{{ question.fields }}</code>{% endif %}</li>
