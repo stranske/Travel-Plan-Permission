@@ -34,6 +34,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
 from . import audit, demo_seed
+from . import expense_linkage as _expense_linkage
 from .exception_authority import authorize_exception_tier
 from .exception_decisions import (
     EscalationPersistenceError,
@@ -41,6 +42,8 @@ from .exception_decisions import (
     decide_portal_exception,
     escalate_all_draft_exceptions,
     escalate_draft_exceptions,
+    exception_decision_redirect_url,
+    validated_portal_exception_decision,
 )
 from .expense_review import build_expense_review_state
 from .export import ExportService
@@ -59,7 +62,6 @@ from .http_contract_models import (
 )
 from .models import (
     ExceptionRequest,
-    ExceptionStatus,
     ExceptionType,
     ExpenseCategory,
     ExpenseReport,
@@ -151,6 +153,9 @@ from .security import (
     RoleName,
     SecurityModel,
 )
+
+_resolve_expense_linkage = _expense_linkage.resolve_expense_linkage
+_validate_expense_linkage = _expense_linkage.validate_expense_linkage
 
 logger = logging.getLogger(__name__)
 
@@ -320,6 +325,7 @@ _EXPENSE_FIELDS: tuple[str, ...] = (
     "cost_center",
     "expense_description",
     "expense_category",
+    "expense_currency",
     "expense_amount",
     "expense_date",
     "expense_vendor",
@@ -352,6 +358,7 @@ _EXPENSE_STATUS_OPTIONS: tuple[str, ...] = (
     "export_ready",
     "reimbursed",
 )
+_EXPENSE_CURRENCY_OPTIONS: tuple[str, ...] = ("USD", "CAD", "EUR", "GBP")
 
 
 def _route_identifier(request: Request) -> str:
@@ -767,6 +774,16 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 else None
             ),
         )
+
+    @_serialized_store_operation
+    def lookup_portal_draft_by_submission_request_id(self, request_id: str) -> PortalDraft | None:
+        """Return the portal draft whose submission response used ``request_id``."""
+
+        for draft in self.portal_drafts_by_id.values():
+            submission_response = draft.submission_response
+            if submission_response is not None and submission_response.request_id == request_id:
+                return self.lookup_portal_draft(draft.draft_id)
+        return None
 
     @_serialized_store_operation
     def save_expense_draft(self, answers: dict[str, object]) -> PortalDraft:
@@ -1366,6 +1383,8 @@ def _expense_answers_from_encoded_body(body: bytes) -> dict[str, object]:
         normalized = _normalize_portal_value(field_name, values[-1])
         if normalized is None:
             continue
+        if field_name == "expense_currency" and isinstance(normalized, str):
+            normalized = normalized.strip().upper()
         answers[field_name] = normalized
     return answers
 
@@ -1430,125 +1449,6 @@ def _expense_export_artifacts(
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ),
     }
-
-
-@dataclass(frozen=True)
-class _ExpenseLinkageResolution:
-    """Resolved linkage metadata for an expense draft's `approved_request_id`."""
-
-    kind: str
-    status_value: str
-    is_approved: bool
-    traveler_name: str | None
-    trip_id: str | None
-
-
-@dataclass(frozen=True)
-class _ExpenseLinkageValidation:
-    """Validation result that also declares whether exports must be suppressed."""
-
-    errors: tuple[str, ...] = ()
-    blocks_export: bool = False
-
-
-def _resolve_expense_linkage(
-    proposal_store: PlannerProposalStore | None,
-    approved_request_id: str,
-) -> _ExpenseLinkageResolution | None:
-    if proposal_store is None:
-        return None
-    manager_review = proposal_store.lookup_manager_review(approved_request_id)
-    if manager_review is not None:
-        return _ExpenseLinkageResolution(
-            kind="manager_review",
-            status_value=manager_review.status.value,
-            is_approved=manager_review.status == ReviewStatus.APPROVED,
-            traveler_name=manager_review.trip_plan.traveler_name,
-            trip_id=manager_review.trip_plan.trip_id,
-        )
-    exception_requests = proposal_store.exception_requests_by_draft_id.get(approved_request_id)
-    if exception_requests:
-        approved = next(
-            (
-                request
-                for request in exception_requests
-                if request.status == ExceptionStatus.APPROVED
-            ),
-            None,
-        )
-        chosen = approved or exception_requests[-1]
-        traveler_name: str | None = None
-        trip_id: str | None = None
-        portal_draft = proposal_store.lookup_portal_draft(approved_request_id)
-        if portal_draft is None:
-            portal_draft = proposal_store.lookup_expense_draft(approved_request_id)
-        if portal_draft is not None:
-            traveler_value = portal_draft.answers.get("traveler_name")
-            trip_value = portal_draft.answers.get("trip_id")
-            traveler_name = str(traveler_value) if traveler_value else None
-            trip_id = str(trip_value) if trip_value else None
-        return _ExpenseLinkageResolution(
-            kind="exception_request",
-            status_value=chosen.status.value,
-            is_approved=chosen.status == ExceptionStatus.APPROVED,
-            traveler_name=traveler_name,
-            trip_id=trip_id,
-        )
-    return None
-
-
-def _validate_expense_linkage(
-    proposal_store: PlannerProposalStore | None,
-    answers: dict[str, object],
-) -> _ExpenseLinkageValidation:
-    raw = answers.get("approved_request_id")
-    if not isinstance(raw, str) or not raw.strip():
-        return _ExpenseLinkageValidation()
-    if proposal_store is None:
-        return _ExpenseLinkageValidation()
-    approved_request_id = raw.strip()
-    resolution = _resolve_expense_linkage(proposal_store, approved_request_id)
-    if resolution is None:
-        missing_linkage_errors = (
-            f"Approved request id '{approved_request_id}' was not found in the "
-            "manager-review or exception-request stores.",
-        )
-        return _ExpenseLinkageValidation(errors=missing_linkage_errors, blocks_export=True)
-    errors: list[str] = []
-    if not resolution.is_approved:
-        errors.append(
-            f"Approved request id '{approved_request_id}' was found in the "
-            f"{resolution.kind} store but its status is '{resolution.status_value}', "
-            "not approved."
-        )
-    traveler_value = answers.get("traveler_name")
-    if (
-        resolution.traveler_name is not None
-        and isinstance(traveler_value, str)
-        and traveler_value
-        and resolution.traveler_name != traveler_value
-    ):
-        errors.append(
-            f"Approved request id '{approved_request_id}' is for traveler "
-            f"'{resolution.traveler_name}', but the expense draft lists traveler "
-            f"'{traveler_value}'."
-        )
-    trip_value = answers.get("trip_id")
-    if (
-        resolution.trip_id is not None
-        and isinstance(trip_value, str)
-        and trip_value
-        and resolution.trip_id != trip_value
-    ):
-        errors.append(
-            f"Approved request id '{approved_request_id}' is for trip "
-            f"'{resolution.trip_id}', but the expense draft lists trip "
-            f"'{trip_value}'."
-        )
-    return _ExpenseLinkageValidation(
-        errors=tuple(errors),
-        blocks_export=bool(errors),
-    )
 
 
 def _expense_review_state(
@@ -1638,11 +1538,17 @@ def _expense_template_context(
     review: ExpensePortalReviewState | None = None,
 ) -> dict[str, object]:
     answers = review.answers if review is not None else {}
+    currency_options = _EXPENSE_CURRENCY_OPTIONS
+    submitted_currency = answers.get("expense_currency")
+    if isinstance(submitted_currency, str) and submitted_currency not in currency_options:
+        # Keep a submitted-but-unlisted code selectable so a 400 re-render never resets it to USD.
+        currency_options = (*currency_options, submitted_currency)
     return {
         "request": request,
         "answers": answers,
         "review": review,
         "expense_categories": tuple(category.value for category in ExpenseCategory),
+        "expense_currency_options": currency_options,
         "reimbursement_status_options": _EXPENSE_STATUS_OPTIONS,
     }
 
@@ -2241,19 +2147,17 @@ def register_admin_routes(app: FastAPI, proposal_store: PlannerProposalStore) ->
             draft_id,
             exception_index=exception_index,
             auth_context=auth_context,
-            approved=parsed.get("decision", ["reject"])[-1].strip() == "approve",
+            approved=validated_portal_exception_decision(parsed),
             notes=parsed.get("notes", [""])[-1].strip() or None,
         )
-        review = proposal_store.lookup_manager_review_for_draft(draft_id)
-        resolved_role = _resolve_role_view(actor_role).role.value
-        if review is not None:
-            return RedirectResponse(
-                url=str(request.url_for("portal_manager_review_detail", review_id=review.review_id))
-                + f"?actor_role={resolved_role}",
-                status_code=status.HTTP_303_SEE_OTHER,
-            )
         return RedirectResponse(
-            url=str(request.url_for("portal_admin_dashboard")) + f"?actor_role={resolved_role}",
+            url=exception_decision_redirect_url(
+                request,
+                proposal_store,
+                draft_id,
+                auth_context,
+                actor_role=_resolve_role_view(actor_role).role.value,
+            ),
             status_code=status.HTTP_303_SEE_OTHER,
         )
 

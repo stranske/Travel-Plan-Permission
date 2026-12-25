@@ -331,6 +331,43 @@ class TestExpenseItem:
 
         assert item.receipt_attached is False
 
+    def test_expense_item_defaults_currency_to_usd(self) -> None:
+        """Legacy callers omitting currency should retain USD semantics."""
+
+        item = ExpenseItem(
+            category=ExpenseCategory.MEALS,
+            description="Coffee",
+            amount=Decimal("5.00"),
+            expense_date=date(2025, 1, 15),
+        )
+
+        assert item.currency == "USD"
+
+    def test_expense_item_normalizes_currency_code(self) -> None:
+        """Portal input may supply lowercase ISO codes."""
+
+        item = ExpenseItem(
+            category=ExpenseCategory.MEALS,
+            description="Lunch",
+            amount=Decimal("12.00"),
+            expense_date=date(2025, 1, 15),
+            currency="cad",
+        )
+
+        assert item.currency == "CAD"
+
+    def test_expense_item_rejects_invalid_currency_code(self) -> None:
+        """Currency must be a three-letter ISO 4217 code."""
+
+        with pytest.raises(ValidationError):
+            ExpenseItem(
+                category=ExpenseCategory.OTHER,
+                description="Invalid",
+                amount=Decimal("1.00"),
+                expense_date=date(2025, 1, 15),
+                currency="US",
+            )
+
     def test_expense_amount_must_be_non_negative(self) -> None:
         """Test that expense amount cannot be negative."""
         with pytest.raises(ValueError):

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from .receipts import Receipt
 
 MAX_EXPENSE_AMOUNT = Decimal("99999999999999999999999999.99")
+_EXPENSE_CURRENCY_PATTERN = r"^[A-Z]{3}$"
 
 
 class TripStatus(StrEnum):
@@ -581,6 +582,11 @@ class ExpenseItem(BaseModel):
         ...,
         description=f"Amount spent (maximum {MAX_EXPENSE_AMOUNT})",
     )
+    currency: str = Field(
+        default="USD",
+        pattern=_EXPENSE_CURRENCY_PATTERN,
+        description="ISO 4217 currency code for the expense amount",
+    )
     expense_date: date = Field(..., description="Date of the expense")
     receipt_attached: bool = Field(default=False, description="Whether a receipt is attached")
     receipt_url: str | None = Field(
@@ -595,6 +601,17 @@ class ExpenseItem(BaseModel):
         default=None,
         description="Required when a third party covered any part of this expense",
     )
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def normalize_currency_code(cls, value: object) -> object:
+        """Normalize portal and API currency codes to uppercase ISO 4217."""
+
+        if value is None or value == "":
+            return "USD"
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
 
     @field_validator("amount", mode="before")
     @classmethod
