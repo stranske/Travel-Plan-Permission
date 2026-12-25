@@ -265,6 +265,18 @@
         <section class="panel">
           <h2>Submission result</h2>
           <p style="margin-top: 10px;">The proposal submission seam accepted the browser draft.</p>
+          <dl style="margin-top: 14px;">
+            <div>
+              <dt>Request ID</dt>
+              <dd>{{ review.submission_response.request_id }}</dd>
+            </div>
+            {% if review.manager_review %}
+              <div>
+                <dt>Manager review ID</dt>
+                <dd>{{ review.manager_review.review_id }}</dd>
+              </div>
+            {% endif %}
+          </dl>
           <pre>{{ review.submission_response.model_dump_json(indent=2) }}</pre>
           {% if review.manager_review %}
             <div class="actions" style="margin-top: 16px;">

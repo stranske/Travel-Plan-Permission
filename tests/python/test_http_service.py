@@ -1880,6 +1880,83 @@ def test_expense_portal_blocks_export_when_approved_request_id_unknown(
     assert not store.expense_drafts_by_id
 
 
+def test_expense_linkage_accepts_submission_request_id_and_displays_review_id(
+    monkeypatch,
+    expense_auth_header,
+) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    traveler_header = _bootstrap_auth_header(
+        subject="traveler",
+        permissions=(Permission.CREATE,),
+    )
+    portal_client = TestClient(create_app(store))
+    expense_client = TestClient(create_app(store), headers=expense_auth_header)
+
+    draft_id, _location = _create_portal_draft(portal_client, headers=traveler_header)
+    submit = portal_client.post(
+        f"/portal/review/{draft_id}/submit",
+        headers=traveler_header,
+        follow_redirects=True,
+    )
+    assert submit.status_code == 200
+
+    manager_review = store.lookup_manager_review_for_draft(draft_id)
+    assert manager_review is not None
+
+    manager_header = _bootstrap_auth_header(
+        subject="manager-reviewer",
+        permissions=(Permission.VIEW, Permission.APPROVE),
+    )
+    decision = portal_client.post(
+        f"/portal/manager/reviews/{manager_review.review_id}/decision",
+        headers=manager_header,
+        data={
+            "actor_id": "manager-17",
+            "action": "approve",
+            "rationale": "Approved for reimbursement linkage test.",
+        },
+        follow_redirects=True,
+    )
+    assert decision.status_code == 200
+
+    approved_review = store.lookup_manager_review(manager_review.review_id)
+    assert approved_review is not None
+    assert approved_review.status == http_service.ReviewStatus.APPROVED
+
+    portal_draft = store.lookup_portal_draft(draft_id)
+    assert portal_draft is not None and portal_draft.submission_response is not None
+    request_id = portal_draft.submission_response.request_id
+    assert request_id.startswith("req-")
+
+    assert "Manager review ID" in submit.text
+    assert f"<dd>{manager_review.review_id}</dd>" in submit.text
+    assert f"<dd>{request_id}</dd>" in submit.text
+
+    def expense_payload(approved_request_id: str) -> dict[str, str]:
+        payload = _expense_form_payload()
+        payload["approved_request_id"] = approved_request_id
+        payload["trip_id"] = approved_review.trip_plan.trip_id
+        payload["traveler_name"] = approved_review.trip_plan.traveler_name
+        return payload
+
+    for linkage_id in (request_id, manager_review.review_id):
+        response = expense_client.post(
+            "/portal/expenses/review",
+            data=expense_payload(linkage_id),
+            follow_redirects=True,
+        )
+        assert response.status_code == 200
+        assert "Download CSV" in response.text
+
+    unknown = expense_client.post("/portal/expenses/review", data=expense_payload("REQ-999"))
+    assert unknown.status_code == 400
+    assert (
+        "Approved request id 'REQ-999' was not found in the manager-review or "
+        "exception-request stores." in html.unescape(unknown.text)
+    )
+
+
 @pytest.mark.parametrize(
     "status_value",
     [
