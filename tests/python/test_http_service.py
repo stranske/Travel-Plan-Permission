@@ -2891,16 +2891,27 @@ def _decide_exception(
     decision: str = "approve",
     actor_role: str = "approver",
     form_actor: str | None = None,
+    omit_decision: bool = False,
+    form_body: str | None = None,
 ):
-    payload: dict[str, str] = {"decision": decision, "notes": "Tier authority check."}
+    url = f"/portal/admin/exceptions/{draft_id}/{index}/decision?actor_role={actor_role}"
+    if form_body is not None:
+        encoded_headers = {
+            **headers,
+            "content-type": "application/x-www-form-urlencoded",
+        }
+        return client.post(
+            url,
+            headers=encoded_headers,
+            content=form_body,
+            follow_redirects=False,
+        )
+    payload: dict[str, str] = {"notes": "Tier authority check."}
+    if not omit_decision:
+        payload["decision"] = decision
     if form_actor is not None:
         payload["actor_id"] = form_actor
-    return client.post(
-        f"/portal/admin/exceptions/{draft_id}/{index}/decision?actor_role={actor_role}",
-        headers=headers,
-        data=payload,
-        follow_redirects=False,
-    )
+    return client.post(url, headers=headers, data=payload, follow_redirects=False)
 
 
 def _set_tier_entitlements(monkeypatch, mapping: dict[str, str]) -> None:
@@ -3129,11 +3140,16 @@ def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
     # No entitlements configured at all: the deployment default fails closed.
     monkeypatch.delenv(EXCEPTION_TIER_ENTITLEMENT_ENV_VAR, raising=False)
     for blocked_index in (1, 2):
-        assert _decide_exception(client, draft_id, blocked_index, generic).status_code == 403
+        assert (
+            _decide_exception(
+                client, draft_id, blocked_index, generic, decision="approve"
+            ).status_code
+            == 403
+        )
         assert_untouched(blocked_index)
 
     # Generic approve still finalizes the baseline manager tier.
-    assert _decide_exception(client, draft_id, 0, generic).status_code == 303
+    assert _decide_exception(client, draft_id, 0, generic, decision="approve").status_code == 303
     approved_manager = store.list_exception_requests(draft_id)[0]
     assert approved_manager.status is ExceptionStatus.APPROVED
     assert approved_manager.approval is not None
@@ -3147,6 +3163,7 @@ def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
         draft_id,
         2,
         generic,
+        decision="approve",
         actor_role="finance_admin",
         form_actor="board-chair",
     )
@@ -3158,7 +3175,7 @@ def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
         subject="director-1",
         permissions=(Permission.VIEW, Permission.APPROVE),
     )
-    assert _decide_exception(client, draft_id, 2, director).status_code == 403
+    assert _decide_exception(client, draft_id, 2, director, decision="approve").status_code == 403
     assert_untouched(2)
 
     # Rejecting is a decision at the routed tier too, so it is gated identically.
@@ -3170,7 +3187,7 @@ def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
         subject="board-chair",
         permissions=(Permission.VIEW, Permission.APPROVE),
     )
-    assert _decide_exception(client, draft_id, 2, board).status_code == 303
+    assert _decide_exception(client, draft_id, 2, board, decision="approve").status_code == 303
     approved_board = store.list_exception_requests(draft_id)[2]
     assert approved_board.status is ExceptionStatus.APPROVED
     assert approved_board.approval is not None
@@ -3178,16 +3195,16 @@ def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
     assert approved_board.approval.level is ExceptionApprovalLevel.BOARD
 
     # ... and the director-entitled subject can finalize the director request.
-    assert _decide_exception(client, draft_id, 1, director).status_code == 303
+    assert _decide_exception(client, draft_id, 1, director, decision="approve").status_code == 303
     assert store.list_exception_requests(draft_id)[1].status is ExceptionStatus.APPROVED
 
     # 48-hour escalation raises the tier of an otherwise manager-level request.
     raw = store.exception_requests_by_draft_id[draft_id][3]
     assert raw.escalate_if_overdue(reference_time=raw.requested_at + timedelta(hours=49))
     assert raw.approval_level is ExceptionApprovalLevel.DIRECTOR
-    assert _decide_exception(client, draft_id, 3, generic).status_code == 403
+    assert _decide_exception(client, draft_id, 3, generic, decision="approve").status_code == 403
     assert store.list_exception_requests(draft_id)[3].approval is None
-    assert _decide_exception(client, draft_id, 3, director).status_code == 303
+    assert _decide_exception(client, draft_id, 3, director, decision="approve").status_code == 303
     escalated = store.list_exception_requests(draft_id)[3]
     assert escalated.status is ExceptionStatus.APPROVED
     assert escalated.approval is not None
@@ -3235,7 +3252,7 @@ def test_exception_approval_records_enforced_tier_after_restart(
     approver = _bootstrap_auth_header(
         subject="entitled-approver", permissions=(Permission.VIEW, Permission.APPROVE)
     )
-    assert _decide_exception(client, draft_id, 0, approver).status_code == 303
+    assert _decide_exception(client, draft_id, 0, approver, decision="approve").status_code == 303
     restored = PlannerProposalStore(state_path=state_path)
     approved = restored.list_exception_requests(draft_id)[0]
     assert approved.status is ExceptionStatus.APPROVED
@@ -3264,7 +3281,7 @@ def test_exception_decision_rejects_malformed_tier_entitlements(
         subject="director", permissions=(Permission.VIEW, Permission.APPROVE)
     )
     monkeypatch.setenv(EXCEPTION_TIER_ENTITLEMENT_ENV_VAR, bad_value)
-    assert _decide_exception(client, draft_id, 0, approver).status_code == 503
+    assert _decide_exception(client, draft_id, 0, approver, decision="approve").status_code == 503
     stored = store.list_exception_requests(draft_id)[0]
     assert stored.status is ExceptionStatus.PENDING
     assert stored.approval is None
@@ -3287,7 +3304,7 @@ def test_exception_denial_audit_survives_restart(
     approver = _bootstrap_auth_header(
         subject="generic", permissions=(Permission.VIEW, Permission.APPROVE)
     )
-    assert _decide_exception(client, draft_id, 0, approver).status_code == 403
+    assert _decide_exception(client, draft_id, 0, approver, decision="approve").status_code == 403
     restored = PlannerProposalStore(state_path=state_path)
     denials = [event for event in restored.list_audit_events() if event.outcome == "denied"]
     assert len(denials) == 1
@@ -3773,6 +3790,120 @@ def test_exception_decision_updates_review_detail_and_audit_log(monkeypatch) -> 
     assert decision.status_code == 200
     assert "approved by approver-7" in decision.text
     assert "exception · approved by approver-7" in decision.text
+
+
+_INVALID_PORTAL_EXCEPTION_DECISION_CASES = [
+    pytest.param("missing", {"omit_decision": True}, id="missing"),
+    pytest.param("blank", {"decision": ""}, id="blank"),
+    pytest.param("whitespace", {"decision": " "}, id="whitespace"),
+    pytest.param("typo", {"decision": "aprove"}, id="typo"),
+    pytest.param(
+        "conflicting",
+        {
+            "form_body": "decision=approve&decision=reject&notes=Tier+authority+check.",
+        },
+        id="conflicting",
+    ),
+]
+
+
+def _assert_exception_pending_after_invalid_decision(
+    store: PlannerProposalStore,
+    state_path: Path,
+    draft_id: str,
+    audit_baseline: list,
+) -> None:
+    def _exception_audit_events(events):
+        return [event for event in events if event.event_type is AuditEventType.EXCEPTION]
+
+    def _exception_outcome_events(events):
+        return [
+            event
+            for event in events
+            if event.event_type is AuditEventType.EXCEPTION
+            and event.outcome in {"approved", "rejected"}
+        ]
+
+    stored = store.lookup_exception_request(draft_id, exception_index=0)
+    assert stored is not None
+    assert stored.status is ExceptionStatus.PENDING
+    assert store.list_audit_events() == audit_baseline
+    assert _exception_audit_events(store.list_audit_events()) == _exception_audit_events(
+        audit_baseline
+    )
+    assert _exception_outcome_events(store.list_audit_events()) == _exception_outcome_events(
+        audit_baseline
+    )
+    reopened = PlannerProposalStore(state_path=state_path)
+    try:
+        persisted = reopened.lookup_exception_request(draft_id, exception_index=0)
+        assert persisted is not None
+        assert persisted.status is ExceptionStatus.PENDING
+        assert reopened.list_audit_events() == audit_baseline
+        assert _exception_audit_events(reopened.list_audit_events()) == _exception_audit_events(
+            audit_baseline
+        )
+        assert _exception_outcome_events(reopened.list_audit_events()) == _exception_outcome_events(
+            audit_baseline
+        )
+    finally:
+        reopened.close()
+
+
+def _seed_invalid_exception_decision_fixture(
+    monkeypatch, tmp_path: Path
+) -> tuple[PlannerProposalStore, TestClient, str, dict[str, str], list]:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "invalid-decision.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store), raise_server_exceptions=False)
+    draft_id, _location = _create_portal_draft(client)
+    creator = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    _seed_tiered_exception(
+        client, draft_id, creator, exception_type="advance_booking", amount="250"
+    )
+    approver = _bootstrap_auth_header(
+        subject="entitled-approver", permissions=(Permission.APPROVE,)
+    )
+    return store, client, draft_id, approver, store.list_audit_events()
+
+
+@pytest.mark.parametrize("case_id,kwargs", _INVALID_PORTAL_EXCEPTION_DECISION_CASES)
+def test_exception_decision_rejects_invalid_input(
+    monkeypatch, tmp_path: Path, case_id: str, kwargs: dict[str, object]
+) -> None:
+    store, client, draft_id, approver, audit_baseline = _seed_invalid_exception_decision_fixture(
+        monkeypatch, tmp_path
+    )
+    response = _decide_exception(client, draft_id, 0, approver, **kwargs)
+    assert response.status_code == 422, f"{case_id}: {response.text}"
+    _assert_exception_pending_after_invalid_decision(
+        store, tmp_path / "invalid-decision.sqlite3", draft_id, audit_baseline
+    )
+
+
+def test_exception_decision_explicit_approve_after_invalid_inputs(
+    monkeypatch, tmp_path: Path
+) -> None:
+    store, client, draft_id, approver, audit_baseline = _seed_invalid_exception_decision_fixture(
+        monkeypatch, tmp_path
+    )
+    state_path = tmp_path / "invalid-decision.sqlite3"
+    for case in _INVALID_PORTAL_EXCEPTION_DECISION_CASES:
+        case_id, kwargs = case.values
+        response = _decide_exception(client, draft_id, 0, approver, **kwargs)
+        assert response.status_code == 422, f"{case_id}: {response.text}"
+        _assert_exception_pending_after_invalid_decision(
+            store, state_path, draft_id, audit_baseline
+        )
+
+    approved = _decide_exception(client, draft_id, 0, approver, decision="approve")
+    assert approved.status_code == 303
+    final = store.lookup_exception_request(draft_id, exception_index=0)
+    assert final is not None
+    assert final.status is ExceptionStatus.APPROVED
+    assert final.approval is not None
+    assert final.approval.approver_id == "entitled-approver"
 
 
 @pytest.mark.parametrize("first_decision", ["approve", "reject"])

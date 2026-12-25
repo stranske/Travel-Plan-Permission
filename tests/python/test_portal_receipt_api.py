@@ -29,7 +29,7 @@ from travel_plan_permission.policy_api import (
     acceptable_proposal_execution_ids,
     submit_proposal,
 )
-from travel_plan_permission.security import Permission
+from travel_plan_permission.security import AuditEventType, Permission
 
 from .portal_postgres_fixtures import configure_resolved_portal_backend
 from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
@@ -1143,6 +1143,93 @@ def test_exception_decision_rejects_foreign_namespace(
     assert recorded.status.value == ("approved" if decision == "approve" else "rejected")
     if decision == "approve":
         assert recorded.approval.approver_id == "approver"
+    store.close()
+
+
+def test_exception_decision_rejects_blank_without_mutating_receipt(app_client, tmp_path) -> None:
+    client, store = app_client
+    draft = prepare(client)
+    draft_id = draft["draft_id"]
+    created = client.post(
+        f"/portal/review/{draft_id}/exceptions",
+        headers=auth(),
+        data=_exception_form(),
+        follow_redirects=False,
+    )
+    assert created.status_code == 303, created.text
+    audit_baseline = store.list_audit_events()
+
+    def _exception_audit_events(events):
+        return [event for event in events if event.event_type is AuditEventType.EXCEPTION]
+
+    def _exception_outcome_events(events):
+        return [
+            event
+            for event in events
+            if event.event_type is AuditEventType.EXCEPTION
+            and event.outcome in {"approved", "rejected"}
+        ]
+
+    approver_headers = auth("approver", (Permission.VIEW, Permission.APPROVE))
+    url = f"/portal/admin/exceptions/{draft_id}/0/decision?actor_role=approver"
+    invalid_posts = [
+        ("missing", {"notes": "missing decision"}),
+        ("blank", {"decision": "", "notes": "blank decision"}),
+        ("whitespace", {"decision": " ", "notes": "whitespace decision"}),
+        ("typo", {"decision": "aprove", "notes": "typo"}),
+        (
+            "conflicting",
+            "decision=approve&decision=reject&notes=Explicit+conflict.",
+        ),
+    ]
+    for entry in invalid_posts:
+        if len(entry) == 2 and isinstance(entry[1], str):
+            case_id, form_body = entry
+            response = client.post(
+                url,
+                headers={**approver_headers, "content-type": "application/x-www-form-urlencoded"},
+                content=form_body,
+                follow_redirects=False,
+            )
+        else:
+            case_id, payload = entry
+            response = client.post(
+                url, headers=approver_headers, data=payload, follow_redirects=False
+            )
+        assert response.status_code == 422, f"{case_id}: {response.text}"
+        recorded = store.exception_requests_by_draft_id[draft_id][0]
+        assert recorded.status.value == "pending"
+        assert store.list_audit_events() == audit_baseline
+        assert _exception_audit_events(store.list_audit_events()) == _exception_audit_events(
+            audit_baseline
+        )
+        assert _exception_outcome_events(store.list_audit_events()) == _exception_outcome_events(
+            audit_baseline
+        )
+        reopened = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+        try:
+            persisted = reopened.exception_requests_by_draft_id[draft_id][0]
+            assert persisted.status.value == "pending"
+            assert reopened.list_audit_events() == audit_baseline
+            assert _exception_audit_events(reopened.list_audit_events()) == _exception_audit_events(
+                audit_baseline
+            )
+            assert _exception_outcome_events(
+                reopened.list_audit_events()
+            ) == _exception_outcome_events(audit_baseline)
+        finally:
+            reopened.close()
+
+    approved = client.post(
+        url,
+        headers=approver_headers,
+        data={"decision": "approve", "notes": "Explicit approve"},
+        follow_redirects=False,
+    )
+    assert approved.status_code == 303, approved.text
+    recorded = store.exception_requests_by_draft_id[draft_id][0]
+    assert recorded.status.value == "approved"
+    assert recorded.approval.approver_id == "approver"
     store.close()
 
 
