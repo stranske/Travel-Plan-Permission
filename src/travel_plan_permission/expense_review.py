@@ -41,7 +41,79 @@ def _parse_decimal_input(value: object) -> Decimal:
     try:
         return Decimal(str(value))
     except InvalidOperation as exc:
-        raise ValueError("One or more currency amounts are not valid decimal values.") from exc
+        raise ValueError(
+            "One or more currency amounts are not valid decimal values."
+        ) from exc
+
+
+def _format_currency_amount(amount: Decimal) -> str:
+    """Format a decimal amount with two decimal places unless extra precision is needed."""
+
+    if not amount.is_finite() or abs(amount.adjusted()) > 20:
+        return str(amount)
+    quantized = amount.quantize(Decimal("0.01"))
+    if quantized == amount:
+        return f"{quantized:.2f}"
+    return f"{amount:f}"
+
+
+def _amount_discrepancy_explanation(answers: dict[str, object]) -> str:
+    """Return reviewer notes that explain a claimed amount above the receipt total."""
+
+    for key in ("manager_disposition", "accounting_disposition"):
+        value = answers.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _receipt_review_warnings(
+    *,
+    expense_amount: Decimal,
+    receipt: Receipt,
+    receipt_extraction: ReceiptExtractionResult | None,
+    amount_discrepancy_explanation: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Collect reviewer warnings and validation errors for an attached receipt."""
+
+    warnings: list[str] = []
+    validation_errors: list[str] = []
+    if receipt_extraction is not None:
+        mismatches = [
+            name
+            for name, extracted, actual in (
+                ("vendor", receipt_extraction.vendor, receipt.vendor),
+                ("total", receipt_extraction.total, receipt.total),
+                ("date", receipt_extraction.date, receipt.date),
+            )
+            if extracted is not None and extracted != actual
+        ]
+        if mismatches:
+            warnings.append(
+                "Manual receipt entry overrides OCR values for "
+                + ", ".join(mismatches)
+                + "."
+            )
+    if (
+        expense_amount.is_finite()
+        and receipt.total.is_finite()
+        and expense_amount != receipt.total
+    ):
+        relation = "exceeds" if expense_amount > receipt.total else "is less than"
+        message = (
+            "Amount mismatch: claimed expense amount "
+            f"({_format_currency_amount(expense_amount)}) {relation} "
+            f"attached receipt total ({_format_currency_amount(receipt.total)}); "
+            "verify the discrepancy before reimbursement."
+        )
+        if (
+            expense_amount > receipt.total
+            and not (amount_discrepancy_explanation or "").strip()
+        ):
+            validation_errors.append(message)
+        else:
+            warnings.append(message)
+    return warnings, validation_errors
 
 
 def _build_report_with_non_reimbursable_policy(
@@ -116,7 +188,9 @@ def build_expense_review_state[StoreT](
 ) -> object:
     """Build expense validation, report, and export state without route coupling."""
 
-    missing_fields = [field_name for field_name in required_fields if not answers.get(field_name)]
+    missing_fields = [
+        field_name for field_name in required_fields if not answers.get(field_name)
+    ]
     validation_errors: list[str] = []
     review_warnings: list[str] = []
     receipt_state = "missing"
@@ -159,25 +233,21 @@ def build_expense_review_state[StoreT](
                         vendor=str(answers["receipt_vendor"]),
                         file_reference=str(receipt_reference),
                         file_size_bytes=int(str(answers["receipt_file_size_bytes"])),
-                        paid_by_third_party=bool(answers.get("receipt_paid_by_third_party")),
+                        paid_by_third_party=bool(
+                            answers.get("receipt_paid_by_third_party")
+                        ),
                     )
                     receipt_state = "attached"
-                    if receipt_extraction is not None:
-                        mismatches = [
-                            name
-                            for name, extracted, actual in (
-                                ("vendor", receipt_extraction.vendor, receipt.vendor),
-                                ("total", receipt_extraction.total, receipt.total),
-                                ("date", receipt_extraction.date, receipt.date),
-                            )
-                            if extracted is not None and extracted != actual
-                        ]
-                        if mismatches:
-                            review_warnings.append(
-                                "Manual receipt entry overrides OCR values for "
-                                + ", ".join(mismatches)
-                                + "."
-                            )
+                    receipt_warnings, receipt_errors = _receipt_review_warnings(
+                        expense_amount=expense_amount,
+                        receipt=receipt,
+                        receipt_extraction=receipt_extraction,
+                        amount_discrepancy_explanation=_amount_discrepancy_explanation(
+                            answers
+                        ),
+                    )
+                    review_warnings.extend(receipt_warnings)
+                    validation_errors.extend(receipt_errors)
             else:
                 review_warnings.append(
                     "Receipt missing: reviewers should hold reimbursement until the traveler uploads support."
