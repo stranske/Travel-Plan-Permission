@@ -67,6 +67,20 @@ def test_resolve_expense_linkage_accepts_manager_review_id() -> None:
     assert resolution.trip_id == "TRIP-410"
 
 
+def test_resolve_expense_linkage_accepts_portal_draft_id() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    _seed_manager_review(store, review_id="rev-link-draft", draft_id=draft.draft_id)
+
+    resolution = resolve_expense_linkage(store, draft.draft_id)
+
+    assert resolution is not None
+    assert resolution.kind == "manager_review"
+    assert resolution.is_approved is True
+    assert resolution.traveler_name == "Alex Rivera"
+    assert resolution.trip_id == "TRIP-410"
+
+
 def test_resolve_expense_linkage_accepts_submission_request_id() -> None:
     store = PlannerProposalStore()
     draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
