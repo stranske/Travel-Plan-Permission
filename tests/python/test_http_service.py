@@ -1730,6 +1730,47 @@ def test_expense_portal_review_surfaces_missing_receipt_warning(
     assert store.expense_drafts_by_id
 
 
+@pytest.mark.parametrize(
+    ("description", "amount"),
+    [
+        ("Hotel bar wine and liquor", "19.00"),
+        ("Personal spa massage", "45.00"),
+    ],
+)
+def test_expense_review_blocks_non_reimbursable_items(
+    expense_auth_header,
+    description: str,
+    amount: str,
+) -> None:
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=expense_auth_header)
+    payload = _expense_form_payload()
+    payload["expense_description"] = description
+    payload["expense_amount"] = amount
+    payload["receipt_total"] = amount
+
+    response = client.post("/portal/expenses/review", data=payload, follow_redirects=False)
+
+    assert response.status_code == 400
+    body = html.unescape(response.text)
+    assert "non_reimbursable" in body.lower()
+    assert "Policy block (non_reimbursable)" in body
+    assert "auto_approved" not in body
+    assert "flagged" in body
+    assert "Download CSV" not in body
+    assert not store.expense_drafts_by_id
+
+    draft = store.save_expense_draft(payload)
+    csv_export = client.get(f"/portal/expenses/{draft.draft_id}/artifacts/expense-csv")
+    excel_export = client.get(f"/portal/expenses/{draft.draft_id}/artifacts/expense-xlsx")
+
+    assert csv_export.status_code == 400
+    assert excel_export.status_code == 400
+    assert "non-reimbursable" in csv_export.json()["detail"].lower()
+    assert excel_export.json()["detail"] == csv_export.json()["detail"]
+
+
 def test_expense_portal_generates_exports_and_policy_warning(
     expense_auth_header,
 ) -> None:
@@ -2751,6 +2792,28 @@ def test_expense_review_state_blocks_artifacts_on_trip_mismatch() -> None:
 
     assert any("is for trip 'TRIP-OTHER'" in error for error in state.validation_errors)
     assert state.expense_report is None
+    assert state.artifacts == {}
+
+
+def test_expense_review_state_blocks_artifacts_when_non_reimbursable() -> None:
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    answers = _expense_form_payload()
+    answers["expense_description"] = "Personal spa massage"
+    answers["expense_amount"] = "45.00"
+    answers["expense_category"] = "meals"
+    answers["receipt_total"] = "45.00"
+
+    state = http_service._expense_review_state(
+        "draft-410",
+        answers,
+        proposal_store=store,
+    )
+
+    assert any("non-reimbursable" in error.lower() for error in state.validation_errors)
+    assert any("Policy block (non_reimbursable)" in warning for warning in state.review_warnings)
+    assert state.expense_report is not None
+    assert state.expense_report.approval_status == ApprovalStatus.FLAGGED
     assert state.artifacts == {}
 
 
