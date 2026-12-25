@@ -7,8 +7,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from travel_plan_permission.expense_linkage import resolve_expense_linkage, validate_expense_linkage
-from travel_plan_permission.http_service import PlannerProposalStore, ReviewRequest, ReviewStatus
-from travel_plan_permission.models import TripPlan
+from travel_plan_permission.http_service import (
+    ExceptionRequest,
+    ExceptionType,
+    PlannerProposalStore,
+    ReviewRequest,
+    ReviewStatus,
+)
+from travel_plan_permission.models import ExceptionStatus, TripPlan
 from travel_plan_permission.policy_api import (
     PlannerCorrelationId,
     PlannerProposalOperationResponse,
@@ -102,6 +108,41 @@ def test_resolve_expense_linkage_accepts_submission_request_id() -> None:
     assert resolution is not None
     assert resolution.kind == "manager_review"
     assert resolution.is_approved is True
+
+
+def test_resolve_expense_linkage_accepts_approved_exception_via_submission_request_id() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    store.create_exception_request(
+        draft.draft_id,
+        ExceptionRequest(
+            type=ExceptionType.ADVANCE_BOOKING,
+            justification="Approved exception unlocks reimbursement when keyed by submission request id.",
+            requestor="alex.rivera",
+            amount="100",
+        ),
+    )
+    raw = store.exception_requests_by_draft_id[draft.draft_id][0]
+    raw.status = ExceptionStatus.APPROVED
+    request_id = "req-exception-linkage-unit"
+    response = PlannerProposalOperationResponse(
+        operation="submit_proposal",
+        submission_status="pending",
+        request_id=request_id,
+        correlation_id=PlannerCorrelationId(value="corr-expense-exception"),
+        transport_pattern="async",
+        result_payload={"trip_id": "TRIP-410"},
+        received_at=datetime.now(UTC),
+    )
+    store.record_portal_submission(draft.draft_id, response)
+
+    resolution = resolve_expense_linkage(store, request_id)
+
+    assert resolution is not None
+    assert resolution.kind == "exception_request"
+    assert resolution.is_approved is True
+    assert resolution.traveler_name == "Alex Rivera"
+    assert resolution.trip_id == "TRIP-410"
 
 
 def test_resolve_expense_linkage_rejects_unknown_ids() -> None:
