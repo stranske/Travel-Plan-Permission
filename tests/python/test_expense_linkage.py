@@ -1,0 +1,109 @@
+"""Unit tests for expense draft linkage against manager reviews and exceptions."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+from travel_plan_permission.expense_linkage import resolve_expense_linkage, validate_expense_linkage
+from travel_plan_permission.http_service import PlannerProposalStore, ReviewRequest, ReviewStatus
+from travel_plan_permission.models import TripPlan
+from travel_plan_permission.policy_api import (
+    PlannerCorrelationId,
+    PlannerProposalOperationResponse,
+    check_trip_plan,
+    get_policy_snapshot,
+)
+
+_FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "planner_integration"
+
+
+def _load_fixture(name: str) -> dict[str, object]:
+    return json.loads((_FIXTURE_ROOT / name).read_text(encoding="utf-8"))
+
+
+def _seed_manager_review(
+    store: PlannerProposalStore,
+    *,
+    review_id: str,
+    draft_id: str,
+    traveler_name: str = "Alex Rivera",
+    trip_id: str = "TRIP-410",
+    status: ReviewStatus = ReviewStatus.APPROVED,
+) -> ReviewRequest:
+    fixture = _load_fixture("proposal_submission.json")
+    trip_plan = TripPlan.model_validate(fixture)
+    trip_plan = trip_plan.model_copy(update={"trip_id": trip_id, "traveler_name": traveler_name})
+    snapshot = get_policy_snapshot(trip_plan)
+    result = check_trip_plan(trip_plan)
+    timestamp = datetime.now(UTC)
+    review = ReviewRequest(
+        review_id=review_id,
+        draft_id=draft_id,
+        trip_plan=trip_plan,
+        policy_snapshot=snapshot,
+        policy_result=result,
+        status=status,
+        submitted_at=timestamp,
+        updated_at=timestamp,
+        history=(),
+    )
+    store.manager_reviews.reviews_by_id[review_id] = review
+    store.manager_reviews.review_ids_by_draft_id[draft_id] = review_id
+    return review
+
+
+def test_resolve_expense_linkage_accepts_manager_review_id() -> None:
+    store = PlannerProposalStore()
+    review = _seed_manager_review(store, review_id="rev-link-1", draft_id="draft-link-1")
+
+    resolution = resolve_expense_linkage(store, review.review_id)
+
+    assert resolution is not None
+    assert resolution.kind == "manager_review"
+    assert resolution.is_approved is True
+    assert resolution.traveler_name == "Alex Rivera"
+    assert resolution.trip_id == "TRIP-410"
+
+
+def test_resolve_expense_linkage_accepts_submission_request_id() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    _seed_manager_review(store, review_id="rev-link-2", draft_id=draft.draft_id)
+    request_id = "req-linkage-unit-test"
+    response = PlannerProposalOperationResponse(
+        operation="submit_proposal",
+        submission_status="pending",
+        request_id=request_id,
+        correlation_id=PlannerCorrelationId(value="corr-expense-link"),
+        transport_pattern="async",
+        result_payload={"trip_id": "TRIP-410"},
+        received_at=datetime.now(UTC),
+    )
+    store.record_portal_submission(draft.draft_id, response)
+
+    resolution = resolve_expense_linkage(store, request_id)
+
+    assert resolution is not None
+    assert resolution.kind == "manager_review"
+    assert resolution.is_approved is True
+
+
+def test_resolve_expense_linkage_rejects_unknown_ids() -> None:
+    store = PlannerProposalStore()
+
+    assert resolve_expense_linkage(store, "REQ-999") is None
+    assert resolve_expense_linkage(store, "REQ-410") is None
+
+
+def test_validate_expense_linkage_marks_unknown_request_id_as_export_blocking() -> None:
+    store = PlannerProposalStore()
+
+    validation = validate_expense_linkage(store, {"approved_request_id": "REQ-999"})
+
+    assert validation.blocks_export is True
+    assert validation.errors == (
+        "Approved request id 'REQ-999' was not found in the manager-review or "
+        "exception-request stores.",
+    )
