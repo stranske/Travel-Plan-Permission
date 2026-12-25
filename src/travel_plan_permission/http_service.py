@@ -34,6 +34,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
 from . import audit, demo_seed
+from . import expense_linkage as _expense_linkage
 from .exception_authority import authorize_exception_tier
 from .exception_decisions import (
     EscalationPersistenceError,
@@ -42,7 +43,6 @@ from .exception_decisions import (
     escalate_all_draft_exceptions,
     escalate_draft_exceptions,
 )
-from .expense_linkage import validate_expense_linkage as _validate_expense_linkage
 from .expense_review import build_expense_review_state
 from .export import ExportService
 from .http_contract_models import (
@@ -151,6 +151,9 @@ from .security import (
     RoleName,
     SecurityModel,
 )
+
+_resolve_expense_linkage = _expense_linkage.resolve_expense_linkage
+_validate_expense_linkage = _expense_linkage.validate_expense_linkage
 
 logger = logging.getLogger(__name__)
 

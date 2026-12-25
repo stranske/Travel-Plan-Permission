@@ -54,6 +54,7 @@ from travel_plan_permission.models import (
 from travel_plan_permission.persistence import SQLitePortalStateStore
 from travel_plan_permission.planner_auth import mint_bootstrap_token
 from travel_plan_permission.policy_api import (
+    PlannerCorrelationId,
     PlannerProposalOperationResponse,
     PlannerProposalSubmissionRequest,
 )
@@ -2164,6 +2165,30 @@ def test_expense_linkage_validation_marks_missing_linkage_as_export_blocking() -
         "Approved request id 'REQ-404' was not found in the manager-review or "
         "exception-request stores.",
     )
+
+
+def test_http_service_resolve_expense_linkage_accepts_submission_request_id() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    _seed_manager_review(store, review_id="rev-http-link", draft_id=draft.draft_id)
+    request_id = "req-http-service-linkage"
+    response = PlannerProposalOperationResponse(
+        operation="submit_proposal",
+        submission_status="pending",
+        request_id=request_id,
+        correlation_id=PlannerCorrelationId(value="corr-http-expense-link"),
+        transport_pattern="async",
+        result_payload={"trip_id": "TRIP-410"},
+        received_at=datetime.now(UTC),
+    )
+    store.record_portal_submission(draft.draft_id, response)
+
+    resolution = http_service._resolve_expense_linkage(store, request_id)
+
+    assert resolution is not None
+    assert resolution.kind == "manager_review"
+    assert resolution.is_approved is True
+    assert http_service._resolve_expense_linkage(store, "REQ-410") is None
 
 
 @pytest.mark.parametrize(
