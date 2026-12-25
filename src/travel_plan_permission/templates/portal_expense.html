@@ -24,7 +24,7 @@
           <section class="section-card">
             <h2>Report linkage</h2>
             <div class="fields">
-              <label><div class="label-row"><span>Approved request ID</span></div><input name="approved_request_id" value="{{ answers.get('approved_request_id', '') }}" /></label>
+              <label><div class="label-row"><span>Approved request ID</span></div><p class="hint">Use the Manager review ID or Request ID (req-...) shown on the review summary.</p><input name="approved_request_id" value="{{ answers.get('approved_request_id', '') }}" /></label>
               <label><div class="label-row"><span>Trip ID</span></div><input name="trip_id" value="{{ answers.get('trip_id', '') }}" /></label>
               <label><div class="label-row"><span>Traveler name</span></div><input name="traveler_name" value="{{ answers.get('traveler_name', '') }}" /></label>
               <label><div class="label-row"><span>Cost center</span><span class="optional">Optional</span></div><input name="cost_center" value="{{ answers.get('cost_center', '') }}" /></label>

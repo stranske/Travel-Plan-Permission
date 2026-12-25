@@ -769,6 +769,22 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         )
 
     @_serialized_store_operation
+    def lookup_portal_draft_by_request_id(self, request_id: str) -> PortalDraft | None:
+        """Return the portal draft whose submission carries ``request_id``."""
+        for draft in self.portal_drafts_by_id.values():
+            if draft.submission_response is not None and draft.submission_response.request_id == request_id:
+                return PortalDraft(
+                    draft_id=draft.draft_id,
+                    receipt_binding=draft.receipt_binding,
+                    owner=draft.owner,
+                    answers=dict(draft.answers),
+                    updated_at=draft.updated_at,
+                    cached_artifacts=dict(draft.cached_artifacts),
+                    submission_response=draft.submission_response.model_copy(deep=True),
+                )
+        return None
+
+    @_serialized_store_operation
     def save_expense_draft(self, answers: dict[str, object]) -> PortalDraft:
         """Persist expense portal answers so review and export can be revisited."""
 
@@ -1466,6 +1482,31 @@ def _resolve_expense_linkage(
             traveler_name=manager_review.trip_plan.traveler_name,
             trip_id=manager_review.trip_plan.trip_id,
         )
+    portal_draft = proposal_store.lookup_portal_draft_by_request_id(approved_request_id)
+    if portal_draft is not None:
+        linked_review = proposal_store.lookup_manager_review_for_draft(portal_draft.draft_id)
+        if linked_review is not None:
+            return _ExpenseLinkageResolution(
+                kind="manager_review",
+                status_value=linked_review.status.value,
+                is_approved=linked_review.status == ReviewStatus.APPROVED,
+                traveler_name=linked_review.trip_plan.traveler_name,
+                trip_id=linked_review.trip_plan.trip_id,
+            )
+        linked_exceptions = proposal_store.exception_requests_by_draft_id.get(portal_draft.draft_id)
+        if linked_exceptions:
+            approved_exc = next((r for r in linked_exceptions if r.status == ExceptionStatus.APPROVED), None)
+            chosen_exc = approved_exc or linked_exceptions[-1]
+            tv = portal_draft.answers.get("traveler_name")
+            ti = portal_draft.answers.get("trip_id")
+            return _ExpenseLinkageResolution(
+                kind="exception_request",
+                status_value=chosen_exc.status.value,
+                is_approved=chosen_exc.status == ExceptionStatus.APPROVED,
+                traveler_name=str(tv) if tv else None,
+                trip_id=str(ti) if ti else None,
+            )
+        return None
     exception_requests = proposal_store.exception_requests_by_draft_id.get(approved_request_id)
     if exception_requests:
         approved = next(

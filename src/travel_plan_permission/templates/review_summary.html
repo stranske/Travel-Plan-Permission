@@ -266,6 +266,11 @@
           <h2>Submission result</h2>
           <p style="margin-top: 10px;">The proposal submission seam accepted the browser draft.</p>
           <pre>{{ review.submission_response.model_dump_json(indent=2) }}</pre>
+          <dl style="margin-top: 14px;">
+            <div><dt>Request ID</dt><dd><code>{{ review.submission_response.request_id }}</code></dd></div>
+            {% if review.manager_review %}<div><dt>Manager review ID</dt><dd><code>{{ review.manager_review.review_id }}</code></dd></div>{% endif %}
+          </dl>
+          <p style="margin-top: 10px;">For expenses, enter the Manager review ID or Request ID above as the Approved request ID.</p>
           {% if review.manager_review %}
             <div class="actions" style="margin-top: 16px;">
               <a class="button primary" href="/portal/manager/reviews/{{ review.manager_review.review_id }}">Open manager review</a>
