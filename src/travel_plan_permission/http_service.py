@@ -41,6 +41,7 @@ from .exception_decisions import (
     decide_portal_exception,
     escalate_all_draft_exceptions,
     escalate_draft_exceptions,
+    validated_portal_exception_decision,
 )
 from .expense_review import build_expense_review_state
 from .export import ExportService
@@ -2241,7 +2242,7 @@ def register_admin_routes(app: FastAPI, proposal_store: PlannerProposalStore) ->
             draft_id,
             exception_index=exception_index,
             auth_context=auth_context,
-            approved=parsed.get("decision", ["reject"])[-1].strip() == "approve",
+            approved=validated_portal_exception_decision(parsed),
             notes=parsed.get("notes", [""])[-1].strip() or None,
         )
         review = proposal_store.lookup_manager_review_for_draft(draft_id)
