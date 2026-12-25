@@ -3017,7 +3017,8 @@ def test_exception_decision_redirect_succeeds_for_approver_without_configure(
     traveler = _role_auth_header("traveler-1", RoleName.TRAVELER)
     cases = [
         ("approver-1", RoleName.APPROVER, "approver", "/portal/review/{draft_id}"),
-        ("finance-1", RoleName.FINANCE_ADMIN, "finance_admin", "/portal/review/{draft_id}"),
+        ("finance-1", RoleName.FINANCE_ADMIN, "approver", "/portal/review/{draft_id}"),
+        ("finance-2", RoleName.FINANCE_ADMIN, "finance_admin", "/portal/review/{draft_id}"),
         ("system-1", RoleName.SYSTEM_ADMIN, "approver", "/portal/admin"),
     ]
     for subject, role, actor_role, expected_path in cases:
