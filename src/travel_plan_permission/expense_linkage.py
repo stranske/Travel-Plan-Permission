@@ -1,0 +1,168 @@
+"""Resolve and validate expense drafts against manager reviews and exception requests."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Protocol
+
+from .http_contract_models import PortalDraft
+from .models import ExceptionRequest, ExceptionStatus
+from .review_workflow import ReviewRequest, ReviewStatus
+
+
+@dataclass(frozen=True)
+class ExpenseLinkageResolution:
+    """Resolved linkage metadata for an expense draft's `approved_request_id`."""
+
+    kind: str
+    status_value: str
+    is_approved: bool
+    traveler_name: str | None
+    trip_id: str | None
+
+
+@dataclass(frozen=True)
+class ExpenseLinkageValidation:
+    """Validation result that also declares whether exports must be suppressed."""
+
+    errors: tuple[str, ...] = ()
+    blocks_export: bool = False
+
+
+class ExpenseLinkageStore(Protocol):
+    exception_requests_by_draft_id: dict[str, list[ExceptionRequest]]
+
+    def lookup_manager_review(self, review_id: str) -> ReviewRequest | None: ...
+
+    def lookup_portal_draft(self, draft_id: str) -> PortalDraft | None: ...
+
+    def lookup_portal_draft_by_submission_request_id(self, request_id: str) -> PortalDraft | None: ...
+
+    def lookup_manager_review_for_draft(self, draft_id: str) -> ReviewRequest | None: ...
+
+    def lookup_expense_draft(self, draft_id: str) -> PortalDraft | None: ...
+
+
+def _manager_review_linkage_resolution(
+    manager_review: ReviewRequest,
+) -> ExpenseLinkageResolution:
+    return ExpenseLinkageResolution(
+        kind="manager_review",
+        status_value=manager_review.status.value,
+        is_approved=manager_review.status == ReviewStatus.APPROVED,
+        traveler_name=manager_review.trip_plan.traveler_name,
+        trip_id=manager_review.trip_plan.trip_id,
+    )
+
+
+def _exception_linkage_resolution(
+    proposal_store: ExpenseLinkageStore,
+    linked_draft_id: str,
+    portal_draft: PortalDraft | None,
+) -> ExpenseLinkageResolution | None:
+    exception_requests = proposal_store.exception_requests_by_draft_id.get(linked_draft_id)
+    if not exception_requests:
+        return None
+    approved = next(
+        (request for request in exception_requests if request.status == ExceptionStatus.APPROVED),
+        None,
+    )
+    chosen = approved or exception_requests[-1]
+    traveler_name: str | None = None
+    trip_id: str | None = None
+    if portal_draft is None:
+        portal_draft = proposal_store.lookup_portal_draft(linked_draft_id)
+    if portal_draft is None:
+        portal_draft = proposal_store.lookup_expense_draft(linked_draft_id)
+    if portal_draft is not None:
+        traveler_value = portal_draft.answers.get("traveler_name")
+        trip_value = portal_draft.answers.get("trip_id")
+        traveler_name = str(traveler_value) if traveler_value else None
+        trip_id = str(trip_value) if trip_value else None
+    return ExpenseLinkageResolution(
+        kind="exception_request",
+        status_value=chosen.status.value,
+        is_approved=chosen.status == ExceptionStatus.APPROVED,
+        traveler_name=traveler_name,
+        trip_id=trip_id,
+    )
+
+
+def resolve_expense_linkage(
+    proposal_store: ExpenseLinkageStore | None,
+    approved_request_id: str,
+) -> ExpenseLinkageResolution | None:
+    if proposal_store is None:
+        return None
+    manager_review = proposal_store.lookup_manager_review(approved_request_id)
+    if manager_review is not None:
+        return _manager_review_linkage_resolution(manager_review)
+
+    portal_draft = proposal_store.lookup_portal_draft(approved_request_id)
+    if portal_draft is None:
+        portal_draft = proposal_store.lookup_portal_draft_by_submission_request_id(
+            approved_request_id
+        )
+
+    linked_draft_id = portal_draft.draft_id if portal_draft is not None else approved_request_id
+
+    if portal_draft is not None:
+        draft_manager_review = proposal_store.lookup_manager_review_for_draft(portal_draft.draft_id)
+        if draft_manager_review is not None:
+            return _manager_review_linkage_resolution(draft_manager_review)
+
+    return _exception_linkage_resolution(proposal_store, linked_draft_id, portal_draft)
+
+
+def validate_expense_linkage(
+    proposal_store: ExpenseLinkageStore | None,
+    answers: dict[str, object],
+) -> ExpenseLinkageValidation:
+    raw = answers.get("approved_request_id")
+    if not isinstance(raw, str) or not raw.strip():
+        return ExpenseLinkageValidation()
+    if proposal_store is None:
+        return ExpenseLinkageValidation()
+    approved_request_id = raw.strip()
+    resolution = resolve_expense_linkage(proposal_store, approved_request_id)
+    if resolution is None:
+        missing_linkage_errors = (
+            f"Approved request id '{approved_request_id}' was not found in the "
+            "manager-review or exception-request stores.",
+        )
+        return ExpenseLinkageValidation(errors=missing_linkage_errors, blocks_export=True)
+    errors: list[str] = []
+    if not resolution.is_approved:
+        errors.append(
+            f"Approved request id '{approved_request_id}' was found in the "
+            f"{resolution.kind} store but its status is '{resolution.status_value}', "
+            "not approved."
+        )
+    traveler_value = answers.get("traveler_name")
+    if (
+        resolution.traveler_name is not None
+        and isinstance(traveler_value, str)
+        and traveler_value
+        and resolution.traveler_name != traveler_value
+    ):
+        errors.append(
+            f"Approved request id '{approved_request_id}' is for traveler "
+            f"'{resolution.traveler_name}', but the expense draft lists traveler "
+            f"'{traveler_value}'."
+        )
+    trip_value = answers.get("trip_id")
+    if (
+        resolution.trip_id is not None
+        and isinstance(trip_value, str)
+        and trip_value
+        and resolution.trip_id != trip_value
+    ):
+        errors.append(
+            f"Approved request id '{approved_request_id}' is for trip "
+            f"'{resolution.trip_id}', but the expense draft lists trip "
+            f"'{trip_value}'."
+        )
+    return ExpenseLinkageValidation(
+        errors=tuple(errors),
+        blocks_export=bool(errors),
+    )
