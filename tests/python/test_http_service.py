@@ -2436,6 +2436,8 @@ def test_portal_generates_review_artifacts_and_submission(monkeypatch) -> None:
     assert "dev-token" not in response.text
     assert "planner-static-client" in response.text
     assert "via google" in response.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in response.text
 
     itinerary = client.get(
         f"/portal/review/{draft_id}/artifacts/itinerary",
