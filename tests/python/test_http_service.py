@@ -2072,6 +2072,50 @@ def test_expense_portal_resolves_linkage_via_exception_request_store(
     assert "Download CSV" in response.text
 
 
+def test_expense_portal_resolves_exception_linkage_via_submission_request_id(
+    expense_auth_header,
+) -> None:
+    store = PlannerProposalStore()
+    portal_draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    store.create_exception_request(
+        portal_draft.draft_id,
+        http_service.ExceptionRequest(
+            type=http_service.ExceptionType.ADVANCE_BOOKING,
+            justification=(
+                "Approved exception must resolve when the expense form uses the "
+                "submission seam request id instead of the portal draft id."
+            ),
+            requestor="alex.rivera",
+            amount="100",
+        ),
+    )
+    raw = store.exception_requests_by_draft_id[portal_draft.draft_id][0]
+    raw.status = ExceptionStatus.APPROVED
+    request_id = "req-exception-http-portal"
+    response = PlannerProposalOperationResponse(
+        operation="submit_proposal",
+        submission_status="pending",
+        request_id=request_id,
+        correlation_id=PlannerCorrelationId(value="corr-expense-exception-http"),
+        transport_pattern="async",
+        result_payload={"trip_id": "TRIP-410"},
+        received_at=datetime.now(UTC),
+    )
+    store.record_portal_submission(portal_draft.draft_id, response)
+    payload = _expense_form_payload()
+    payload["approved_request_id"] = request_id
+    client = TestClient(create_app(store), headers=expense_auth_header)
+
+    review = client.post(
+        "/portal/expenses/review",
+        data=payload,
+        follow_redirects=True,
+    )
+
+    assert review.status_code == 200
+    assert "Download CSV" in review.text
+
+
 @pytest.mark.parametrize(
     "exception_status",
     [
