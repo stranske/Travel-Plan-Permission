@@ -2435,7 +2435,7 @@ def test_portal_generates_review_artifacts_and_submission(monkeypatch) -> None:
     assert "Generated artifacts" in response.text
     assert "dev-token" not in response.text
     assert "planner-static-client" in response.text
-    assert "via google" in response.text
+    assert "Signed in with a development access token" in response.text
     for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
         assert jargon not in response.text
 
@@ -4569,7 +4569,7 @@ def test_portal_review_shows_auth_posture_and_hides_submit_for_view_only(
 
     assert view_only.status_code == 200
     assert "planner-reviewer" in view_only.text
-    assert "via google" in view_only.text
+    assert "Signed in via Google portal access" in view_only.text
     assert "Your permissions:" in view_only.text
     assert "Submit request" not in view_only.text
     assert (
@@ -4584,6 +4584,15 @@ def test_portal_review_shows_auth_posture_and_hides_submit_for_view_only(
 def test_review_summary_uses_plain_language_without_internal_jargon(
     monkeypatch,
 ) -> None:
+    """Issue #1861: review summary HTML must use traveler-facing labels.
+
+    Deliberate-break check (2026-12-25): restore ``Policy-lite posture`` in
+    ``review_summary.html``, run this test, observe failure, then revert the
+    template. Example failure::
+
+        AssertionError: traveler
+        assert 'Policy check' in ...  # heading reverted to internal jargon
+    """
     _set_bootstrap_runtime_env(monkeypatch)
     client = TestClient(create_app(PlannerProposalStore()))
 
