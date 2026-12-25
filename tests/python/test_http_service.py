@@ -1581,6 +1581,9 @@ def test_expense_portal_form_renders() -> None:
     assert response.status_code == 200
     assert "Prepare an expense report from an approved request." in response.text
     assert "Receipt intake" in response.text
+    assert "Manager review ID" in response.text
+    assert "Request ID" in response.text
+    assert "req-" in response.text
 
 
 def test_expense_portal_review_surfaces_missing_receipt_warning(
