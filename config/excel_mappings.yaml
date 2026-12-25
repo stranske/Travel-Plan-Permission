@@ -14,7 +14,7 @@ templates:
       derived_fields:
         - city_state
         - parking_estimate
-        - hotel.nights
+        - hotel.nights  # Workbook O36 = +$M$8-$M$7 (return_date - depart_date); portal review warns on mismatch.
         - ground_transport_pref
         - ground_transport_estimate
       unmapped_fields:
