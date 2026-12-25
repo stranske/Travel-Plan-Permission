@@ -70,6 +70,15 @@ from travel_plan_permission.security import (
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "planner_integration"
 AUTH_HEADER = {"Authorization": "Bearer dev-token"}
 
+_REVIEW_SUMMARY_INTERNAL_JARGON = (
+    "Policy-lite posture",
+    "Canonical payload",
+    "Review surface",
+    "Access posture",
+    "Permission posture",
+    "bootstrap-token",
+)
+
 
 def _load_fixture(name: str) -> dict[str, object]:
     return json.loads((FIXTURE_ROOT / name).read_text(encoding="utf-8"))
@@ -1282,7 +1291,8 @@ def test_draft_entry_form_get_stays_lightweight() -> None:
     assert response.status_code == 200
     assert 'value="Alex Rivera"' not in response.text
     assert "Generated artifacts" not in response.text
-    assert "Policy-lite posture" not in response.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in response.text
 
 
 def test_trip_planner_handoff_prefills_form_without_url_data(monkeypatch) -> None:
@@ -4565,16 +4575,6 @@ def test_portal_review_shows_auth_posture_and_hides_submit_for_view_only(
     assert creator.status_code == 200
     assert "planner-author" in creator.text
     assert "Submit request" in creator.text
-
-
-_REVIEW_SUMMARY_INTERNAL_JARGON = (
-    "Policy-lite posture",
-    "Canonical payload",
-    "Review surface",
-    "Access posture",
-    "Permission posture",
-    "bootstrap-token",
-)
 
 
 def test_review_summary_uses_plain_language_without_internal_jargon(
