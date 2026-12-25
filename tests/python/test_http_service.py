@@ -6853,16 +6853,23 @@ def test_hotel_nights_vs_trip_span_surfaces_notice(monkeypatch) -> None:
     depart_date = date.today() + timedelta(days=21)
     return_date = depart_date + timedelta(days=3)
 
-    def _draft_payload(nights: str) -> dict[str, str]:
+    def _draft_payload(
+        nights: str,
+        *,
+        nightly_rate: str | None = "189.00",
+    ) -> dict[str, str]:
         payload = _portal_form_payload()
         payload.update(
             {
                 "depart_date": depart_date.isoformat(),
                 "return_date": return_date.isoformat(),
-                "hotel.nightly_rate": "189.00",
                 "hotel.nights": nights,
             }
         )
+        if nightly_rate is None:
+            payload.pop("hotel.nightly_rate", None)
+        else:
+            payload["hotel.nightly_rate"] = nightly_rate
         return payload
 
     form_response = client.get("/portal/draft/new", headers=AUTH_HEADER)
@@ -6913,6 +6920,35 @@ def test_hotel_nights_vs_trip_span_surfaces_notice(monkeypatch) -> None:
             assert sheet["K36"].value == 189.0
         finally:
             workbook.close()
+
+    # Mismatch case without a nightly rate: exercises the rate-omitted notice branch.
+    no_rate_draft_id, _location = _create_portal_draft(
+        client,
+        payload=_draft_payload("2", nightly_rate=None),
+    )
+    no_rate_review = _get_portal_review(client, no_rate_draft_id)
+    assert no_rate_review.status_code == 200
+    assert 'data-notice="lodging-nights-mismatch"' in no_rate_review.text
+    assert "Workbook lodging-nights mismatch" in no_rate_review.text
+    no_rate_draft = store.lookup_portal_draft(no_rate_draft_id)
+    assert no_rate_draft is not None
+    no_rate_state = http_service.portal_review_state_for_persisted_draft(
+        no_rate_draft,
+        store,
+        required_fields=http_service._PORTAL_REQUIRED_FIELDS,
+        canonical_payload_builder=http_service._canonical_payload_from_answers,
+        generate_artifacts=False,
+    )
+    assert no_rate_state.canonical_plan is not None
+    assert no_rate_state.canonical_plan.hotel is not None
+    assert no_rate_state.canonical_plan.hotel.nightly_rate is None
+    assert no_rate_state.lodging_nights_notice is not None
+    assert "2 nights" in no_rate_state.lodging_nights_notice
+    assert "3 nights" in no_rate_state.lodging_nights_notice
+    assert "return_date - depart_date" in no_rate_state.lodging_nights_notice
+    assert "If a nightly rate is added" in no_rate_state.lodging_nights_notice
+    assert "$" not in no_rate_state.lodging_nights_notice
+    assert no_rate_state.lodging_nights_notice in no_rate_review.text
 
     # Matching case: 3 nights == 3-night span emits no mismatch notice.
     matching_draft_id, _location = _create_portal_draft(client, payload=_draft_payload("3"))
