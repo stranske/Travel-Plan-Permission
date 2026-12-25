@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock
@@ -28,6 +29,7 @@ import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 
 from travel_plan_permission import (
     audit,
@@ -54,6 +56,7 @@ from travel_plan_permission.models import (
 from travel_plan_permission.persistence import SQLitePortalStateStore
 from travel_plan_permission.planner_auth import mint_bootstrap_token
 from travel_plan_permission.policy_api import (
+    PlannerCorrelationId,
     PlannerProposalOperationResponse,
     PlannerProposalSubmissionRequest,
 )
@@ -1605,6 +1608,9 @@ def test_expense_portal_form_renders() -> None:
     assert response.status_code == 200
     assert "Prepare an expense report from an approved request." in response.text
     assert "Receipt intake" in response.text
+    assert "Manager review ID" in response.text
+    assert "Request ID" in response.text
+    assert "req-" in response.text
 
 
 def test_expense_portal_review_surfaces_missing_receipt_warning(
@@ -1904,6 +1910,83 @@ def test_expense_portal_blocks_export_when_approved_request_id_unknown(
     assert not store.expense_drafts_by_id
 
 
+def test_expense_linkage_accepts_submission_request_id_and_displays_review_id(
+    monkeypatch,
+    expense_auth_header,
+) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    traveler_header = _bootstrap_auth_header(
+        subject="traveler",
+        permissions=(Permission.CREATE,),
+    )
+    portal_client = TestClient(create_app(store))
+    expense_client = TestClient(create_app(store), headers=expense_auth_header)
+
+    draft_id, _location = _create_portal_draft(portal_client, headers=traveler_header)
+    submit = portal_client.post(
+        f"/portal/review/{draft_id}/submit",
+        headers=traveler_header,
+        follow_redirects=True,
+    )
+    assert submit.status_code == 200
+
+    manager_review = store.lookup_manager_review_for_draft(draft_id)
+    assert manager_review is not None
+
+    manager_header = _bootstrap_auth_header(
+        subject="manager-reviewer",
+        permissions=(Permission.VIEW, Permission.APPROVE),
+    )
+    decision = portal_client.post(
+        f"/portal/manager/reviews/{manager_review.review_id}/decision",
+        headers=manager_header,
+        data={
+            "actor_id": "manager-17",
+            "action": "approve",
+            "rationale": "Approved for reimbursement linkage test.",
+        },
+        follow_redirects=True,
+    )
+    assert decision.status_code == 200
+
+    approved_review = store.lookup_manager_review(manager_review.review_id)
+    assert approved_review is not None
+    assert approved_review.status == http_service.ReviewStatus.APPROVED
+
+    portal_draft = store.lookup_portal_draft(draft_id)
+    assert portal_draft is not None and portal_draft.submission_response is not None
+    request_id = portal_draft.submission_response.request_id
+    assert request_id.startswith("req-")
+
+    assert "Manager review ID" in submit.text
+    assert f"<dd>{manager_review.review_id}</dd>" in submit.text
+    assert f"<dd>{request_id}</dd>" in submit.text
+
+    def expense_payload(approved_request_id: str) -> dict[str, str]:
+        payload = _expense_form_payload()
+        payload["approved_request_id"] = approved_request_id
+        payload["trip_id"] = approved_review.trip_plan.trip_id
+        payload["traveler_name"] = approved_review.trip_plan.traveler_name
+        return payload
+
+    for linkage_id in (request_id, manager_review.review_id):
+        response = expense_client.post(
+            "/portal/expenses/review",
+            data=expense_payload(linkage_id),
+            follow_redirects=True,
+        )
+        assert response.status_code == 200
+        assert "Download CSV" in response.text
+
+    unknown = expense_client.post("/portal/expenses/review", data=expense_payload("REQ-999"))
+    assert unknown.status_code == 400
+    assert (
+        "Approved request id 'REQ-999' was not found in the manager-review or "
+        "exception-request stores." in html.unescape(unknown.text)
+    )
+
+
 @pytest.mark.parametrize(
     "status_value",
     [
@@ -2000,7 +2083,7 @@ def test_expense_portal_resolves_linkage_via_exception_request_store(
         ),
     )
     raw = store.exception_requests_by_draft_id[portal_draft.draft_id][0]
-    raw.status = http_service.ExceptionStatus.APPROVED
+    raw.status = ExceptionStatus.APPROVED
     payload = _expense_form_payload()
     payload["approved_request_id"] = portal_draft.draft_id
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -2015,17 +2098,61 @@ def test_expense_portal_resolves_linkage_via_exception_request_store(
     assert "Download CSV" in response.text
 
 
+def test_expense_portal_resolves_exception_linkage_via_submission_request_id(
+    expense_auth_header,
+) -> None:
+    store = PlannerProposalStore()
+    portal_draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    store.create_exception_request(
+        portal_draft.draft_id,
+        http_service.ExceptionRequest(
+            type=http_service.ExceptionType.ADVANCE_BOOKING,
+            justification=(
+                "Approved exception must resolve when the expense form uses the "
+                "submission seam request id instead of the portal draft id."
+            ),
+            requestor="alex.rivera",
+            amount="100",
+        ),
+    )
+    raw = store.exception_requests_by_draft_id[portal_draft.draft_id][0]
+    raw.status = ExceptionStatus.APPROVED
+    request_id = "req-exception-http-portal"
+    response = PlannerProposalOperationResponse(
+        operation="submit_proposal",
+        submission_status="pending",
+        request_id=request_id,
+        correlation_id=PlannerCorrelationId(value="corr-expense-exception-http"),
+        transport_pattern="async",
+        result_payload={"trip_id": "TRIP-410"},
+        received_at=datetime.now(UTC),
+    )
+    store.record_portal_submission(portal_draft.draft_id, response)
+    payload = _expense_form_payload()
+    payload["approved_request_id"] = request_id
+    client = TestClient(create_app(store), headers=expense_auth_header)
+
+    review = client.post(
+        "/portal/expenses/review",
+        data=payload,
+        follow_redirects=True,
+    )
+
+    assert review.status_code == 200
+    assert "Download CSV" in review.text
+
+
 @pytest.mark.parametrize(
     "exception_status",
     [
-        http_service.ExceptionStatus.PENDING,
-        http_service.ExceptionStatus.REJECTED,
-        http_service.ExceptionStatus.WITHDRAWN,
+        ExceptionStatus.PENDING,
+        ExceptionStatus.REJECTED,
+        ExceptionStatus.WITHDRAWN,
     ],
 )
 def test_expense_portal_blocks_export_when_exception_request_unapproved(
     expense_auth_header,
-    exception_status: http_service.ExceptionStatus,
+    exception_status: ExceptionStatus,
 ) -> None:
     store = PlannerProposalStore()
     portal_draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
@@ -2063,7 +2190,7 @@ def _seed_exception_request(
     *,
     traveler_name: str = "Alex Rivera",
     trip_id: str = "TRIP-410",
-    status: http_service.ExceptionStatus = http_service.ExceptionStatus.APPROVED,
+    status: ExceptionStatus = ExceptionStatus.APPROVED,
     justification: str = "Reimbursement cycle requires the prior advance-booking exception.",
 ) -> str:
     portal_draft = store.save_portal_draft({"traveler_name": traveler_name, "trip_id": trip_id})
@@ -2083,7 +2210,7 @@ def _seed_exception_request(
 
 def test_expense_linkage_validation_marks_unapproved_exception_as_export_blocking() -> None:
     store = PlannerProposalStore()
-    draft_id = _seed_exception_request(store, status=http_service.ExceptionStatus.REJECTED)
+    draft_id = _seed_exception_request(store, status=ExceptionStatus.REJECTED)
     answers = _expense_form_payload()
     answers["approved_request_id"] = draft_id
 
@@ -2110,16 +2237,40 @@ def test_expense_linkage_validation_marks_missing_linkage_as_export_blocking() -
     )
 
 
+def test_http_service_resolve_expense_linkage_accepts_submission_request_id() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    _seed_manager_review(store, review_id="rev-http-link", draft_id=draft.draft_id)
+    request_id = "req-http-service-linkage"
+    response = PlannerProposalOperationResponse(
+        operation="submit_proposal",
+        submission_status="pending",
+        request_id=request_id,
+        correlation_id=PlannerCorrelationId(value="corr-http-expense-link"),
+        transport_pattern="async",
+        result_payload={"trip_id": "TRIP-410"},
+        received_at=datetime.now(UTC),
+    )
+    store.record_portal_submission(draft.draft_id, response)
+
+    resolution = http_service._resolve_expense_linkage(store, request_id)
+
+    assert resolution is not None
+    assert resolution.kind == "manager_review"
+    assert resolution.is_approved is True
+    assert http_service._resolve_expense_linkage(store, "REQ-410") is None
+
+
 @pytest.mark.parametrize(
     "exception_status",
     [
-        http_service.ExceptionStatus.PENDING,
-        http_service.ExceptionStatus.REJECTED,
-        http_service.ExceptionStatus.WITHDRAWN,
+        ExceptionStatus.PENDING,
+        ExceptionStatus.REJECTED,
+        ExceptionStatus.WITHDRAWN,
     ],
 )
 def test_expense_linkage_validation_marks_unapproved_exception_statuses_as_export_blocking(
-    exception_status: http_service.ExceptionStatus,
+    exception_status: ExceptionStatus,
 ) -> None:
     store = PlannerProposalStore()
     draft_id = _seed_exception_request(store, status=exception_status)
@@ -2214,7 +2365,7 @@ def test_expense_review_state_blocks_artifacts_when_manager_review_unapproved() 
 
 def test_expense_review_state_blocks_artifacts_when_exception_request_rejected() -> None:
     store = PlannerProposalStore()
-    draft_id = _seed_exception_request(store, status=http_service.ExceptionStatus.REJECTED)
+    draft_id = _seed_exception_request(store, status=ExceptionStatus.REJECTED)
     answers = _expense_form_payload()
     answers["approved_request_id"] = draft_id
 
@@ -2235,13 +2386,13 @@ def test_expense_review_state_blocks_artifacts_when_exception_request_rejected()
 @pytest.mark.parametrize(
     "exception_status",
     [
-        http_service.ExceptionStatus.PENDING,
-        http_service.ExceptionStatus.REJECTED,
-        http_service.ExceptionStatus.WITHDRAWN,
+        ExceptionStatus.PENDING,
+        ExceptionStatus.REJECTED,
+        ExceptionStatus.WITHDRAWN,
     ],
 )
 def test_expense_review_state_blocks_artifacts_when_exception_request_unapproved(
-    exception_status: http_service.ExceptionStatus,
+    exception_status: ExceptionStatus,
 ) -> None:
     store = PlannerProposalStore()
     draft_id = _seed_exception_request(store, status=exception_status)
@@ -2923,16 +3074,27 @@ def _decide_exception(
     decision: str = "approve",
     actor_role: str = "approver",
     form_actor: str | None = None,
+    omit_decision: bool = False,
+    form_body: str | None = None,
 ):
-    payload: dict[str, str] = {"decision": decision, "notes": "Tier authority check."}
+    url = f"/portal/admin/exceptions/{draft_id}/{index}/decision?actor_role={actor_role}"
+    if form_body is not None:
+        encoded_headers = {
+            **headers,
+            "content-type": "application/x-www-form-urlencoded",
+        }
+        return client.post(
+            url,
+            headers=encoded_headers,
+            content=form_body,
+            follow_redirects=False,
+        )
+    payload: dict[str, str] = {"notes": "Tier authority check."}
+    if not omit_decision:
+        payload["decision"] = decision
     if form_actor is not None:
         payload["actor_id"] = form_actor
-    return client.post(
-        f"/portal/admin/exceptions/{draft_id}/{index}/decision?actor_role={actor_role}",
-        headers=headers,
-        data=payload,
-        follow_redirects=False,
-    )
+    return client.post(url, headers=headers, data=payload, follow_redirects=False)
 
 
 def _set_tier_entitlements(monkeypatch, mapping: dict[str, str]) -> None:
@@ -3020,6 +3182,100 @@ def test_approved_advance_booking_exception_unblocks_submit_and_downloads(
         assert itinerary.json()["detail"]["blocking_codes"] == ["ADV-001"]
 
 
+def _role_auth_header(subject: str, role: RoleName) -> dict[str, str]:
+    return _bootstrap_auth_header(
+        subject=subject,
+        permissions=tuple(sorted(DEFAULT_ROLES[role].permissions, key=lambda p: p.value)),
+    )
+
+
+def test_exception_decision_redirect_succeeds_for_approver_without_configure(
+    monkeypatch,
+) -> None:
+    """A pre-submission decision must land on a page the decider is allowed to open."""
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+    traveler = _role_auth_header("traveler-1", RoleName.TRAVELER)
+    cases = [
+        ("approver-1", RoleName.APPROVER, "approver", "/portal/review/{draft_id}"),
+        ("finance-1", RoleName.FINANCE_ADMIN, "approver", "/portal/review/{draft_id}"),
+        ("finance-2", RoleName.FINANCE_ADMIN, "finance_admin", "/portal/review/{draft_id}"),
+        ("system-1", RoleName.SYSTEM_ADMIN, "approver", "/portal/admin"),
+    ]
+    for subject, role, actor_role, expected_path in cases:
+        draft_id, _location = _create_portal_draft(
+            client,
+            payload=_short_notice_portal_payload("Denver, CO", 3),
+            headers=traveler,
+        )
+        _seed_tiered_exception(
+            client, draft_id, traveler, exception_type="advance_booking", amount="450"
+        )
+        assert store.lookup_manager_review_for_draft(draft_id) is None
+
+        decision = client.post(
+            f"/portal/admin/exceptions/{draft_id}/0/decision?actor_role={actor_role}",
+            headers=_role_auth_header(subject, role),
+            data={"decision": "approve", "notes": "Approved"},
+            follow_redirects=True,
+        )
+
+        assert [hop.status_code for hop in decision.history] == [303], role
+        assert decision.status_code == 200, (role, decision.text)
+        assert decision.url.path == expected_path.format(draft_id=draft_id), role
+        assert store.list_exception_requests(draft_id)[0].status == ExceptionStatus.APPROVED
+
+
+def test_manager_decision_redirects_stay_open_to_approver_without_configure(
+    monkeypatch,
+) -> None:
+    """After submission, every approver decision redirect resolves to a 200 page."""
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+    traveler = _role_auth_header("traveler-1", RoleName.TRAVELER)
+    approver = _role_auth_header("approver-1", RoleName.APPROVER)
+    draft_id, _location = _create_portal_draft(
+        client,
+        payload=_short_notice_portal_payload("Denver, CO", 3),
+        headers=traveler,
+    )
+    _seed_tiered_exception(
+        client, draft_id, traveler, exception_type="advance_booking", amount="450"
+    )
+    _seed_tiered_exception(
+        client, draft_id, traveler, exception_type="advance_booking", amount="300"
+    )
+    assert _decide_exception(client, draft_id, 0, approver).status_code == 303
+    submit = client.post(f"/portal/review/{draft_id}/submit", headers=traveler)
+    assert submit.status_code == 200, submit.text
+    review = store.lookup_manager_review_for_draft(draft_id)
+    assert review is not None
+    review_path = f"/portal/manager/reviews/{review.review_id}"
+
+    exception_decision = client.post(
+        f"/portal/admin/exceptions/{draft_id}/1/decision?actor_role=approver",
+        headers=approver,
+        data={"decision": "reject", "notes": "Second request not needed."},
+        follow_redirects=True,
+    )
+    assert exception_decision.status_code == 200, exception_decision.text
+    assert exception_decision.url.path == review_path
+
+    review_decision = client.post(
+        f"{review_path}/decision?actor_role=approver",
+        headers=approver,
+        data={"action": "approve", "rationale": "Within policy."},
+        follow_redirects=True,
+    )
+    assert [hop.status_code for hop in review_decision.history] == [303]
+    assert review_decision.status_code == 200, review_decision.text
+    assert review_decision.url.path == review_path
+
+
 def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
     """Routed exception levels must be backed by authenticated tier entitlement."""
 
@@ -3068,11 +3324,16 @@ def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
     # No entitlements configured at all: the deployment default fails closed.
     monkeypatch.delenv(EXCEPTION_TIER_ENTITLEMENT_ENV_VAR, raising=False)
     for blocked_index in (1, 2):
-        assert _decide_exception(client, draft_id, blocked_index, generic).status_code == 403
+        assert (
+            _decide_exception(
+                client, draft_id, blocked_index, generic, decision="approve"
+            ).status_code
+            == 403
+        )
         assert_untouched(blocked_index)
 
     # Generic approve still finalizes the baseline manager tier.
-    assert _decide_exception(client, draft_id, 0, generic).status_code == 303
+    assert _decide_exception(client, draft_id, 0, generic, decision="approve").status_code == 303
     approved_manager = store.list_exception_requests(draft_id)[0]
     assert approved_manager.status is ExceptionStatus.APPROVED
     assert approved_manager.approval is not None
@@ -3086,6 +3347,7 @@ def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
         draft_id,
         2,
         generic,
+        decision="approve",
         actor_role="finance_admin",
         form_actor="board-chair",
     )
@@ -3097,7 +3359,7 @@ def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
         subject="director-1",
         permissions=(Permission.VIEW, Permission.APPROVE),
     )
-    assert _decide_exception(client, draft_id, 2, director).status_code == 403
+    assert _decide_exception(client, draft_id, 2, director, decision="approve").status_code == 403
     assert_untouched(2)
 
     # Rejecting is a decision at the routed tier too, so it is gated identically.
@@ -3109,7 +3371,7 @@ def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
         subject="board-chair",
         permissions=(Permission.VIEW, Permission.APPROVE),
     )
-    assert _decide_exception(client, draft_id, 2, board).status_code == 303
+    assert _decide_exception(client, draft_id, 2, board, decision="approve").status_code == 303
     approved_board = store.list_exception_requests(draft_id)[2]
     assert approved_board.status is ExceptionStatus.APPROVED
     assert approved_board.approval is not None
@@ -3117,16 +3379,16 @@ def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
     assert approved_board.approval.level is ExceptionApprovalLevel.BOARD
 
     # ... and the director-entitled subject can finalize the director request.
-    assert _decide_exception(client, draft_id, 1, director).status_code == 303
+    assert _decide_exception(client, draft_id, 1, director, decision="approve").status_code == 303
     assert store.list_exception_requests(draft_id)[1].status is ExceptionStatus.APPROVED
 
     # 48-hour escalation raises the tier of an otherwise manager-level request.
     raw = store.exception_requests_by_draft_id[draft_id][3]
     assert raw.escalate_if_overdue(reference_time=raw.requested_at + timedelta(hours=49))
     assert raw.approval_level is ExceptionApprovalLevel.DIRECTOR
-    assert _decide_exception(client, draft_id, 3, generic).status_code == 403
+    assert _decide_exception(client, draft_id, 3, generic, decision="approve").status_code == 403
     assert store.list_exception_requests(draft_id)[3].approval is None
-    assert _decide_exception(client, draft_id, 3, director).status_code == 303
+    assert _decide_exception(client, draft_id, 3, director, decision="approve").status_code == 303
     escalated = store.list_exception_requests(draft_id)[3]
     assert escalated.status is ExceptionStatus.APPROVED
     assert escalated.approval is not None
@@ -3174,7 +3436,7 @@ def test_exception_approval_records_enforced_tier_after_restart(
     approver = _bootstrap_auth_header(
         subject="entitled-approver", permissions=(Permission.VIEW, Permission.APPROVE)
     )
-    assert _decide_exception(client, draft_id, 0, approver).status_code == 303
+    assert _decide_exception(client, draft_id, 0, approver, decision="approve").status_code == 303
     restored = PlannerProposalStore(state_path=state_path)
     approved = restored.list_exception_requests(draft_id)[0]
     assert approved.status is ExceptionStatus.APPROVED
@@ -3203,7 +3465,7 @@ def test_exception_decision_rejects_malformed_tier_entitlements(
         subject="director", permissions=(Permission.VIEW, Permission.APPROVE)
     )
     monkeypatch.setenv(EXCEPTION_TIER_ENTITLEMENT_ENV_VAR, bad_value)
-    assert _decide_exception(client, draft_id, 0, approver).status_code == 503
+    assert _decide_exception(client, draft_id, 0, approver, decision="approve").status_code == 503
     stored = store.list_exception_requests(draft_id)[0]
     assert stored.status is ExceptionStatus.PENDING
     assert stored.approval is None
@@ -3226,7 +3488,7 @@ def test_exception_denial_audit_survives_restart(
     approver = _bootstrap_auth_header(
         subject="generic", permissions=(Permission.VIEW, Permission.APPROVE)
     )
-    assert _decide_exception(client, draft_id, 0, approver).status_code == 403
+    assert _decide_exception(client, draft_id, 0, approver, decision="approve").status_code == 403
     restored = PlannerProposalStore(state_path=state_path)
     denials = [event for event in restored.list_audit_events() if event.outcome == "denied"]
     assert len(denials) == 1
@@ -3712,6 +3974,120 @@ def test_exception_decision_updates_review_detail_and_audit_log(monkeypatch) -> 
     assert decision.status_code == 200
     assert "approved by approver-7" in decision.text
     assert "exception · approved by approver-7" in decision.text
+
+
+_INVALID_PORTAL_EXCEPTION_DECISION_CASES = [
+    pytest.param("missing", {"omit_decision": True}, id="missing"),
+    pytest.param("blank", {"decision": ""}, id="blank"),
+    pytest.param("whitespace", {"decision": " "}, id="whitespace"),
+    pytest.param("typo", {"decision": "aprove"}, id="typo"),
+    pytest.param(
+        "conflicting",
+        {
+            "form_body": "decision=approve&decision=reject&notes=Tier+authority+check.",
+        },
+        id="conflicting",
+    ),
+]
+
+
+def _assert_exception_pending_after_invalid_decision(
+    store: PlannerProposalStore,
+    state_path: Path,
+    draft_id: str,
+    audit_baseline: list,
+) -> None:
+    def _exception_audit_events(events):
+        return [event for event in events if event.event_type is AuditEventType.EXCEPTION]
+
+    def _exception_outcome_events(events):
+        return [
+            event
+            for event in events
+            if event.event_type is AuditEventType.EXCEPTION
+            and event.outcome in {"approved", "rejected"}
+        ]
+
+    stored = store.lookup_exception_request(draft_id, exception_index=0)
+    assert stored is not None
+    assert stored.status is ExceptionStatus.PENDING
+    assert store.list_audit_events() == audit_baseline
+    assert _exception_audit_events(store.list_audit_events()) == _exception_audit_events(
+        audit_baseline
+    )
+    assert _exception_outcome_events(store.list_audit_events()) == _exception_outcome_events(
+        audit_baseline
+    )
+    reopened = PlannerProposalStore(state_path=state_path)
+    try:
+        persisted = reopened.lookup_exception_request(draft_id, exception_index=0)
+        assert persisted is not None
+        assert persisted.status is ExceptionStatus.PENDING
+        assert reopened.list_audit_events() == audit_baseline
+        assert _exception_audit_events(reopened.list_audit_events()) == _exception_audit_events(
+            audit_baseline
+        )
+        assert _exception_outcome_events(reopened.list_audit_events()) == _exception_outcome_events(
+            audit_baseline
+        )
+    finally:
+        reopened.close()
+
+
+def _seed_invalid_exception_decision_fixture(
+    monkeypatch, tmp_path: Path
+) -> tuple[PlannerProposalStore, TestClient, str, dict[str, str], list]:
+    _set_bootstrap_runtime_env(monkeypatch)
+    state_path = tmp_path / "invalid-decision.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store), raise_server_exceptions=False)
+    draft_id, _location = _create_portal_draft(client)
+    creator = _bootstrap_auth_header(subject="traveler", permissions=(Permission.CREATE,))
+    _seed_tiered_exception(
+        client, draft_id, creator, exception_type="advance_booking", amount="250"
+    )
+    approver = _bootstrap_auth_header(
+        subject="entitled-approver", permissions=(Permission.APPROVE,)
+    )
+    return store, client, draft_id, approver, store.list_audit_events()
+
+
+@pytest.mark.parametrize("case_id,kwargs", _INVALID_PORTAL_EXCEPTION_DECISION_CASES)
+def test_exception_decision_rejects_invalid_input(
+    monkeypatch, tmp_path: Path, case_id: str, kwargs: dict[str, object]
+) -> None:
+    store, client, draft_id, approver, audit_baseline = _seed_invalid_exception_decision_fixture(
+        monkeypatch, tmp_path
+    )
+    response = _decide_exception(client, draft_id, 0, approver, **kwargs)
+    assert response.status_code == 422, f"{case_id}: {response.text}"
+    _assert_exception_pending_after_invalid_decision(
+        store, tmp_path / "invalid-decision.sqlite3", draft_id, audit_baseline
+    )
+
+
+def test_exception_decision_explicit_approve_after_invalid_inputs(
+    monkeypatch, tmp_path: Path
+) -> None:
+    store, client, draft_id, approver, audit_baseline = _seed_invalid_exception_decision_fixture(
+        monkeypatch, tmp_path
+    )
+    state_path = tmp_path / "invalid-decision.sqlite3"
+    for case in _INVALID_PORTAL_EXCEPTION_DECISION_CASES:
+        case_id, kwargs = case.values
+        response = _decide_exception(client, draft_id, 0, approver, **kwargs)
+        assert response.status_code == 422, f"{case_id}: {response.text}"
+        _assert_exception_pending_after_invalid_decision(
+            store, state_path, draft_id, audit_baseline
+        )
+
+    approved = _decide_exception(client, draft_id, 0, approver, decision="approve")
+    assert approved.status_code == 303
+    final = store.lookup_exception_request(draft_id, exception_index=0)
+    assert final is not None
+    assert final.status is ExceptionStatus.APPROVED
+    assert final.approval is not None
+    assert final.approval.approver_id == "entitled-approver"
 
 
 @pytest.mark.parametrize("first_decision", ["approve", "reject"])
@@ -7026,3 +7402,174 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
     assert ".github/workflows/*" not in implementation_notes_window
     assert ".github/workflows/ci.yml" in implementation_notes_window
     assert "orchestration" in implementation_notes_window
+
+
+def test_hotel_nights_vs_trip_span_surfaces_notice(monkeypatch) -> None:
+    _set_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+
+    depart_date = date.today() + timedelta(days=21)
+    return_date = depart_date + timedelta(days=3)
+
+    def _draft_payload(
+        nights: str | None,
+        *,
+        nightly_rate: str | None = "189.00",
+    ) -> dict[str, str]:
+        payload = _portal_form_payload()
+        payload.update(
+            {
+                "depart_date": depart_date.isoformat(),
+                "return_date": return_date.isoformat(),
+            }
+        )
+        if nights is None:
+            payload.pop("hotel.nights", None)
+        else:
+            payload["hotel.nights"] = nights
+        if nightly_rate is None:
+            payload.pop("hotel.nightly_rate", None)
+        else:
+            payload["hotel.nightly_rate"] = nightly_rate
+        return payload
+
+    def _review_state_for(draft_id: str) -> http_service.PortalReviewState:
+        draft = store.lookup_portal_draft(draft_id)
+        assert draft is not None
+        return http_service.portal_review_state_for_persisted_draft(
+            draft,
+            store,
+            required_fields=http_service._PORTAL_REQUIRED_FIELDS,
+            canonical_payload_builder=http_service._canonical_payload_from_answers,
+            generate_artifacts=False,
+        )
+
+    form_response = client.get("/portal/draft/new", headers=AUTH_HEADER)
+    assert form_response.status_code == 200
+    assert 'name="hotel.nights"' in form_response.text
+    assert "workbook uses trip date span" in form_response.text
+
+    # Mismatch cases: 2 nights < 3-night span, and 5 nights > 3-night span.
+    for entered_nights, expected_entered_total in (("2", "$378.00"), ("5", "$945.00")):
+        draft_id, _location = _create_portal_draft(client, payload=_draft_payload(entered_nights))
+        review_response = _get_portal_review(client, draft_id)
+        assert review_response.status_code == 200
+        assert 'data-notice="lodging-nights-mismatch"' in review_response.text
+        assert "Workbook lodging-nights mismatch" in review_response.text
+        assert "3 nights" in review_response.text
+        assert f"{entered_nights} nights" in review_response.text
+        assert "$567.00" in review_response.text
+        assert expected_entered_total in review_response.text
+        assert "BUD-001" in review_response.text
+
+        review_state = _review_state_for(draft_id)
+        assert review_state.trip_plan is not None
+        expected_lodging = Decimal("189.00") * Decimal(entered_nights)
+        assert (
+            review_state.trip_plan.expense_breakdown[http_service.ExpenseCategory.LODGING]
+            == expected_lodging
+        )
+        assert "BUD-001" not in review_state.policy_blocking_codes
+
+        itinerary = client.get(
+            f"/portal/review/{draft_id}/artifacts/itinerary",
+            headers=AUTH_HEADER,
+        )
+        assert itinerary.status_code == 200
+        workbook = load_workbook(io.BytesIO(itinerary.content), data_only=False)
+        try:
+            sheet = workbook["Itinerary Form"]
+            assert sheet["O36"].value == "=+$M$8-$M$7"
+            assert sheet["O39"].value == "=K36*O36"
+            assert sheet["K36"].value == 189.0
+        finally:
+            workbook.close()
+
+    # Singular night formatting: 1 night != 3-night span uses singular "1 night".
+    singular_draft_id, _location = _create_portal_draft(client, payload=_draft_payload("1"))
+    singular_review = _get_portal_review(client, singular_draft_id)
+    assert singular_review.status_code == 200
+    singular_state = _review_state_for(singular_draft_id)
+    assert singular_state.lodging_nights_notice is not None
+    assert "1 night (" in singular_state.lodging_nights_notice
+    assert "1 nights" not in singular_state.lodging_nights_notice
+    assert "$189.00" in singular_state.lodging_nights_notice
+    assert "$567.00" in singular_state.lodging_nights_notice
+    assert singular_state.lodging_nights_notice in singular_review.text
+
+    # BUD-001 alignment across the $2,500 lodging category cap:
+    # entered nights > cap triggers BUD-001 even when the 3-night workbook total is under cap,
+    # and entered nights <= cap passes BUD-001 while warning that the workbook exceeds cap.
+    over_cap_draft_id, _location = _create_portal_draft(
+        client,
+        payload=_draft_payload("4", nightly_rate="700.00"),
+    )
+    over_cap_review = _get_portal_review(client, over_cap_draft_id)
+    assert over_cap_review.status_code == 200
+    over_cap_state = _review_state_for(over_cap_draft_id)
+    assert over_cap_state.trip_plan is not None
+    assert over_cap_state.trip_plan.expense_breakdown[
+        http_service.ExpenseCategory.LODGING
+    ] == Decimal("2800.00")
+    assert "BUD-001" in over_cap_state.policy_blocking_codes
+    assert over_cap_state.lodging_nights_notice is not None
+    assert "$2,100.00" in over_cap_state.lodging_nights_notice
+    assert "$2,800.00" in over_cap_state.lodging_nights_notice
+    assert over_cap_state.lodging_nights_notice in over_cap_review.text
+
+    under_cap_draft_id, _location = _create_portal_draft(
+        client,
+        payload=_draft_payload("2", nightly_rate="1000.00"),
+    )
+    under_cap_review = _get_portal_review(client, under_cap_draft_id)
+    assert under_cap_review.status_code == 200
+    under_cap_state = _review_state_for(under_cap_draft_id)
+    assert under_cap_state.trip_plan is not None
+    assert under_cap_state.trip_plan.expense_breakdown[
+        http_service.ExpenseCategory.LODGING
+    ] == Decimal("2000.00")
+    assert "BUD-001" not in under_cap_state.policy_blocking_codes
+    assert under_cap_state.lodging_nights_notice is not None
+    assert "$3,000.00" in under_cap_state.lodging_nights_notice
+    assert "$2,000.00" in under_cap_state.lodging_nights_notice
+    assert under_cap_state.lodging_nights_notice in under_cap_review.text
+
+    # Mismatch case without a nightly rate: exercises the rate-omitted notice branch.
+    no_rate_draft_id, _location = _create_portal_draft(
+        client,
+        payload=_draft_payload("2", nightly_rate=None),
+    )
+    no_rate_review = _get_portal_review(client, no_rate_draft_id)
+    assert no_rate_review.status_code == 200
+    assert 'data-notice="lodging-nights-mismatch"' in no_rate_review.text
+    assert "Workbook lodging-nights mismatch" in no_rate_review.text
+    no_rate_state = _review_state_for(no_rate_draft_id)
+    assert no_rate_state.canonical_plan is not None
+    assert no_rate_state.canonical_plan.hotel is not None
+    assert no_rate_state.canonical_plan.hotel.nightly_rate is None
+    assert no_rate_state.lodging_nights_notice is not None
+    assert "2 nights" in no_rate_state.lodging_nights_notice
+    assert "3 nights" in no_rate_state.lodging_nights_notice
+    assert "return_date - depart_date" in no_rate_state.lodging_nights_notice
+    assert "If a nightly rate is added" in no_rate_state.lodging_nights_notice
+    assert "$" not in no_rate_state.lodging_nights_notice
+    assert no_rate_state.lodging_nights_notice in no_rate_review.text
+
+    # Omitted hotel.nights emits no mismatch notice.
+    omitted_nights_draft_id, _location = _create_portal_draft(
+        client,
+        payload=_draft_payload(None),
+    )
+    omitted_nights_review = _get_portal_review(client, omitted_nights_draft_id)
+    assert omitted_nights_review.status_code == 200
+    assert 'data-notice="lodging-nights-mismatch"' not in omitted_nights_review.text
+    assert _review_state_for(omitted_nights_draft_id).lodging_nights_notice is None
+
+    # Matching case: 3 nights == 3-night span emits no mismatch notice.
+    matching_draft_id, _location = _create_portal_draft(client, payload=_draft_payload("3"))
+    matching_review = _get_portal_review(client, matching_draft_id)
+    assert matching_review.status_code == 200
+    assert 'data-notice="lodging-nights-mismatch"' not in matching_review.text
+    assert "mismatch" not in matching_review.text.lower()
+    assert _review_state_for(matching_draft_id).lodging_nights_notice is None

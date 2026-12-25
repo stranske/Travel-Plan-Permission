@@ -73,6 +73,25 @@ properties, so the guarantee is enforced rather than merely documented.
 Advisory rules are always listed in the table but never change the verdict. `missing_data` counts as
 blocking on purpose: an unanswerable blocking rule is not a pass.
 
+### Parity with hosted portal drafts
+
+Canonical `"type": "trip"` files (for example `tests/fixtures/sample_trip_plan_minimal.json`) usually
+describe itinerary and cost estimates. They often omit policy-lite evidence the hosted portal collects
+through draft review, such as `cabin_class`, `flight_duration_hours`, and `fare_evidence_attached`, and
+they omit pre-trip `expenses` because no expense lines exist yet.
+
+For the offline report to match a **COMPLIANT** portal verdict on the same trip:
+
+| Input | Portal draft path | Standalone JSON / internal `TripPlan` |
+| --- | --- | --- |
+| Pre-trip expense lines | Treated as an empty list when omitted (`portal_review` copies `expenses: []` before evaluation) | Omitted `expenses` or `expenses: []` — both normalize to an empty list in `_context_from_plan` |
+| `cabin_class`, `flight_duration_hours`, `fare_evidence_attached` | Supplied from policy Q&A (`_apply_policy_answers`) when the draft is complete | Must appear explicitly in the JSON; canonical trip fixtures alone may still `BLOCK` on `cabin_class` / `fare_evidence` |
+| Non-reimbursable keywords | Honored when expense lines are present on the draft | Honored when `expenses` contains descriptions; keyword hits still `BLOCK` |
+
+The regression gate `test_render_policy_report_matches_portal_for_pre_trip_plan` uses a compliant
+internal TripPlan payload (with flight evidence fields set) to assert omitted and empty `expenses`
+stay `COMPLIANT` while a `liquor` line still `BLOCK`s.
+
 ## Verification
 
 ```bash
