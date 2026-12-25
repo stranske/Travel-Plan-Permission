@@ -6,6 +6,8 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 from travel_plan_permission.expense_linkage import resolve_expense_linkage, validate_expense_linkage
 from travel_plan_permission.http_service import (
     ExceptionRequest,
@@ -152,13 +154,16 @@ def test_resolve_expense_linkage_rejects_unknown_ids() -> None:
     assert resolve_expense_linkage(store, "REQ-410") is None
 
 
-def test_validate_expense_linkage_marks_unknown_request_id_as_export_blocking() -> None:
+@pytest.mark.parametrize("unknown_id", ["REQ-410", "REQ-999"])
+def test_validate_expense_linkage_marks_unknown_request_id_as_export_blocking(
+    unknown_id: str,
+) -> None:
     store = PlannerProposalStore()
 
-    validation = validate_expense_linkage(store, {"approved_request_id": "REQ-999"})
+    validation = validate_expense_linkage(store, {"approved_request_id": unknown_id})
 
     assert validation.blocks_export is True
     assert validation.errors == (
-        "Approved request id 'REQ-999' was not found in the manager-review or "
+        f"Approved request id '{unknown_id}' was not found in the manager-review or "
         "exception-request stores.",
     )
