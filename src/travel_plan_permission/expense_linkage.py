@@ -111,7 +111,7 @@ def resolve_expense_linkage(
     exception_resolution = _exception_linkage_resolution(
         proposal_store, linked_draft_id, portal_draft
     )
-    if exception_resolution is not None:
+    if exception_resolution is not None and exception_resolution.is_approved:
         return exception_resolution
 
     if portal_draft is not None:

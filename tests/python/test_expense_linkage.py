@@ -147,6 +147,48 @@ def test_resolve_expense_linkage_accepts_approved_exception_via_submission_reque
     assert resolution.trip_id == "TRIP-410"
 
 
+def test_resolve_expense_linkage_uses_approved_manager_over_pending_exception() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    review = _seed_manager_review(
+        store,
+        review_id="rev-approved-coexist",
+        draft_id=draft.draft_id,
+        status=ReviewStatus.APPROVED,
+    )
+    store.create_exception_request(
+        draft.draft_id,
+        ExceptionRequest(
+            type=ExceptionType.ADVANCE_BOOKING,
+            justification="Pending exception must not block approved manager review.",
+            requestor="alex.rivera",
+            amount="100",
+        ),
+    )
+    request_id = "req-pending-exception-coexist"
+    response = PlannerProposalOperationResponse(
+        operation="submit_proposal",
+        submission_status="pending",
+        request_id=request_id,
+        correlation_id=PlannerCorrelationId(value="corr-pending-exception"),
+        transport_pattern="async",
+        result_payload={"trip_id": "TRIP-410"},
+        received_at=datetime.now(UTC),
+    )
+    store.record_portal_submission(draft.draft_id, response)
+
+    expected = resolve_expense_linkage(store, review.review_id)
+    assert expected is not None
+    assert expected.kind == "manager_review"
+    assert expected.is_approved is True
+
+    by_draft = resolve_expense_linkage(store, draft.draft_id)
+    assert by_draft == expected
+
+    by_request = resolve_expense_linkage(store, request_id)
+    assert by_request == expected
+
+
 def test_resolve_expense_linkage_prefers_approved_exception_over_pending_manager_review() -> None:
     store = PlannerProposalStore()
     draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
