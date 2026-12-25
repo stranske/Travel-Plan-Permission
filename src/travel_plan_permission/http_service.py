@@ -325,6 +325,7 @@ _EXPENSE_FIELDS: tuple[str, ...] = (
     "cost_center",
     "expense_description",
     "expense_category",
+    "expense_currency",
     "expense_amount",
     "expense_date",
     "expense_vendor",
@@ -357,6 +358,7 @@ _EXPENSE_STATUS_OPTIONS: tuple[str, ...] = (
     "export_ready",
     "reimbursed",
 )
+_EXPENSE_CURRENCY_OPTIONS: tuple[str, ...] = ("USD", "CAD", "EUR", "GBP")
 
 
 def _route_identifier(request: Request) -> str:
@@ -1381,6 +1383,8 @@ def _expense_answers_from_encoded_body(body: bytes) -> dict[str, object]:
         normalized = _normalize_portal_value(field_name, values[-1])
         if normalized is None:
             continue
+        if field_name == "expense_currency" and isinstance(normalized, str):
+            normalized = normalized.strip().upper()
         answers[field_name] = normalized
     return answers
 
@@ -1534,11 +1538,17 @@ def _expense_template_context(
     review: ExpensePortalReviewState | None = None,
 ) -> dict[str, object]:
     answers = review.answers if review is not None else {}
+    currency_options = _EXPENSE_CURRENCY_OPTIONS
+    submitted_currency = answers.get("expense_currency")
+    if isinstance(submitted_currency, str) and submitted_currency not in currency_options:
+        # Keep a submitted-but-unlisted code selectable so a 400 re-render never resets it to USD.
+        currency_options = (*currency_options, submitted_currency)
     return {
         "request": request,
         "answers": answers,
         "review": review,
         "expense_categories": tuple(category.value for category in ExpenseCategory),
+        "expense_currency_options": currency_options,
         "reimbursement_status_options": _EXPENSE_STATUS_OPTIONS,
     }
 
