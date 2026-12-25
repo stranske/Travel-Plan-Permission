@@ -13,6 +13,9 @@ from travel_plan_permission.exception_decisions import validated_portal_exceptio
         ({"decision": ["reject"]}, False),
         ({"decision": [" approve "]}, True),
         ({"decision": [" reject "]}, False),
+        ({"decision": ["approve", "approve"]}, True),
+        ({"decision": ["approve", " approve "]}, True),
+        ({"decision": ["reject", " reject "]}, False),
     ],
 )
 def test_validated_portal_exception_decision_accepts_single_value(

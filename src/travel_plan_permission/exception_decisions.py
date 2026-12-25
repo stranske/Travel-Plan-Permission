@@ -111,25 +111,25 @@ def validated_portal_exception_decision(parsed: dict[str, list[str]]) -> bool:
     raw_values = parsed.get("decision")
     if not raw_values:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Exception decision must be approve or reject.",
         )
     stripped = [value.strip() for value in raw_values]
     if any(not value for value in stripped):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Exception decision must be approve or reject.",
         )
     unique = set(stripped)
     if len(unique) != 1:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Exception decision must include a single approve or reject value.",
         )
     decision = unique.pop()
     if decision not in {"approve", "reject"}:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Exception decision must be approve or reject.",
         )
     return decision == "approve"
