@@ -2813,7 +2813,7 @@ def test_portal_review_allows_optional_fields_to_remain_blank(monkeypatch) -> No
     assert 'data-template="review-summary"' in response.text
     assert "Missing required inputs" not in response.text
     # Without a lowest roundtrip fare, policy comparison may block artifact generation.
-    assert "Policy-lite posture" in response.text
+    assert "Policy check" in response.text
     assert "Generated artifacts" not in response.text
 
 
