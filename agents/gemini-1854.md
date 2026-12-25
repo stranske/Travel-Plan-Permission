@@ -77,3 +77,22 @@ ruff check tests/python/test_expense_review.py tests/python/test_http_service.py
 **Deliberate-break (round 4):** Disabled `expense_amount != receipt.total` guard in `_receipt_review_warnings`; named test failed (`callout warn` missing). Restored; PASS.
 
 Issue-derived tasks and acceptance criteria: implementation complete. Unchecked “Additional PR tasks” in the keepalive prompt duplicate the same two items; check them on PR #1864 description (outside `auto-status-summary`) — `gh` unavailable here (empty `GITHUB_TOKEN`).
+
+## Task reconciliation (keepalive 2026-12-25, round 5)
+
+Re-verified `_receipt_review_warnings` expense-vs-receipt comparison and `portal_expense.html` warn callouts (primary tasks). Added unit coverage that non-finite claimed amounts skip the mismatch branch.
+
+**Tests (round 5):**
+
+```bash
+pytest tests/python/test_expense_review.py \
+  tests/python/test_http_service.py::test_expense_review_flags_amount_vs_receipt_total_mismatch \
+  tests/python/test_http_service.py::test_expense_review_validation_error_when_expense_exceeds_receipt_without_explanation \
+  -m "not slow" -v
+black --check --line-length 100 tests/python/test_expense_review.py
+ruff check tests/python/test_expense_review.py
+```
+
+**Deliberate-break (round 5):** Disabled `expense_amount != receipt.total` in `_receipt_review_warnings`; named test failed on missing warn callout. Restored; PASS.
+
+Duplicate “Additional PR tasks” (same two items as primary tasks): implementation verified; mark `[x]` on PR #1864 body outside `auto-status-summary` when API access is available (6/6 keepalive progress).

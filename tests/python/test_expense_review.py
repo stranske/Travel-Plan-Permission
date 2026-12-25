@@ -93,6 +93,17 @@ def test_receipt_review_warnings_flags_expense_under_receipt_total() -> None:
     ]
 
 
+def test_receipt_review_warnings_skips_amount_mismatch_when_claimed_amount_not_finite() -> None:
+    warnings, errors = _receipt_review_warnings(
+        expense_amount=Decimal("NaN"),
+        receipt=_receipt(total="47.70"),
+        receipt_extraction=None,
+    )
+
+    assert warnings == []
+    assert errors == []
+
+
 def test_receipt_review_warnings_silent_when_amounts_match() -> None:
     warnings, errors = _receipt_review_warnings(
         expense_amount=Decimal("80.00"),
