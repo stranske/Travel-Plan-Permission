@@ -1616,6 +1616,24 @@ def test_expense_portal_form_renders() -> None:
     assert "req-" in response.text
 
 
+def test_expense_portal_400_rerender_preserves_submitted_currency(
+    expense_auth_header,
+) -> None:
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=expense_auth_header)
+
+    for submitted, expected in (("eur", "EUR"), ("jpy", "JPY")):
+        payload = {**_expense_form_payload(), "expense_currency": submitted}
+        del payload["traveler_name"]
+
+        response = client.post("/portal/expenses/review", data=payload)
+
+        assert response.status_code == 400
+        assert re.search(rf'<option value="{expected}"\s+selected', response.text)
+        assert not re.search(r'<option value="USD"\s+selected', response.text)
+
+
 def test_expense_portal_review_surfaces_missing_receipt_warning(
     expense_auth_header,
 ) -> None:
