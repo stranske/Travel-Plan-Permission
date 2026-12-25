@@ -1,10 +1,10 @@
-# Exception handling for policy-lite advisories
+# Exception handling for policy rules
 
-Exception handling provides a structured way to document and route requests that need to bypass advisory policy-lite rules. Travelers can attach exception requests directly to a trip plan; each request records the requested type, justification, and supporting documentation, and then flows through approval with clear escalation.
+Exception handling provides a structured way to document and route requests that need to bypass a policy rule. Travelers can attach exception requests directly to a trip plan; each request records the requested type, justification, and supporting documentation, and then flows through approval with clear escalation.
 
 ## Exception types
 
-Exception types mirror the policy-lite advisory rules to keep taxonomy aligned with enforcement:
+Exception types mirror the policy-lite rules to keep taxonomy aligned with enforcement:
 
 - `advance_booking`
 - `driving_vs_flying`
@@ -12,7 +12,23 @@ Exception types mirror the policy-lite advisory rules to keep taxonomy aligned w
 - `local_overnight`
 - `meal_per_diem`
 
-When the policy configuration adds or removes advisory rules, update the enum to stay in sync.
+When the policy configuration adds or removes rules, update the enum to stay in sync.
+
+## Exceptions that release blocking rules
+
+Most exception types cover advisory policy-lite rules. `advance_booking` is different: the advance-booking
+gate moved to `validation.yaml` as the blocking rule `ADV-001`, which on its own stops portal submission
+(HTTP 409) and artifact downloads (HTTP 403).
+
+An **approved** `advance_booking` exception attached to the trip releases `ADV-001`. `check_trip_plan` and
+`get_policy_snapshot` keep the violation visible but report it as non-blocking, with the message noting the
+waiver. The portal attaches the draft's stored exception requests before it evaluates policy, so approval
+unblocks submission and downloads straight away.
+
+- A pending, escalated, rejected or withdrawn exception does not waive anything. `ADV-001` stays blocking.
+- The waiver covers only the advance-booking rule type. It does not release `BUD-001` or `fare_comparison`,
+  or any other blocking rule that has no matching approved exception type.
+- Manager approval of the trip review is separate from exception approval and never waives a blocking rule.
 
 ## Request requirements
 

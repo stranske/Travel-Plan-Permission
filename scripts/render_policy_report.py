@@ -32,51 +32,100 @@ from travel_plan_permission.policy import (  # noqa: E402
     Severity,
 )
 from travel_plan_permission.policy_api import _context_from_plan  # noqa: E402
+from travel_plan_permission.validation import (  # noqa: E402
+    PolicyValidator,
+    ValidationResult,
+)
 
 VERDICT_COMPLIANT = "COMPLIANT"
 VERDICT_BLOCKED = "BLOCKED"
 
 
-def evaluate_plan(payload: dict[str, object]) -> tuple[object, list[PolicyResult]]:
-    """Evaluate a canonical or internal TripPlan payload against policy rules."""
+def evaluate_plan(
+    payload: dict[str, object]
+) -> tuple[object, list[PolicyResult], list[ValidationResult]]:
+    """Evaluate a canonical or internal TripPlan payload against policy and validation rules."""
 
     plan = load_trip_plan_input(payload).plan
     engine = PolicyEngine.from_file()
-    return plan, engine.validate(_context_from_plan(plan))
+    policy_results = engine.validate(_context_from_plan(plan))
+    validator = PolicyValidator.from_runtime_config()
+    validation_results = validator.validate_plan(plan)
+    return plan, policy_results, validation_results
 
 
-def verdict_for(results: Sequence[PolicyResult]) -> str:
-    """BLOCKED when any blocking rule failed or lacked the data to decide."""
+def verdict_for(
+    policy_results: Sequence[PolicyResult], validation_results: Sequence[ValidationResult]
+) -> str:
+    """BLOCKED when any blocking rule failed or lacked the data to decide, or when there is a blocking validation violation."""
 
-    blocking = [
+    # Check policy results for blocking failures
+    policy_blocking = [
         result
-        for result in results
+        for result in policy_results
         if result.severity == Severity.BLOCKING
         and result.outcome in {RuleOutcome.FAILED, RuleOutcome.MISSING_DATA}
     ]
-    return VERDICT_BLOCKED if blocking else VERDICT_COMPLIANT
+    # Check validation results for blocking violations
+    validation_blocking = [
+        result for result in validation_results if result.is_blocking
+    ]
+    return VERDICT_BLOCKED if policy_blocking or validation_blocking else VERDICT_COMPLIANT
 
 
-def _row(result: PolicyResult) -> str:
-    """Render one escaped policy-result table row."""
+def _row(result: PolicyResult | ValidationResult) -> str:
+    """Render one escaped policy-result or validation-result table row."""
 
-    return (
-        "<tr>"
-        f'<td class="rule">{html.escape(result.rule_id)}</td>'
-        f'<td class="outcome outcome-{html.escape(result.outcome)}">'
-        f"{html.escape(result.outcome)}</td>"
-        f'<td class="severity">{html.escape(result.severity)}</td>'
-        f'<td class="message">{html.escape(result.message)}</td>'
-        "</tr>"
-    )
+    if isinstance(result, ValidationResult):
+        # Convert ValidationSeverity to a string that matches our CSS classes
+        severity_str = result.severity.value
+        # For validation results, outcome is derived from is_blocking
+        # Use lowercase for CSS class names, and display severity for non-blocking
+        if result.is_blocking:
+            outcome = "FAILED"
+            outcome_class = "failed"
+        else:
+            # Non-blocking: display the severity level, not "PASSED"
+            outcome = outcome_class = severity_str
+        return (
+            "<tr>"
+            f'<td class="rule">{html.escape(result.code)}</td>'
+            f'<td class="outcome outcome-{html.escape(outcome_class)}">'
+            f"{html.escape(outcome)}</td>"
+            f'<td class="severity">{html.escape(severity_str)}</td>'
+            f'<td class="message">{html.escape(result.message)}</td>'
+            "</tr>"
+        )
+    else:
+        # PolicyResult
+        return (
+            "<tr>"
+            f'<td class="rule">{html.escape(result.rule_id)}</td>'
+            f'<td class="outcome outcome-{html.escape(result.outcome)}">'
+            f"{html.escape(result.outcome)}</td>"
+            f'<td class="severity">{html.escape(result.severity)}</td>'
+            f'<td class="message">{html.escape(result.message)}</td>'
+            "</tr>"
+        )
 
 
-def render_html(plan: object, results: Sequence[PolicyResult], *, source: Path) -> str:
+def render_html(
+    plan: object,
+    policy_results: Sequence[PolicyResult],
+    validation_results: Sequence[ValidationResult],
+    *,
+    source: Path,
+) -> str:
     """Build a single self-contained HTML document with no external references."""
 
-    verdict = verdict_for(results)
+    verdict = verdict_for(policy_results, validation_results)
     generated = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-    rows = "\n".join(_row(result) for result in results)
+    # Combine all results for rendering, with policy results first
+    all_results: list[PolicyResult | ValidationResult] = [
+        *policy_results,
+        *validation_results,
+    ]
+    rows = "\n".join(_row(result) for result in all_results)
     traveler = html.escape(str(getattr(plan, "traveler_name", "") or "unknown"))
     destination = html.escape(str(getattr(plan, "destination", "") or "unknown"))
     trip_id = html.escape(str(getattr(plan, "trip_id", "") or "unknown"))
@@ -100,6 +149,7 @@ th, td {{ border: 1px solid #d4d4d4; padding: 0.45rem 0.6rem;
 th {{ background: #f4f4f5; }}
 .outcome-failed, .outcome-missing_data {{ font-weight: 700; color: #7f1d1d; }}
 .outcome-passed {{ color: #14532d; }}
+.outcome-warning {{ color: #92400e; }}
 .meta {{ color: #52525b; font-size: 0.88rem; }}
 </style>
 </head>
@@ -131,10 +181,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     payload = json.loads(args.plan.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         parser.error("TripPlan JSON must be an object")
-    plan, results = evaluate_plan(payload)
+    plan, policy_results, validation_results = evaluate_plan(payload)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(render_html(plan, results, source=args.plan), encoding="utf-8")
-    print(f"{verdict_for(results)} — wrote {args.output}")
+    args.output.write_text(
+        render_html(plan, policy_results, validation_results, source=args.plan), encoding="utf-8"
+    )
+    print(f"{verdict_for(policy_results, validation_results)} — wrote {args.output}")
     return 0
 
 
