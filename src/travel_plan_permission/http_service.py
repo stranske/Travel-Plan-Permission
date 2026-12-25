@@ -60,7 +60,6 @@ from .http_contract_models import (
 )
 from .models import (
     ExceptionRequest,
-    ExceptionStatus,
     ExceptionType,
     ExpenseCategory,
     ExpenseReport,
