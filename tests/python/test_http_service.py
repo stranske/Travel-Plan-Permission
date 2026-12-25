@@ -73,6 +73,25 @@ from travel_plan_permission.security import (
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "planner_integration"
 AUTH_HEADER = {"Authorization": "Bearer dev-token"}
 
+_REVIEW_SUMMARY_INTERNAL_JARGON = (
+    "Policy-lite posture",
+    "Canonical payload",
+    "Review surface",
+    "Access posture",
+    "Permission posture",
+    "Authenticated caller",
+    "Next intake questions",
+    "policy seams",
+    "policy posture",
+    "review posture",
+    "reviewer-facing posture",
+    "Ready for submit",
+    "submission seam",
+    "execution contract",
+    "bootstrap-token",
+    "static-token",
+)
+
 
 def _load_fixture(name: str) -> dict[str, object]:
     return json.loads((FIXTURE_ROOT / name).read_text(encoding="utf-8"))
@@ -1285,7 +1304,9 @@ def test_draft_entry_form_get_stays_lightweight() -> None:
     assert response.status_code == 200
     assert 'value="Alex Rivera"' not in response.text
     assert "Generated artifacts" not in response.text
-    assert "Policy-lite posture" not in response.text
+    assert "Policy check" not in response.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in response.text
 
 
 def test_trip_planner_handoff_prefills_form_without_url_data(monkeypatch) -> None:
@@ -1335,7 +1356,10 @@ def test_trip_planner_handoff_can_review_and_download_but_not_submit(
     assert review.status_code == 200
     assert 'data-template="review-summary"' in review.text
     assert "trip-planner-handoff" in review.text
+    assert "Signed in via Trip Planner handoff" in review.text
     assert "Generated artifacts" in review.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in review.text
     assert "Submit request" not in review.text
     assert "Screenshot or fare evidence must be attached" not in review.text
     assert "Provide at least 2 comparable hotel rates" not in review.text
@@ -2592,11 +2616,13 @@ def test_portal_generates_review_artifacts_and_submission(monkeypatch) -> None:
 
     assert response.status_code == 200
     assert 'data-template="review-summary"' in response.text
-    assert "Policy-lite posture" in response.text
+    assert "Policy check" in response.text
     assert "Generated artifacts" in response.text
     assert "dev-token" not in response.text
     assert "planner-static-client" in response.text
-    assert "via google" in response.text
+    assert "Signed in with a development access token" in response.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in response.text
 
     itinerary = client.get(
         f"/portal/review/{draft_id}/artifacts/itinerary",
@@ -2619,6 +2645,9 @@ def test_portal_generates_review_artifacts_and_submission(monkeypatch) -> None:
     assert summary.headers["content-type"].startswith(("application/pdf", "text/plain"))
     assert submit.status_code == 200
     assert "Submission result" in submit.text
+    assert "Your travel request was submitted successfully." in submit.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in submit.text
 
 
 def test_portal_replay_preserves_established_trip_id_after_upgrade(monkeypatch, tmp_path) -> None:
@@ -2970,6 +2999,9 @@ def test_submission_creates_manager_review_queue_entry(monkeypatch) -> None:
 
     assert submit.status_code == 200
     assert "Submission result" in submit.text
+    assert "Your travel request was submitted successfully." in submit.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in submit.text
     review = store.lookup_manager_review_for_draft(draft_id)
     assert review is not None
     queue = client.get("/portal/manager/reviews", headers=AUTH_HEADER)
@@ -4838,6 +4870,9 @@ def test_portal_submission_result_survives_restart(monkeypatch, tmp_path) -> Non
 
     assert submit.status_code == 200
     assert "Submission result" in submit.text
+    assert "Your travel request was submitted successfully." in submit.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in submit.text
 
     second_client = TestClient(create_app(PlannerProposalStore(state_path=state_path)))
     restored = second_client.get(f"/portal/review/{draft_id}", headers=AUTH_HEADER)
@@ -4953,13 +4988,163 @@ def test_portal_review_shows_auth_posture_and_hides_submit_for_view_only(
 
     assert view_only.status_code == 200
     assert "planner-reviewer" in view_only.text
-    assert "via google" in view_only.text
-    assert "Permission posture:" in view_only.text
+    assert "Signed in via Google portal access" in view_only.text
+    assert "Your permissions:" in view_only.text
     assert "Submit request" not in view_only.text
-    assert "Submission stays hidden until the caller has `create` permission." in view_only.text
+    assert (
+        "Submit stays hidden until your account has permission to create travel requests."
+        in view_only.text
+    )
     assert creator.status_code == 200
     assert "planner-author" in creator.text
     assert "Submit request" in creator.text
+
+
+def test_review_summary_uses_plain_language_without_internal_jargon(
+    monkeypatch,
+) -> None:
+    """Issue #1861: review summary HTML uses plain-language labels for travelers and reviewers."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+
+    traveler_headers = _bootstrap_auth_header(
+        subject="traveler-alex",
+        permissions=tuple(
+            sorted(
+                DEFAULT_ROLES[RoleName.TRAVELER].permissions,
+                key=lambda permission: permission.value,
+            )
+        ),
+    )
+    view_only_headers = _bootstrap_auth_header(
+        subject="planner-reviewer",
+        permissions=(Permission.VIEW,),
+    )
+
+    passing_draft_id, _ = _create_portal_draft(client)
+    failing_draft_id, _ = _create_portal_draft(
+        client,
+        payload=_short_notice_portal_payload("Seattle, WA", 3),
+    )
+
+    scenarios = (
+        ("passing traveler", passing_draft_id, traveler_headers, "Passed", "Needs attention"),
+        (
+            "passing view-only reviewer",
+            passing_draft_id,
+            view_only_headers,
+            "Passed",
+            "Needs attention",
+        ),
+        (
+            "failing traveler",
+            failing_draft_id,
+            traveler_headers,
+            "Needs attention",
+            "Passed",
+        ),
+        (
+            "failing view-only reviewer",
+            failing_draft_id,
+            view_only_headers,
+            "Needs attention",
+            "Passed",
+        ),
+    )
+
+    for label, draft_id, headers, expected_status, unexpected_status in scenarios:
+        response = _get_portal_review(client, draft_id, headers=headers)
+        assert response.status_code == 200, label
+        assert "Policy check" in response.text, label
+        assert "Your access" in response.text, label
+        assert "What you can do here" in response.text, label
+        assert "Trip details summary" in response.text, label
+        assert "Trip details complete" in response.text, label
+        assert "Signed in via Google portal access" in response.text, label
+        assert "Your permissions:" in response.text, label
+        if "view-only" in label:
+            assert (
+                "You can review this draft, but submitting requires permission to create travel requests."
+                in response.text
+            ), label
+            assert "Submit request" not in response.text, label
+        else:
+            assert "You can submit this travel request when you are ready." in response.text, label
+        if expected_status == "Passed":
+            assert "Ready to submit" in response.text, label
+            assert (
+                "Submitting sends this draft for review and saves the submission outcome with your"
+                in response.text
+            ), label
+            if "view-only" in label:
+                assert (
+                    "Submit stays hidden until your account has permission to create travel requests."
+                    in response.text
+                ), label
+            else:
+                assert "Submit request" in response.text, label
+        assert expected_status in response.text, label
+        assert unexpected_status not in response.text, label
+        for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+            assert jargon not in response.text, f"{label}: found {jargon!r}"
+
+    approver_headers = _bootstrap_auth_header(
+        subject="manager-pat",
+        permissions=(Permission.VIEW, Permission.APPROVE),
+    )
+    approver_response = _get_portal_review(client, passing_draft_id, headers=approver_headers)
+    assert approver_response.status_code == 200
+    assert (
+        "You can open manager review tools from this page when approvals are needed."
+        in approver_response.text
+    )
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in approver_response.text
+
+    incomplete_payload = _portal_form_payload()
+    incomplete_payload.pop("destination_zip")
+    incomplete_draft = store.save_portal_draft(incomplete_payload)
+    incomplete_response = _get_portal_review(
+        client, incomplete_draft.draft_id, headers=traveler_headers
+    )
+    assert incomplete_response.status_code == 200
+    assert "Missing required inputs" in incomplete_response.text
+    assert "Follow-up questions" in incomplete_response.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in incomplete_response.text
+
+    monkeypatch.setenv("TPP_OIDC_PROVIDER", "azure_ad")
+    azure_client = TestClient(create_app(PlannerProposalStore()))
+    azure_headers = _bootstrap_auth_header(
+        subject="traveler-azure",
+        permissions=tuple(
+            sorted(
+                DEFAULT_ROLES[RoleName.TRAVELER].permissions,
+                key=lambda permission: permission.value,
+            )
+        ),
+        provider="azure_ad",
+    )
+    azure_draft_id, _ = _create_portal_draft(azure_client, headers=azure_headers)
+    azure_response = _get_portal_review(azure_client, azure_draft_id, headers=azure_headers)
+    assert azure_response.status_code == 200
+    assert "Signed in via Azure AD portal access" in azure_response.text
+    assert "Azure_ad" not in azure_response.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in azure_response.text
+
+    _set_oidc_runtime_env(monkeypatch)
+    oidc_client = TestClient(create_app(PlannerProposalStore()))
+    oidc_headers = _oidc_auth_header(monkeypatch)
+    oidc_draft_id, _ = _create_portal_draft(oidc_client, headers=oidc_headers)
+    oidc_response = _get_portal_review(oidc_client, oidc_draft_id, headers=oidc_headers)
+    assert oidc_response.status_code == 200
+    assert "Signed in with Google single sign-on" in oidc_response.text
+    assert "Policy check" in oidc_response.text
+    assert "Passed" in oidc_response.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in oidc_response.text
 
 
 def test_portal_review_detail_and_artifacts_require_view_permission(
