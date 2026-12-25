@@ -98,6 +98,6 @@ The current shipped portal/admin surface supports a bounded exception loop:
 
 - Travelers can attach an exception request from the draft review summary before or after submission.
 - Review-capable roles can inspect pending exceptions from `/portal/admin` and from the manager review detail page.
-- Approve-capable roles can record approve/reject decisions, and those actions are reflected in the runtime audit trail, including any supplied notes. Decisions above the manager tier additionally require the deciding subject to hold the matching exception-tier entitlement described above.
+- Approve-capable roles can record approve/reject decisions, and those actions are reflected in the runtime audit trail, including any supplied notes. Each decision request must include exactly one of `approve` or `reject`; missing, blank, unrecognized, or conflicting values are rejected as invalid input and leave the exception pending. Decisions above the manager tier additionally require the deciding subject to hold the matching exception-tier entitlement described above.
 
 This is intentionally narrower than a full enterprise exception-management platform. Bulk workflow routing, durable inboxes, and downstream reimbursement settlement handling remain later work.
