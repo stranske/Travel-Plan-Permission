@@ -76,6 +76,13 @@ _REVIEW_SUMMARY_INTERNAL_JARGON = (
     "Review surface",
     "Access posture",
     "Permission posture",
+    "Authenticated caller",
+    "Next intake questions",
+    "policy seams",
+    "policy posture",
+    "review posture",
+    "reviewer-facing posture",
+    "Ready for submit",
     "submission seam",
     "execution contract",
     "bootstrap-token",
@@ -4600,7 +4607,8 @@ def test_review_summary_uses_plain_language_without_internal_jargon(
 ) -> None:
     """Issue #1861: review summary HTML uses plain-language labels for travelers and reviewers."""
     _set_bootstrap_runtime_env(monkeypatch)
-    client = TestClient(create_app(PlannerProposalStore()))
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
 
     traveler_headers = _bootstrap_auth_header(
         subject="traveler-alex",
@@ -4683,6 +4691,31 @@ def test_review_summary_uses_plain_language_without_internal_jargon(
         for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
             assert jargon not in response.text, f"{label}: found {jargon!r}"
 
+    approver_headers = _bootstrap_auth_header(
+        subject="manager-pat",
+        permissions=(Permission.VIEW, Permission.APPROVE),
+    )
+    approver_response = _get_portal_review(client, passing_draft_id, headers=approver_headers)
+    assert approver_response.status_code == 200
+    assert (
+        "You can open manager review tools from this page when approvals are needed."
+        in approver_response.text
+    )
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in approver_response.text
+
+    incomplete_payload = _portal_form_payload()
+    incomplete_payload.pop("destination_zip")
+    incomplete_draft = store.save_portal_draft(incomplete_payload)
+    incomplete_response = _get_portal_review(
+        client, incomplete_draft.draft_id, headers=traveler_headers
+    )
+    assert incomplete_response.status_code == 200
+    assert "Missing required inputs" in incomplete_response.text
+    assert "Follow-up questions" in incomplete_response.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in incomplete_response.text
+
     monkeypatch.setenv("TPP_OIDC_PROVIDER", "azure_ad")
     azure_client = TestClient(create_app(PlannerProposalStore()))
     azure_headers = _bootstrap_auth_header(
@@ -4702,6 +4735,18 @@ def test_review_summary_uses_plain_language_without_internal_jargon(
     assert "Azure_ad" not in azure_response.text
     for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
         assert jargon not in azure_response.text
+
+    _set_oidc_runtime_env(monkeypatch)
+    oidc_client = TestClient(create_app(PlannerProposalStore()))
+    oidc_headers = _oidc_auth_header(monkeypatch)
+    oidc_draft_id, _ = _create_portal_draft(oidc_client, headers=oidc_headers)
+    oidc_response = _get_portal_review(oidc_client, oidc_draft_id, headers=oidc_headers)
+    assert oidc_response.status_code == 200
+    assert "Signed in with Google single sign-on" in oidc_response.text
+    assert "Policy check" in oidc_response.text
+    assert "Passed" in oidc_response.text
+    for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
+        assert jargon not in oidc_response.text
 
 
 def test_portal_review_detail_and_artifacts_require_view_permission(
