@@ -56,6 +56,7 @@ from travel_plan_permission.models import (
 from travel_plan_permission.persistence import SQLitePortalStateStore
 from travel_plan_permission.planner_auth import mint_bootstrap_token
 from travel_plan_permission.policy_api import (
+    PlannerCorrelationId,
     PlannerProposalOperationResponse,
     PlannerProposalSubmissionRequest,
 )
@@ -1583,6 +1584,9 @@ def test_expense_portal_form_renders() -> None:
     assert response.status_code == 200
     assert "Prepare an expense report from an approved request." in response.text
     assert "Receipt intake" in response.text
+    assert "Manager review ID" in response.text
+    assert "Request ID" in response.text
+    assert "req-" in response.text
 
 
 def test_expense_portal_review_surfaces_missing_receipt_warning(
@@ -1882,6 +1886,83 @@ def test_expense_portal_blocks_export_when_approved_request_id_unknown(
     assert not store.expense_drafts_by_id
 
 
+def test_expense_linkage_accepts_submission_request_id_and_displays_review_id(
+    monkeypatch,
+    expense_auth_header,
+) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    traveler_header = _bootstrap_auth_header(
+        subject="traveler",
+        permissions=(Permission.CREATE,),
+    )
+    portal_client = TestClient(create_app(store))
+    expense_client = TestClient(create_app(store), headers=expense_auth_header)
+
+    draft_id, _location = _create_portal_draft(portal_client, headers=traveler_header)
+    submit = portal_client.post(
+        f"/portal/review/{draft_id}/submit",
+        headers=traveler_header,
+        follow_redirects=True,
+    )
+    assert submit.status_code == 200
+
+    manager_review = store.lookup_manager_review_for_draft(draft_id)
+    assert manager_review is not None
+
+    manager_header = _bootstrap_auth_header(
+        subject="manager-reviewer",
+        permissions=(Permission.VIEW, Permission.APPROVE),
+    )
+    decision = portal_client.post(
+        f"/portal/manager/reviews/{manager_review.review_id}/decision",
+        headers=manager_header,
+        data={
+            "actor_id": "manager-17",
+            "action": "approve",
+            "rationale": "Approved for reimbursement linkage test.",
+        },
+        follow_redirects=True,
+    )
+    assert decision.status_code == 200
+
+    approved_review = store.lookup_manager_review(manager_review.review_id)
+    assert approved_review is not None
+    assert approved_review.status == http_service.ReviewStatus.APPROVED
+
+    portal_draft = store.lookup_portal_draft(draft_id)
+    assert portal_draft is not None and portal_draft.submission_response is not None
+    request_id = portal_draft.submission_response.request_id
+    assert request_id.startswith("req-")
+
+    assert "Manager review ID" in submit.text
+    assert f"<dd>{manager_review.review_id}</dd>" in submit.text
+    assert f"<dd>{request_id}</dd>" in submit.text
+
+    def expense_payload(approved_request_id: str) -> dict[str, str]:
+        payload = _expense_form_payload()
+        payload["approved_request_id"] = approved_request_id
+        payload["trip_id"] = approved_review.trip_plan.trip_id
+        payload["traveler_name"] = approved_review.trip_plan.traveler_name
+        return payload
+
+    for linkage_id in (request_id, manager_review.review_id):
+        response = expense_client.post(
+            "/portal/expenses/review",
+            data=expense_payload(linkage_id),
+            follow_redirects=True,
+        )
+        assert response.status_code == 200
+        assert "Download CSV" in response.text
+
+    unknown = expense_client.post("/portal/expenses/review", data=expense_payload("REQ-999"))
+    assert unknown.status_code == 400
+    assert (
+        "Approved request id 'REQ-999' was not found in the manager-review or "
+        "exception-request stores." in html.unescape(unknown.text)
+    )
+
+
 @pytest.mark.parametrize(
     "status_value",
     [
@@ -1978,7 +2059,7 @@ def test_expense_portal_resolves_linkage_via_exception_request_store(
         ),
     )
     raw = store.exception_requests_by_draft_id[portal_draft.draft_id][0]
-    raw.status = http_service.ExceptionStatus.APPROVED
+    raw.status = ExceptionStatus.APPROVED
     payload = _expense_form_payload()
     payload["approved_request_id"] = portal_draft.draft_id
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -1993,17 +2074,61 @@ def test_expense_portal_resolves_linkage_via_exception_request_store(
     assert "Download CSV" in response.text
 
 
+def test_expense_portal_resolves_exception_linkage_via_submission_request_id(
+    expense_auth_header,
+) -> None:
+    store = PlannerProposalStore()
+    portal_draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    store.create_exception_request(
+        portal_draft.draft_id,
+        http_service.ExceptionRequest(
+            type=http_service.ExceptionType.ADVANCE_BOOKING,
+            justification=(
+                "Approved exception must resolve when the expense form uses the "
+                "submission seam request id instead of the portal draft id."
+            ),
+            requestor="alex.rivera",
+            amount="100",
+        ),
+    )
+    raw = store.exception_requests_by_draft_id[portal_draft.draft_id][0]
+    raw.status = ExceptionStatus.APPROVED
+    request_id = "req-exception-http-portal"
+    response = PlannerProposalOperationResponse(
+        operation="submit_proposal",
+        submission_status="pending",
+        request_id=request_id,
+        correlation_id=PlannerCorrelationId(value="corr-expense-exception-http"),
+        transport_pattern="async",
+        result_payload={"trip_id": "TRIP-410"},
+        received_at=datetime.now(UTC),
+    )
+    store.record_portal_submission(portal_draft.draft_id, response)
+    payload = _expense_form_payload()
+    payload["approved_request_id"] = request_id
+    client = TestClient(create_app(store), headers=expense_auth_header)
+
+    review = client.post(
+        "/portal/expenses/review",
+        data=payload,
+        follow_redirects=True,
+    )
+
+    assert review.status_code == 200
+    assert "Download CSV" in review.text
+
+
 @pytest.mark.parametrize(
     "exception_status",
     [
-        http_service.ExceptionStatus.PENDING,
-        http_service.ExceptionStatus.REJECTED,
-        http_service.ExceptionStatus.WITHDRAWN,
+        ExceptionStatus.PENDING,
+        ExceptionStatus.REJECTED,
+        ExceptionStatus.WITHDRAWN,
     ],
 )
 def test_expense_portal_blocks_export_when_exception_request_unapproved(
     expense_auth_header,
-    exception_status: http_service.ExceptionStatus,
+    exception_status: ExceptionStatus,
 ) -> None:
     store = PlannerProposalStore()
     portal_draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
@@ -2041,7 +2166,7 @@ def _seed_exception_request(
     *,
     traveler_name: str = "Alex Rivera",
     trip_id: str = "TRIP-410",
-    status: http_service.ExceptionStatus = http_service.ExceptionStatus.APPROVED,
+    status: ExceptionStatus = ExceptionStatus.APPROVED,
     justification: str = "Reimbursement cycle requires the prior advance-booking exception.",
 ) -> str:
     portal_draft = store.save_portal_draft({"traveler_name": traveler_name, "trip_id": trip_id})
@@ -2061,7 +2186,7 @@ def _seed_exception_request(
 
 def test_expense_linkage_validation_marks_unapproved_exception_as_export_blocking() -> None:
     store = PlannerProposalStore()
-    draft_id = _seed_exception_request(store, status=http_service.ExceptionStatus.REJECTED)
+    draft_id = _seed_exception_request(store, status=ExceptionStatus.REJECTED)
     answers = _expense_form_payload()
     answers["approved_request_id"] = draft_id
 
@@ -2088,16 +2213,40 @@ def test_expense_linkage_validation_marks_missing_linkage_as_export_blocking() -
     )
 
 
+def test_http_service_resolve_expense_linkage_accepts_submission_request_id() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    _seed_manager_review(store, review_id="rev-http-link", draft_id=draft.draft_id)
+    request_id = "req-http-service-linkage"
+    response = PlannerProposalOperationResponse(
+        operation="submit_proposal",
+        submission_status="pending",
+        request_id=request_id,
+        correlation_id=PlannerCorrelationId(value="corr-http-expense-link"),
+        transport_pattern="async",
+        result_payload={"trip_id": "TRIP-410"},
+        received_at=datetime.now(UTC),
+    )
+    store.record_portal_submission(draft.draft_id, response)
+
+    resolution = http_service._resolve_expense_linkage(store, request_id)
+
+    assert resolution is not None
+    assert resolution.kind == "manager_review"
+    assert resolution.is_approved is True
+    assert http_service._resolve_expense_linkage(store, "REQ-410") is None
+
+
 @pytest.mark.parametrize(
     "exception_status",
     [
-        http_service.ExceptionStatus.PENDING,
-        http_service.ExceptionStatus.REJECTED,
-        http_service.ExceptionStatus.WITHDRAWN,
+        ExceptionStatus.PENDING,
+        ExceptionStatus.REJECTED,
+        ExceptionStatus.WITHDRAWN,
     ],
 )
 def test_expense_linkage_validation_marks_unapproved_exception_statuses_as_export_blocking(
-    exception_status: http_service.ExceptionStatus,
+    exception_status: ExceptionStatus,
 ) -> None:
     store = PlannerProposalStore()
     draft_id = _seed_exception_request(store, status=exception_status)
@@ -2192,7 +2341,7 @@ def test_expense_review_state_blocks_artifacts_when_manager_review_unapproved() 
 
 def test_expense_review_state_blocks_artifacts_when_exception_request_rejected() -> None:
     store = PlannerProposalStore()
-    draft_id = _seed_exception_request(store, status=http_service.ExceptionStatus.REJECTED)
+    draft_id = _seed_exception_request(store, status=ExceptionStatus.REJECTED)
     answers = _expense_form_payload()
     answers["approved_request_id"] = draft_id
 
@@ -2213,13 +2362,13 @@ def test_expense_review_state_blocks_artifacts_when_exception_request_rejected()
 @pytest.mark.parametrize(
     "exception_status",
     [
-        http_service.ExceptionStatus.PENDING,
-        http_service.ExceptionStatus.REJECTED,
-        http_service.ExceptionStatus.WITHDRAWN,
+        ExceptionStatus.PENDING,
+        ExceptionStatus.REJECTED,
+        ExceptionStatus.WITHDRAWN,
     ],
 )
 def test_expense_review_state_blocks_artifacts_when_exception_request_unapproved(
-    exception_status: http_service.ExceptionStatus,
+    exception_status: ExceptionStatus,
 ) -> None:
     store = PlannerProposalStore()
     draft_id = _seed_exception_request(store, status=exception_status)
