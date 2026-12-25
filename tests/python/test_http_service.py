@@ -1293,6 +1293,7 @@ def test_draft_entry_form_get_stays_lightweight() -> None:
     assert response.status_code == 200
     assert 'value="Alex Rivera"' not in response.text
     assert "Generated artifacts" not in response.text
+    assert "Policy check" not in response.text
     for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
         assert jargon not in response.text
 
@@ -4584,52 +4585,67 @@ def test_portal_review_shows_auth_posture_and_hides_submit_for_view_only(
 def test_review_summary_uses_plain_language_without_internal_jargon(
     monkeypatch,
 ) -> None:
-    """Issue #1861: review summary HTML must use traveler-facing labels.
-
-    Deliberate-break check (2026-12-25): restore ``Policy-lite posture`` in
-    ``review_summary.html``, run this test, observe failure, then revert the
-    template. Example failure::
-
-        AssertionError: traveler
-        assert 'Policy check' in ...  # heading reverted to internal jargon
-    """
+    """Issue #1861: review summary HTML uses plain-language labels for travelers and reviewers."""
     _set_bootstrap_runtime_env(monkeypatch)
     client = TestClient(create_app(PlannerProposalStore()))
 
-    draft_id, _location = _create_portal_draft(client)
-    traveler = _get_portal_review(
-        client,
-        draft_id,
-        headers=_bootstrap_auth_header(
-            subject="traveler-alex",
-            permissions=tuple(
-                sorted(
-                    DEFAULT_ROLES[RoleName.TRAVELER].permissions,
-                    key=lambda permission: permission.value,
-                )
-            ),
+    traveler_headers = _bootstrap_auth_header(
+        subject="traveler-alex",
+        permissions=tuple(
+            sorted(
+                DEFAULT_ROLES[RoleName.TRAVELER].permissions,
+                key=lambda permission: permission.value,
+            )
         ),
     )
-    view_only = _get_portal_review(
+    view_only_headers = _bootstrap_auth_header(
+        subject="planner-reviewer",
+        permissions=(Permission.VIEW,),
+    )
+
+    passing_draft_id, _ = _create_portal_draft(client)
+    failing_draft_id, _ = _create_portal_draft(
         client,
-        draft_id,
-        headers=_bootstrap_auth_header(
-            subject="planner-reviewer",
-            permissions=(Permission.VIEW,),
+        payload=_short_notice_portal_payload("Seattle, WA", 3),
+    )
+
+    scenarios = (
+        ("passing traveler", passing_draft_id, traveler_headers, "Passed", "Needs attention"),
+        (
+            "passing view-only reviewer",
+            passing_draft_id,
+            view_only_headers,
+            "Passed",
+            "Needs attention",
+        ),
+        (
+            "failing traveler",
+            failing_draft_id,
+            traveler_headers,
+            "Needs attention",
+            "Passed",
+        ),
+        (
+            "failing view-only reviewer",
+            failing_draft_id,
+            view_only_headers,
+            "Needs attention",
+            "Passed",
         ),
     )
 
-    for label, response in (
-        ("traveler", traveler),
-        ("view-only reviewer", view_only),
-    ):
+    for label, draft_id, headers, expected_status, unexpected_status in scenarios:
+        response = _get_portal_review(client, draft_id, headers=headers)
         assert response.status_code == 200, label
         assert "Policy check" in response.text, label
         assert "Your access" in response.text, label
         assert "What you can do here" in response.text, label
         assert "Trip details summary" in response.text, label
-        assert "Passed" in response.text or "Needs attention" in response.text, label
-        assert "Signed in via" in response.text, label
+        assert "Trip details complete" in response.text, label
+        assert "Signed in via Google portal access" in response.text, label
+        assert "Your permissions:" in response.text, label
+        assert expected_status in response.text, label
+        assert unexpected_status not in response.text, label
         for jargon in _REVIEW_SUMMARY_INTERNAL_JARGON:
             assert jargon not in response.text, f"{label}: found {jargon!r}"
 

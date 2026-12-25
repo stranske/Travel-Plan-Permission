@@ -56,7 +56,9 @@
         {% if viewer %}
           <p style="margin-top: 10px;">
             <span class="badge">
-              {% if viewer.auth_mode.value == 'bootstrap-token' %}
+              {% if viewer.provider == 'trip-planner-handoff' %}
+                Signed in via Trip Planner handoff
+              {% elif viewer.auth_mode.value == 'bootstrap-token' %}
                 Signed in via {{ viewer.provider | capitalize }} portal access
               {% elif viewer.auth_mode.value == 'static-token' %}
                 Signed in with a development access token ({{ viewer.provider | capitalize }})
@@ -117,7 +119,7 @@
         {% if auth_context %}
           <div class="callout" style="margin-top: 16px;">
             <h3>Signed in as</h3>
-            <p><strong>{{ auth_context.subject }}</strong></p>
+            <p><strong>{{ auth_context.subject }}</strong> via {{ auth_context.provider }}</p>
             <p style="margin-top: 10px;">
               Your permissions:
               {% if actor_permissions %}
@@ -173,7 +175,7 @@
               {% for trigger in review.policy_snapshot.approval_triggers %}
                 <li>{{ trigger.summary }}</li>
               {% else %}
-                <li>No approval triggers surfaced.</li>
+                <li>No approval triggers found.</li>
               {% endfor %}
             </ul>
           </div>
@@ -256,7 +258,7 @@
             <a class="button secondary" href="/portal/review/{{ review.draft_id }}/artifacts/summary">Download summary</a>
           </div>
           <div class="callout" style="margin-top: 16px;">
-            <h3>Ready for submit</h3>
+            <h3>Ready to submit</h3>
             <p>
               Submitting sends this draft for review and saves the submission outcome with your
               travel request.
