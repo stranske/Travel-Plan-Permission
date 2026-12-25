@@ -26,6 +26,15 @@ def _evaluate_non_reimbursable_rule(expenses: list[ExpenseItem]) -> PolicyResult
     return None
 
 
+def _expense_currency_from_answers(answers: dict[str, object]) -> str:
+    """Resolve the expense currency, defaulting to USD for legacy callers."""
+
+    raw = answers.get("expense_currency")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "USD"
+    return str(raw).strip().upper()
+
+
 def _parse_decimal_input(value: object) -> Decimal:
     """Parse one user-entered decimal without masking later arithmetic failures."""
 
@@ -180,6 +189,7 @@ def build_expense_review_state[StoreT](
                     description=str(answers["expense_description"]),
                     vendor=str(answers.get("expense_vendor") or "") or None,
                     amount=expense_amount,
+                    currency=_expense_currency_from_answers(answers),
                     expense_date=expense_date,
                     receipt_attached=receipt is not None,
                     receipt_url=str(receipt_reference) if receipt_reference else None,

@@ -55,7 +55,7 @@
       <label><div class="label-row"><span>Hotel address</span><span class="optional">Optional</span></div><input name="hotel.address" value="{{ answers.get('hotel.address', '') }}" /></label>
       <label><div class="label-row"><span>Hotel city and state</span><span class="optional">Optional</span></div><input name="hotel.city_state" value="{{ answers.get('hotel.city_state', '') }}" /></label>
       <label><div class="label-row"><span>Nightly rate</span><span class="optional">Optional</span></div><input type="number" step="0.01" name="hotel.nightly_rate" value="{{ answers.get('hotel.nightly_rate', '') }}" /></label>
-      <label><div class="label-row"><span>Nights</span><span class="optional">Optional</span></div><input type="number" step="1" name="hotel.nights" value="{{ answers.get('hotel.nights', '') }}" /></label>
+      <label><div class="label-row"><span>Nights</span><span class="optional">Optional · workbook uses trip date span</span></div><input type="number" step="1" min="0" name="hotel.nights" value="{{ answers.get('hotel.nights', '') }}" /></label>
       <label>
         <div class="label-row"><span>Conference hotel</span><span class="optional">Optional</span></div>
         <select name="hotel.conference_hotel">

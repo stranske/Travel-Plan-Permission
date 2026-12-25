@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable
 from datetime import date
 from decimal import Decimal
@@ -19,6 +20,23 @@ from .providers import ProviderRegistry, provider_type_for_category
 
 if TYPE_CHECKING:
     from .models import TripPlan
+
+# US ZIP (5 or 5+4) appended to a comma-separated destination segment after canonical formatting.
+_DESTINATION_COMPONENT_ZIP_SUFFIX = re.compile(r"\s+(?P<zip>[0-9]{5}(-[0-9]{4})?)$")
+
+
+def _destination_components(destination: str) -> set[str]:
+    """Return case-folded comma-separated destination parts, with trailing US ZIP stripped."""
+
+    components: set[str] = set()
+    for part in destination.split(","):
+        normalized = part.strip()
+        if not normalized:
+            continue
+        normalized = _DESTINATION_COMPONENT_ZIP_SUFFIX.sub("", normalized).strip()
+        if normalized:
+            components.add(normalized.casefold())
+    return components
 
 
 def _package_validation_resource() -> resources.abc.Traversable | None:
@@ -114,7 +132,7 @@ class AdvanceBookingRule(ValidationRule):
     )
 
     def _is_international(self, plan: TripPlan) -> bool:
-        components = {component.strip().casefold() for component in plan.destination.split(",")}
+        components = _destination_components(plan.destination)
         return any(
             keyword.strip() and keyword.strip().casefold() in components
             for keyword in self.international_destinations

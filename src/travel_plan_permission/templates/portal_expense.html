@@ -24,7 +24,15 @@
           <section class="section-card">
             <h2>Report linkage</h2>
             <div class="fields">
-              <label><div class="label-row"><span>Approved request ID</span></div><input name="approved_request_id" value="{{ answers.get('approved_request_id', '') }}" /></label>
+              <label>
+                <div class="label-row"><span>Approved request ID</span></div>
+                <input name="approved_request_id" value="{{ answers.get('approved_request_id', '') }}" />
+                <p style="margin-top: 8px; color: var(--muted, #5c6470); font-size: 0.92rem;">
+                  Paste the <strong>Manager review ID</strong> or <strong>Request ID</strong>
+                  (<code>req-…</code>) from your travel review summary. Either identifier links this
+                  expense report to the approved trip request.
+                </p>
+              </label>
               <label><div class="label-row"><span>Trip ID</span></div><input name="trip_id" value="{{ answers.get('trip_id', '') }}" /></label>
               <label><div class="label-row"><span>Traveler name</span></div><input name="traveler_name" value="{{ answers.get('traveler_name', '') }}" /></label>
               <label><div class="label-row"><span>Cost center</span><span class="optional">Optional</span></div><input name="cost_center" value="{{ answers.get('cost_center', '') }}" /></label>
@@ -41,6 +49,14 @@
                   <option value="">Select</option>
                   {% for option in expense_categories %}
                     <option value="{{ option }}" {% if answers.get('expense_category') == option %}selected{% endif %}>{{ option }}</option>
+                  {% endfor %}
+                </select>
+              </label>
+              <label>
+                <div class="label-row"><span>Currency</span><span class="optional">Defaults to USD</span></div>
+                <select name="expense_currency">
+                  {% for option in expense_currency_options %}
+                    <option value="{{ option }}" {% if (answers.get('expense_currency') or 'USD') == option %}selected{% endif %}>{{ option }}</option>
                   {% endfor %}
                 </select>
               </label>

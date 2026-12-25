@@ -17,6 +17,7 @@ from openpyxl import load_workbook
 from openpyxl.workbook import Workbook
 
 from .canonical import CanonicalTripPlan
+from .exception_waivers import apply_exception_waivers
 from .mapping import TemplateMapping, load_template_mapping
 from .models import (
     ExceptionRequest,
@@ -538,6 +539,10 @@ def _context_from_plan(plan: TripPlan) -> PolicyContext:
     if lowest_fare is None:
         lowest_fare = _expected_cost_value(plan, "lowest_fare", "lowest_cost_roundtrip")
 
+    # Pre-trip plans often omit expense lines; treat omitted the same as an empty list so
+    # non_reimbursable matches the hosted portal (portal_review normalizes before evaluation).
+    expenses = [] if plan.expenses is None else plan.expenses
+
     return PolicyContext(
         booking_date=plan.booking_date,
         departure_date=plan.departure_date,
@@ -554,7 +559,7 @@ def _context_from_plan(plan: TripPlan) -> PolicyContext:
         overnight_stay=plan.overnight_stay,
         meals_provided=plan.meals_provided,
         meal_per_diem_requested=plan.meal_per_diem_requested,
-        expenses=plan.expenses,
+        expenses=expenses,
         third_party_payments=plan.third_party_payments,
     )
 
@@ -606,7 +611,9 @@ def _planner_requirement(rule: dict[str, object]) -> PlannerPolicyRequirement:
         severity=(
             "error"
             if severity == Severity.BLOCKING
-            else "warning" if severity == Severity.ADVISORY else "info"
+            else "warning"
+            if severity == Severity.ADVISORY
+            else "info"
         ),
     )
 
@@ -1227,7 +1234,7 @@ def get_policy_snapshot(
     validator = PolicyValidator.from_runtime_config()
     context = _context_from_plan(plan)
     results = engine.validate(context)
-    validation_results = validator.validate_plan(plan)
+    validation_results = apply_exception_waivers(plan, validator, validator.validate_plan(plan))
     policy_version = _policy_version(engine, validator)
     has_blocking = any(
         not result.passed and result.severity == Severity.BLOCKING for result in results
@@ -1533,7 +1540,7 @@ def check_trip_plan(plan: TripPlan) -> PolicyCheckResult:
     validator = PolicyValidator.from_runtime_config()
     context = _context_from_plan(plan)
     policy_results = engine.validate(context)
-    validation_results = validator.validate_plan(plan)
+    validation_results = apply_exception_waivers(plan, validator, validator.validate_plan(plan))
     issues = [
         *[_issue_from_result(result) for result in policy_results if not result.passed],
         *[_issue_from_validation_result(result) for result in validation_results],

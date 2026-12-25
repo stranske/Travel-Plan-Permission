@@ -43,7 +43,12 @@ The organization form has no cost-center field. That intentional omission is
 declared in mapping metadata rather than silently dropping the canonical value.
 Destination city/state, hotel nights, parking totals, and ground-transport
 summary values are derived by the organization workbook and are likewise
-declared as derived fields.
+declared as derived fields. In particular, `ITIN-2026.1` derives hotel nights
+in `O36` (`=+$M$8-$M$7`, `return_date - depart_date`) and lodging total in
+`O39` (`=K36*O36`), while `hotel.nights` remains editable on the portal draft
+form and drives `TripPlan.estimated_cost` and `BUD-001` budget validation; when
+an entered `hotel.nights` value differs from `(return_date - depart_date).days`,
+the portal review page surfaces a mismatch notice showing both figures.
 
 ## Runtime behavior
 
