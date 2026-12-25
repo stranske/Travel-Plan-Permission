@@ -19,6 +19,14 @@
         </p>
       </div>
 
+      {% if review.lodging_nights_notice %}
+        <div class="callout" role="alert" data-notice="lodging-nights-mismatch" style="margin-bottom: 18px;">
+          <p><span class="badge warn">Lodging nights mismatch</span></p>
+          <h2 style="margin-top: 10px;">Workbook lodging-nights mismatch</h2>
+          <p style="margin-top: 8px;">{{ review.lodging_nights_notice }}</p>
+        </div>
+      {% endif %}
+
       <section class="section-card">
         <h2>Submitted answers</h2>
         <dl style="margin-top: 14px;">
@@ -265,6 +273,18 @@
         <section class="panel">
           <h2>Submission result</h2>
           <p style="margin-top: 10px;">The proposal submission seam accepted the browser draft.</p>
+          <dl style="margin-top: 14px;">
+            <div>
+              <dt>Request ID</dt>
+              <dd>{{ review.submission_response.request_id }}</dd>
+            </div>
+            {% if review.manager_review %}
+              <div>
+                <dt>Manager review ID</dt>
+                <dd>{{ review.manager_review.review_id }}</dd>
+              </div>
+            {% endif %}
+          </dl>
           <pre>{{ review.submission_response.model_dump_json(indent=2) }}</pre>
           {% if review.manager_review %}
             <div class="actions" style="margin-top: 16px;">

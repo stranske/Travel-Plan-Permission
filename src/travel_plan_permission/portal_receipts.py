@@ -433,9 +433,20 @@ def authorize_portal_view(
     if draft is not None:
         if draft.receipt_binding is not None:
             authorize_draft_owner(draft, context)
-        elif draft.owner is not None and not (
-            owner_matches(draft.owner, context)
-            or (_same_owner_namespace(draft.owner, context) and context.can(Permission.APPROVE))
-        ):
+        elif not portal_draft_visible(draft, context):
             raise HTTPException(status_code=404, detail="Portal draft not found.")
     return context
+
+
+def portal_draft_visible(draft: PortalDraft, context: PlannerAuthContext) -> bool:
+    """Mirror ``authorize_portal_view`` for an authenticated caller without raising."""
+
+    if draft.receipt_binding is not None:
+        return owner_matches(draft.receipt_binding, context) and (
+            draft.owner is None or owner_matches(draft.owner, context)
+        )
+    return (
+        draft.owner is None
+        or owner_matches(draft.owner, context)
+        or (_same_owner_namespace(draft.owner, context) and context.can(Permission.APPROVE))
+    )

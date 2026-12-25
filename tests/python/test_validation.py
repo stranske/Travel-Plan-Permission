@@ -118,6 +118,8 @@ class TestAdvanceBookingRule:
         "Paris, France",
         "Berlin, Germany",
         "  Toronto ,  cAnAdA  ",
+        "London, United Kingdom 98101",
+        "Toronto, Canada 98101-1234",
         "international",
         "overseas",
     ],
@@ -189,7 +191,8 @@ def test_canonical_foreign_destination_with_zip_triggers_adv_001() -> None:
 
 
 @pytest.mark.parametrize(
-    "destination", ["International Falls, MN", "Chicago, IL", "New Canada, ME"]
+    "destination",
+    ["International Falls, MN", "Chicago, IL", "New Canada, ME", "International Falls, MN 56649"],
 )
 def test_shipped_advance_booking_rule_does_not_flag_international_falls_mn(
     destination: str,

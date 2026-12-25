@@ -456,7 +456,8 @@ class PortalReceiptStoreMixin:
                 detail="Portal proposal submission was not accepted.",
             )
         recorded_response = store.record_submission(
-            review.trip_plan,
+            # Exception requests are keyed by draft and projected on readback.
+            review.trip_plan.model_copy(update={"exception_requests": []}),
             submission_request,
             response,
             portal_resubmission=True,
