@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock
@@ -28,6 +29,7 @@ import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 
 from travel_plan_permission import (
     audit,
@@ -7066,3 +7068,174 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
     assert ".github/workflows/*" not in implementation_notes_window
     assert ".github/workflows/ci.yml" in implementation_notes_window
     assert "orchestration" in implementation_notes_window
+
+
+def test_hotel_nights_vs_trip_span_surfaces_notice(monkeypatch) -> None:
+    _set_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+
+    depart_date = date.today() + timedelta(days=21)
+    return_date = depart_date + timedelta(days=3)
+
+    def _draft_payload(
+        nights: str | None,
+        *,
+        nightly_rate: str | None = "189.00",
+    ) -> dict[str, str]:
+        payload = _portal_form_payload()
+        payload.update(
+            {
+                "depart_date": depart_date.isoformat(),
+                "return_date": return_date.isoformat(),
+            }
+        )
+        if nights is None:
+            payload.pop("hotel.nights", None)
+        else:
+            payload["hotel.nights"] = nights
+        if nightly_rate is None:
+            payload.pop("hotel.nightly_rate", None)
+        else:
+            payload["hotel.nightly_rate"] = nightly_rate
+        return payload
+
+    def _review_state_for(draft_id: str) -> http_service.PortalReviewState:
+        draft = store.lookup_portal_draft(draft_id)
+        assert draft is not None
+        return http_service.portal_review_state_for_persisted_draft(
+            draft,
+            store,
+            required_fields=http_service._PORTAL_REQUIRED_FIELDS,
+            canonical_payload_builder=http_service._canonical_payload_from_answers,
+            generate_artifacts=False,
+        )
+
+    form_response = client.get("/portal/draft/new", headers=AUTH_HEADER)
+    assert form_response.status_code == 200
+    assert 'name="hotel.nights"' in form_response.text
+    assert "workbook uses trip date span" in form_response.text
+
+    # Mismatch cases: 2 nights < 3-night span, and 5 nights > 3-night span.
+    for entered_nights, expected_entered_total in (("2", "$378.00"), ("5", "$945.00")):
+        draft_id, _location = _create_portal_draft(client, payload=_draft_payload(entered_nights))
+        review_response = _get_portal_review(client, draft_id)
+        assert review_response.status_code == 200
+        assert 'data-notice="lodging-nights-mismatch"' in review_response.text
+        assert "Workbook lodging-nights mismatch" in review_response.text
+        assert "3 nights" in review_response.text
+        assert f"{entered_nights} nights" in review_response.text
+        assert "$567.00" in review_response.text
+        assert expected_entered_total in review_response.text
+        assert "BUD-001" in review_response.text
+
+        review_state = _review_state_for(draft_id)
+        assert review_state.trip_plan is not None
+        expected_lodging = Decimal("189.00") * Decimal(entered_nights)
+        assert (
+            review_state.trip_plan.expense_breakdown[http_service.ExpenseCategory.LODGING]
+            == expected_lodging
+        )
+        assert "BUD-001" not in review_state.policy_blocking_codes
+
+        itinerary = client.get(
+            f"/portal/review/{draft_id}/artifacts/itinerary",
+            headers=AUTH_HEADER,
+        )
+        assert itinerary.status_code == 200
+        workbook = load_workbook(io.BytesIO(itinerary.content), data_only=False)
+        try:
+            sheet = workbook["Itinerary Form"]
+            assert sheet["O36"].value == "=+$M$8-$M$7"
+            assert sheet["O39"].value == "=K36*O36"
+            assert sheet["K36"].value == 189.0
+        finally:
+            workbook.close()
+
+    # Singular night formatting: 1 night != 3-night span uses singular "1 night".
+    singular_draft_id, _location = _create_portal_draft(client, payload=_draft_payload("1"))
+    singular_review = _get_portal_review(client, singular_draft_id)
+    assert singular_review.status_code == 200
+    singular_state = _review_state_for(singular_draft_id)
+    assert singular_state.lodging_nights_notice is not None
+    assert "1 night (" in singular_state.lodging_nights_notice
+    assert "1 nights" not in singular_state.lodging_nights_notice
+    assert "$189.00" in singular_state.lodging_nights_notice
+    assert "$567.00" in singular_state.lodging_nights_notice
+    assert singular_state.lodging_nights_notice in singular_review.text
+
+    # BUD-001 alignment across the $2,500 lodging category cap:
+    # entered nights > cap triggers BUD-001 even when the 3-night workbook total is under cap,
+    # and entered nights <= cap passes BUD-001 while warning that the workbook exceeds cap.
+    over_cap_draft_id, _location = _create_portal_draft(
+        client,
+        payload=_draft_payload("4", nightly_rate="700.00"),
+    )
+    over_cap_review = _get_portal_review(client, over_cap_draft_id)
+    assert over_cap_review.status_code == 200
+    over_cap_state = _review_state_for(over_cap_draft_id)
+    assert over_cap_state.trip_plan is not None
+    assert over_cap_state.trip_plan.expense_breakdown[
+        http_service.ExpenseCategory.LODGING
+    ] == Decimal("2800.00")
+    assert "BUD-001" in over_cap_state.policy_blocking_codes
+    assert over_cap_state.lodging_nights_notice is not None
+    assert "$2,100.00" in over_cap_state.lodging_nights_notice
+    assert "$2,800.00" in over_cap_state.lodging_nights_notice
+    assert over_cap_state.lodging_nights_notice in over_cap_review.text
+
+    under_cap_draft_id, _location = _create_portal_draft(
+        client,
+        payload=_draft_payload("2", nightly_rate="1000.00"),
+    )
+    under_cap_review = _get_portal_review(client, under_cap_draft_id)
+    assert under_cap_review.status_code == 200
+    under_cap_state = _review_state_for(under_cap_draft_id)
+    assert under_cap_state.trip_plan is not None
+    assert under_cap_state.trip_plan.expense_breakdown[
+        http_service.ExpenseCategory.LODGING
+    ] == Decimal("2000.00")
+    assert "BUD-001" not in under_cap_state.policy_blocking_codes
+    assert under_cap_state.lodging_nights_notice is not None
+    assert "$3,000.00" in under_cap_state.lodging_nights_notice
+    assert "$2,000.00" in under_cap_state.lodging_nights_notice
+    assert under_cap_state.lodging_nights_notice in under_cap_review.text
+
+    # Mismatch case without a nightly rate: exercises the rate-omitted notice branch.
+    no_rate_draft_id, _location = _create_portal_draft(
+        client,
+        payload=_draft_payload("2", nightly_rate=None),
+    )
+    no_rate_review = _get_portal_review(client, no_rate_draft_id)
+    assert no_rate_review.status_code == 200
+    assert 'data-notice="lodging-nights-mismatch"' in no_rate_review.text
+    assert "Workbook lodging-nights mismatch" in no_rate_review.text
+    no_rate_state = _review_state_for(no_rate_draft_id)
+    assert no_rate_state.canonical_plan is not None
+    assert no_rate_state.canonical_plan.hotel is not None
+    assert no_rate_state.canonical_plan.hotel.nightly_rate is None
+    assert no_rate_state.lodging_nights_notice is not None
+    assert "2 nights" in no_rate_state.lodging_nights_notice
+    assert "3 nights" in no_rate_state.lodging_nights_notice
+    assert "return_date - depart_date" in no_rate_state.lodging_nights_notice
+    assert "If a nightly rate is added" in no_rate_state.lodging_nights_notice
+    assert "$" not in no_rate_state.lodging_nights_notice
+    assert no_rate_state.lodging_nights_notice in no_rate_review.text
+
+    # Omitted hotel.nights emits no mismatch notice.
+    omitted_nights_draft_id, _location = _create_portal_draft(
+        client,
+        payload=_draft_payload(None),
+    )
+    omitted_nights_review = _get_portal_review(client, omitted_nights_draft_id)
+    assert omitted_nights_review.status_code == 200
+    assert 'data-notice="lodging-nights-mismatch"' not in omitted_nights_review.text
+    assert _review_state_for(omitted_nights_draft_id).lodging_nights_notice is None
+
+    # Matching case: 3 nights == 3-night span emits no mismatch notice.
+    matching_draft_id, _location = _create_portal_draft(client, payload=_draft_payload("3"))
+    matching_review = _get_portal_review(client, matching_draft_id)
+    assert matching_review.status_code == 200
+    assert 'data-notice="lodging-nights-mismatch"' not in matching_review.text
+    assert "mismatch" not in matching_review.text.lower()
+    assert _review_state_for(matching_draft_id).lodging_nights_notice is None
