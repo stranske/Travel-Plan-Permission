@@ -30,7 +30,9 @@ def _parse_decimal_input(value: object) -> Decimal:
     try:
         return Decimal(str(value))
     except InvalidOperation as exc:
-        raise ValueError("One or more currency amounts are not valid decimal values.") from exc
+        raise ValueError(
+            "One or more currency amounts are not valid decimal values."
+        ) from exc
 
 
 def _format_currency_amount(amount: Decimal) -> str:
@@ -77,9 +79,15 @@ def _receipt_review_warnings(
         ]
         if mismatches:
             warnings.append(
-                "Manual receipt entry overrides OCR values for " + ", ".join(mismatches) + "."
+                "Manual receipt entry overrides OCR values for "
+                + ", ".join(mismatches)
+                + "."
             )
-    if expense_amount.is_finite() and receipt.total.is_finite() and expense_amount != receipt.total:
+    if (
+        expense_amount.is_finite()
+        and receipt.total.is_finite()
+        and expense_amount != receipt.total
+    ):
         relation = "exceeds" if expense_amount > receipt.total else "is less than"
         message = (
             "Amount mismatch: claimed expense amount "
@@ -87,7 +95,10 @@ def _receipt_review_warnings(
             f"attached receipt total ({_format_currency_amount(receipt.total)}); "
             "verify the discrepancy before reimbursement."
         )
-        if expense_amount > receipt.total and not (amount_discrepancy_explanation or "").strip():
+        if (
+            expense_amount > receipt.total
+            and not (amount_discrepancy_explanation or "").strip()
+        ):
             validation_errors.append(message)
         else:
             warnings.append(message)
@@ -106,7 +117,9 @@ def build_expense_review_state[StoreT](
 ) -> object:
     """Build expense validation, report, and export state without route coupling."""
 
-    missing_fields = [field_name for field_name in required_fields if not answers.get(field_name)]
+    missing_fields = [
+        field_name for field_name in required_fields if not answers.get(field_name)
+    ]
     validation_errors: list[str] = []
     review_warnings: list[str] = []
     receipt_state = "missing"
@@ -149,14 +162,18 @@ def build_expense_review_state[StoreT](
                         vendor=str(answers["receipt_vendor"]),
                         file_reference=str(receipt_reference),
                         file_size_bytes=int(str(answers["receipt_file_size_bytes"])),
-                        paid_by_third_party=bool(answers.get("receipt_paid_by_third_party")),
+                        paid_by_third_party=bool(
+                            answers.get("receipt_paid_by_third_party")
+                        ),
                     )
                     receipt_state = "attached"
                     receipt_warnings, receipt_errors = _receipt_review_warnings(
                         expense_amount=expense_amount,
                         receipt=receipt,
                         receipt_extraction=receipt_extraction,
-                        amount_discrepancy_explanation=_amount_discrepancy_explanation(answers),
+                        amount_discrepancy_explanation=_amount_discrepancy_explanation(
+                            answers
+                        ),
                     )
                     review_warnings.extend(receipt_warnings)
                     validation_errors.extend(receipt_errors)
@@ -195,7 +212,9 @@ def build_expense_review_state[StoreT](
                     review_warnings.append(
                         "Policy warning: manager or accounting review is required before reimbursement."
                     )
-                artifacts = artifact_builder(draft_id=draft_id, expense_report=expense_report)
+                artifacts = artifact_builder(
+                    draft_id=draft_id, expense_report=expense_report
+                )
         except ValidationError as exc:
             validation_errors.extend(
                 f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
