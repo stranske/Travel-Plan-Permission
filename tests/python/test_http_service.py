@@ -76,6 +76,8 @@ _REVIEW_SUMMARY_INTERNAL_JARGON = (
     "Review surface",
     "Access posture",
     "Permission posture",
+    "submission seam",
+    "execution contract",
     "bootstrap-token",
 )
 
