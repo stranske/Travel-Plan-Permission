@@ -56,16 +56,17 @@
         {% if viewer %}
           <p style="margin-top: 10px;">
             <span class="badge">
+              {% set provider_label = 'Azure AD' if viewer.provider == 'azure_ad' else (viewer.provider | replace('_', ' ') | capitalize) %}
               {% if viewer.provider == 'trip-planner-handoff' %}
                 Signed in via Trip Planner handoff
               {% elif viewer.auth_mode.value == 'bootstrap-token' %}
-                Signed in via {{ viewer.provider | capitalize }} portal access
+                Signed in via {{ provider_label }} portal access
               {% elif viewer.auth_mode.value == 'static-token' %}
-                Signed in with a development access token ({{ viewer.provider | capitalize }})
+                Signed in with a development access token ({{ provider_label }})
               {% elif viewer.auth_mode.value == 'oidc' %}
-                Signed in with {{ viewer.provider | capitalize }} single sign-on
+                Signed in with {{ provider_label }} single sign-on
               {% else %}
-                Signed in via {{ viewer.provider | capitalize }}
+                Signed in via {{ provider_label }}
               {% endif %}
             </span>
           </p>
