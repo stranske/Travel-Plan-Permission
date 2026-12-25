@@ -35,7 +35,12 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "render_policy_report.py"
 FIXTURE = ROOT / "tests" / "fixtures" / "sample_trip_plan_minimal.json"
 PROPOSAL_FIXTURE = (
-    ROOT / "src" / "travel_plan_permission" / "fixtures" / "planner_integration" / "proposal_submission.json"
+    ROOT
+    / "src"
+    / "travel_plan_permission"
+    / "fixtures"
+    / "planner_integration"
+    / "proposal_submission.json"
 )
 
 
@@ -47,6 +52,52 @@ def _load_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _compliant_pre_trip_plan(today: date | None = None) -> dict[str, object]:
+    """Minimal internal TripPlan JSON that passes policy-lite for pre-trip review."""
+
+    today = today or date.today()
+    departure = today + timedelta(days=21)
+    return {
+        "trip_id": "T-1",
+        "traveler_name": "Traveler",
+        "destination": "Denver, CO 80202",
+        "departure_date": departure.isoformat(),
+        "return_date": (departure + timedelta(days=2)).isoformat(),
+        "purpose": "Conference",
+        "estimated_cost": 450,
+        "selected_fare": 450,
+        "lowest_fare": 400,
+        "cabin_class": "economy",
+        "flight_duration_hours": 3,
+        "fare_evidence_attached": True,
+    }
+
+
+def _portal_policy_verdict(payload: dict[str, object]) -> str:
+    """Reference verdict from the hosted portal review path."""
+
+    plan = load_trip_plan_input(payload).plan
+    if plan.expenses is None:
+        plan = plan.model_copy(update={"expenses": []})
+    result = check_trip_plan(plan)
+    return "BLOCKED" if result.status == "fail" else "COMPLIANT"
+
+
+def _report_verdict(renderer, payload: dict[str, object], tmp_path: Path) -> str:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    source = tmp_path / "plan.json"
+    output = tmp_path / "report.html"
+    source.write_text(json.dumps(payload), encoding="utf-8")
+    assert renderer.main([str(source), str(output)]) == 0
+    markup = output.read_text(encoding="utf-8")
+    match = re.search(
+        r'<span class="verdict verdict-(COMPLIANT|BLOCKED)">\1</span>',
+        markup,
+    )
+    assert match is not None, markup
+    return match.group(1)
 
 
 def _proposal_submission_trip_plan(today: date | None = None) -> dict[str, object]:
@@ -78,6 +129,35 @@ def renderer():
     """Share the standalone report module across the smoke tests."""
 
     return _load_module()
+
+
+def test_render_policy_report_matches_portal_for_pre_trip_plan(renderer, tmp_path: Path) -> None:
+    """Offline HTML must agree with the portal on pre-trip expense handling."""
+
+    base = _compliant_pre_trip_plan()
+    departure = date.fromisoformat(str(base["departure_date"]))
+    compliant_variants = [
+        ("expenses omitted", base),
+        ("expenses empty list", {**base, "expenses": []}),
+    ]
+    for label, payload in compliant_variants:
+        expected = _portal_policy_verdict(payload)
+        assert expected == "COMPLIANT", label
+        assert _report_verdict(renderer, payload, tmp_path / label.replace(" ", "-")) == "COMPLIANT"
+
+    blocked = {
+        **base,
+        "expenses": [
+            {
+                "category": "meals",
+                "description": "liquor with dinner",
+                "amount": "12.50",
+                "expense_date": departure.isoformat(),
+            }
+        ],
+    }
+    assert _portal_policy_verdict(blocked) == "BLOCKED"
+    assert _report_verdict(renderer, blocked, tmp_path / "liquor") == "BLOCKED"
 
 
 def test_static_policy_report_is_self_contained_html(renderer, tmp_path: Path) -> None:
@@ -172,7 +252,9 @@ def test_cli_rejects_non_object_json(payload, tmp_path: Path) -> None:
     assert not output.exists()
 
 
-def test_report_verdict_matches_check_trip_plan_with_budget_violation(renderer, tmp_path: Path, capsys) -> None:
+def test_report_verdict_matches_check_trip_plan_with_budget_violation(
+    renderer, tmp_path: Path, capsys
+) -> None:
     """The offline HTML report must apply the same budget validation as the planner.
 
     This test creates a trip plan with lodging of $3000 (exceeds the $2500 limit in
@@ -217,7 +299,9 @@ def test_report_verdict_matches_check_trip_plan_with_budget_violation(renderer, 
     assert cli_verdict == expected_verdict
 
 
-def test_report_verdict_matches_check_trip_plan_within_budget(renderer, tmp_path: Path, capsys) -> None:
+def test_report_verdict_matches_check_trip_plan_within_budget(
+    renderer, tmp_path: Path, capsys
+) -> None:
     """Control test: the $610 lodging from the original fixture stays COMPLIANT.
 
     This test verifies that trips within budget limits pass both the planner's

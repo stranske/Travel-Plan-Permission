@@ -14,10 +14,18 @@
       <div class="intro">
         <h1>Review summary for the saved travel draft.</h1>
         <p>
-          This page reuses the existing canonical trip, prompt-flow, and policy seams to show
-          readiness before the request is submitted.
+          This page summarizes your saved answers, trip details, and policy check results so you
+          can confirm everything is ready before submitting.
         </p>
       </div>
+
+      {% if review.lodging_nights_notice %}
+        <div class="callout" role="alert" data-notice="lodging-nights-mismatch" style="margin-bottom: 18px;">
+          <p><span class="badge warn">Lodging nights mismatch</span></p>
+          <h2 style="margin-top: 10px;">Workbook lodging-nights mismatch</h2>
+          <p style="margin-top: 8px;">{{ review.lodging_nights_notice }}</p>
+        </div>
+      {% endif %}
 
       <section class="section-card">
         <h2>Submitted answers</h2>
@@ -33,7 +41,7 @@
 
       {% if review.next_questions %}
         <section class="section-card" style="margin-top: 18px;">
-          <h2>Next intake questions</h2>
+          <h2>Follow-up questions</h2>
           <ul>
             {% for question in review.next_questions %}
               <li>{{ question.prompt }}{% if question.fields %} <code>{{ question.fields }}</code>{% endif %}</li>
@@ -44,7 +52,7 @@
 
       {% if review.canonical_payload %}
         <section class="section-card" style="margin-top: 18px;">
-          <h2>Canonical payload preview</h2>
+          <h2>Trip details summary</h2>
           <pre>{{ review.canonical_payload | tojson(indent=2) }}</pre>
         </section>
       {% endif %}
@@ -52,44 +60,65 @@
 
     <aside class="stack">
       <section class="panel">
-        <h2>Access posture</h2>
+        <h2>Your access</h2>
         {% if viewer %}
-          <p style="margin-top: 10px;"><span class="badge">{{ viewer.provider }} / {{ viewer.auth_mode.value }}</span></p>
+          <p style="margin-top: 10px;">
+            <span class="badge">
+              {% set provider_label = 'Azure AD' if viewer.provider == 'azure_ad' else (viewer.provider | replace('_', ' ') | capitalize) %}
+              {% if viewer.provider == 'trip-planner-handoff' %}
+                Signed in via Trip Planner handoff
+              {% elif viewer.auth_mode.value == 'bootstrap-token' %}
+                Signed in via {{ provider_label }} portal access
+              {% elif viewer.auth_mode.value == 'static-token' %}
+                Signed in with a development access token ({{ provider_label }})
+              {% elif viewer.auth_mode.value == 'oidc' %}
+                Signed in with {{ provider_label }} single sign-on
+              {% else %}
+                Signed in via {{ provider_label }}
+              {% endif %}
+            </span>
+          </p>
           <div class="callout" style="margin-top: 16px;">
-            <h3>Authenticated caller</h3>
+            <h3>Signed in as</h3>
             <dl>
               <div>
-                <dt>Subject</dt>
+                <dt>Account</dt>
                 <dd>{{ viewer.subject }}</dd>
               </div>
               <div>
-                <dt>Permissions</dt>
-                <dd>{{ viewer_permissions | join(', ') }}</dd>
+                <dt>Your permissions</dt>
+                <dd>
+                  {% if viewer_permissions %}
+                    {{ viewer_permissions | join(', ') }}
+                  {% else %}
+                    none
+                  {% endif %}
+                </dd>
               </div>
             </dl>
           </div>
           <div class="callout" style="margin-top: 16px;">
-            <h3>Review surface</h3>
+            <h3>What you can do here</h3>
             <ul>
               {% if viewer_can_view %}
-                <li>This caller can download generated review artifacts.</li>
+                <li>You can download the itinerary and summary for this draft.</li>
               {% else %}
-                <li>This caller is viewing a saved draft without artifact download access.</li>
+                <li>You can review this draft, but download links stay hidden without view access.</li>
               {% endif %}
               {% if viewer_can_create %}
-                <li>This caller can submit the reviewed request.</li>
+                <li>You can submit this travel request when you are ready.</li>
               {% else %}
-                <li>This caller can review the draft, but submission still requires `create`.</li>
+                <li>You can review this draft, but submitting requires permission to create travel requests.</li>
               {% endif %}
               {% if viewer_can_approve %}
-                <li>Approval-capable roles can inspect reviewer-facing posture without switching tools.</li>
+                <li>You can open manager review tools from this page when approvals are needed.</li>
               {% endif %}
             </ul>
           </div>
         {% else %}
           <p style="margin-top: 10px;">
-            Connect with a planner-authenticated caller to unlock role-aware review posture,
-            artifact downloads, and submit controls.
+            Sign in to see your permissions, download review files, and submit this request when it
+            is ready.
           </p>
         {% endif %}
       </section>
@@ -98,10 +127,10 @@
         <h2>Review status</h2>
         {% if auth_context %}
           <div class="callout" style="margin-top: 16px;">
-            <h3>Authenticated caller</h3>
+            <h3>Signed in as</h3>
             <p><strong>{{ auth_context.subject }}</strong> via {{ auth_context.provider }}</p>
             <p style="margin-top: 10px;">
-              Permission posture:
+              Your permissions:
               {% if actor_permissions %}
                 {% for permission in actor_permissions %}
                   <span class="badge">{{ permission.value if permission.value is defined else permission }}</span>
@@ -120,7 +149,7 @@
             {% endfor %}
           </ul>
         {% else %}
-          <p style="margin-top: 10px;"><span class="badge">Canonical payload complete</span></p>
+          <p style="margin-top: 10px;"><span class="badge">Trip details complete</span></p>
         {% endif %}
 
         {% if review.validation_errors %}
@@ -137,10 +166,16 @@
 
       {% if review and review.policy_snapshot %}
         <section class="panel">
-          <h2>Policy-lite posture</h2>
+          <h2>Policy check</h2>
           <p style="margin-top: 10px;">
             <span class="badge {% if review.policy_snapshot.policy_status == 'fail' %}warn{% endif %}">
-              {{ review.policy_snapshot.policy_status }}
+              {% if review.policy_snapshot.policy_status == 'pass' %}
+                Passed
+              {% elif review.policy_snapshot.policy_status == 'fail' %}
+                Needs attention
+              {% else %}
+                {{ review.policy_snapshot.policy_status }}
+              {% endif %}
             </span>
           </p>
           <div class="callout" style="margin-top: 16px;">
@@ -149,7 +184,7 @@
               {% for trigger in review.policy_snapshot.approval_triggers %}
                 <li>{{ trigger.summary }}</li>
               {% else %}
-                <li>No approval triggers surfaced.</li>
+                <li>No approval triggers found.</li>
               {% endfor %}
             </ul>
           </div>
@@ -170,8 +205,8 @@
         <section class="panel">
           <h2>Policy exception workflow</h2>
           <p style="margin-top: 10px;">
-            Capture an exception request before approval when the current policy posture needs a
-            documented override.
+            Capture an exception request before approval when the policy check needs a documented
+            override.
           </p>
           {% if error_message %}
             <div class="callout" style="margin-top: 16px;">
@@ -232,17 +267,19 @@
             <a class="button secondary" href="/portal/review/{{ review.draft_id }}/artifacts/summary">Download summary</a>
           </div>
           <div class="callout" style="margin-top: 16px;">
-            <h3>Ready for submit</h3>
+            <h3>Ready to submit</h3>
             <p>
-              Submission reuses the existing proposal submission seam and records the resulting
-              execution contract alongside the draft.
+              Submitting sends this draft for review and saves the submission outcome with your
+              travel request.
             </p>
             {% if viewer_can_create %}
               <form method="post" action="/portal/review/{{ review.draft_id }}/submit" style="margin-top: 14px;">
                 <button class="primary" type="submit">Submit request</button>
               </form>
             {% else %}
-              <p style="margin-top: 14px;">Submission stays hidden until the caller has `create` permission.</p>
+              <p style="margin-top: 14px;">
+                Submit stays hidden until your account has permission to create travel requests.
+              </p>
             {% endif %}
           </div>
         </section>
@@ -264,7 +301,19 @@
       {% if review and review.submission_response %}
         <section class="panel">
           <h2>Submission result</h2>
-          <p style="margin-top: 10px;">The proposal submission seam accepted the browser draft.</p>
+          <p style="margin-top: 10px;">Your travel request was submitted successfully.</p>
+          <dl style="margin-top: 14px;">
+            <div>
+              <dt>Request ID</dt>
+              <dd>{{ review.submission_response.request_id }}</dd>
+            </div>
+            {% if review.manager_review %}
+              <div>
+                <dt>Manager review ID</dt>
+                <dd>{{ review.manager_review.review_id }}</dd>
+              </div>
+            {% endif %}
+          </dl>
           <pre>{{ review.submission_response.model_dump_json(indent=2) }}</pre>
           {% if review.manager_review %}
             <div class="actions" style="margin-top: 16px;">

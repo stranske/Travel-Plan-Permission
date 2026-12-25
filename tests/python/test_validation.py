@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from travel_plan_permission.canonical import load_trip_plan_input
 from travel_plan_permission.models import ExpenseCategory, TripPlan
 from travel_plan_permission.providers import ProviderRegistry, ProviderType
 from travel_plan_permission.validation import (
@@ -19,6 +20,7 @@ from travel_plan_permission.validation import (
     ProviderApprovalRule,
     ValidationResult,
     ValidationSeverity,
+    _destination_components,
 )
 
 
@@ -116,6 +118,8 @@ class TestAdvanceBookingRule:
         "Paris, France",
         "Berlin, Germany",
         "  Toronto ,  cAnAdA  ",
+        "London, United Kingdom 98101",
+        "Toronto, Canada 98101-1234",
         "international",
         "overseas",
     ],
@@ -139,7 +143,56 @@ def test_shipped_advance_booking_rule_treats_foreign_destinations_as_internation
 
 
 @pytest.mark.parametrize(
-    "destination", ["International Falls, MN", "Chicago, IL", "New Canada, ME"]
+    ("destination", "expected_components"),
+    [
+        ("Toronto, ON, Canada 80202", {"toronto", "on", "canada"}),
+        ("Tokyo, Japan 10001", {"tokyo", "japan"}),
+        ("International Falls, MN 56649", {"international falls", "mn"}),
+        ("New Canada, ME 04426", {"new canada", "me"}),
+    ],
+)
+def test_destination_components_strip_trailing_zip_from_segments(
+    destination: str, expected_components: set[str]
+) -> None:
+    assert _destination_components(destination) == expected_components
+
+
+def test_canonical_foreign_destination_with_zip_triggers_adv_001() -> None:
+    validator = PolicyValidator.from_file()
+    reference_date = date(2026, 1, 1)
+    departure = date(2026, 1, 11)
+    return_date = date(2026, 1, 15)
+
+    def validate_canonical(city_state: str, destination_zip: str) -> list[ValidationResult]:
+        payload: dict[str, object] = {
+            "type": "trip",
+            "traveler_name": "Alex Doe",
+            "business_purpose": "Conference",
+            "destination_zip": destination_zip,
+            "city_state": city_state,
+            "depart_date": departure.isoformat(),
+            "return_date": return_date.isoformat(),
+        }
+        plan = load_trip_plan_input(payload).plan
+        return validator.validate_plan(plan, reference_date=reference_date)
+
+    for city_state, destination_zip in (
+        ("Toronto, ON, Canada", "80202"),
+        ("Tokyo, Japan", "10001"),
+    ):
+        results = validate_canonical(city_state, destination_zip)
+        advance_results = [result for result in results if result.code == "ADV-001"]
+        assert len(advance_results) == 1
+        assert advance_results[0].is_blocking
+        assert "at least 14 days" in advance_results[0].message
+
+    domestic_results = validate_canonical("International Falls, MN", "56649")
+    assert all(result.code != "ADV-001" for result in domestic_results)
+
+
+@pytest.mark.parametrize(
+    "destination",
+    ["International Falls, MN", "Chicago, IL", "New Canada, ME", "International Falls, MN 56649"],
 )
 def test_shipped_advance_booking_rule_does_not_flag_international_falls_mn(
     destination: str,

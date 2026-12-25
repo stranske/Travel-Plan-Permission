@@ -82,5 +82,7 @@ errors without placeholder output. Capture pytest output with the PR validation 
 
 * Batch exports support up to **100** expense reports.
 * CSV output is UTF-8 encoded with a header row.
-* Excel amounts are formatted with currency number formatting for rapid review.
+* Excel amounts use per-line ISO currency number formatting (`$#,##0.00` for `USD`,
+  `[$CAD ]#,##0.00` for `CAD`, and the same pattern for other codes) so foreign amounts
+  are not displayed with a US-dollar symbol.
 * The expense portal is export-only for now; direct accounting-system writes remain out of scope.
