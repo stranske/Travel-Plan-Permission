@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock
@@ -28,6 +29,7 @@ import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 
 from travel_plan_permission import (
     audit,
@@ -6841,3 +6843,80 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
     assert ".github/workflows/*" not in implementation_notes_window
     assert ".github/workflows/ci.yml" in implementation_notes_window
     assert "orchestration" in implementation_notes_window
+
+
+def test_hotel_nights_vs_trip_span_surfaces_notice(monkeypatch) -> None:
+    _set_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+
+    depart_date = date.today() + timedelta(days=21)
+    return_date = depart_date + timedelta(days=3)
+
+    def _draft_payload(nights: str) -> dict[str, str]:
+        payload = _portal_form_payload()
+        payload.update(
+            {
+                "depart_date": depart_date.isoformat(),
+                "return_date": return_date.isoformat(),
+                "hotel.nightly_rate": "189.00",
+                "hotel.nights": nights,
+            }
+        )
+        return payload
+
+    form_response = client.get("/portal/draft/new", headers=AUTH_HEADER)
+    assert form_response.status_code == 200
+    assert 'name="hotel.nights"' in form_response.text
+    assert "workbook uses trip date span" in form_response.text
+
+    # Mismatch cases: 2 nights < 3-night span, and 5 nights > 3-night span.
+    for entered_nights, expected_entered_total in (("2", "$378.00"), ("5", "$945.00")):
+        draft_id, _location = _create_portal_draft(client, payload=_draft_payload(entered_nights))
+        review_response = _get_portal_review(client, draft_id)
+        assert review_response.status_code == 200
+        assert 'data-notice="lodging-nights-mismatch"' in review_response.text
+        assert "Workbook lodging-nights mismatch" in review_response.text
+        assert "3 nights" in review_response.text
+        assert f"{entered_nights} nights" in review_response.text
+        assert "$567.00" in review_response.text
+        assert expected_entered_total in review_response.text
+        assert "BUD-001" in review_response.text
+
+        draft = store.lookup_portal_draft(draft_id)
+        assert draft is not None
+        review_state = http_service.portal_review_state_for_persisted_draft(
+            draft,
+            store,
+            required_fields=http_service._PORTAL_REQUIRED_FIELDS,
+            canonical_payload_builder=http_service._canonical_payload_from_answers,
+            generate_artifacts=False,
+        )
+        assert review_state.trip_plan is not None
+        expected_lodging = Decimal("189.00") * Decimal(entered_nights)
+        assert (
+            review_state.trip_plan.expense_breakdown[http_service.ExpenseCategory.LODGING]
+            == expected_lodging
+        )
+        assert "BUD-001" not in review_state.policy_blocking_codes
+
+        itinerary = client.get(
+            f"/portal/review/{draft_id}/artifacts/itinerary",
+            headers=AUTH_HEADER,
+        )
+        assert itinerary.status_code == 200
+        workbook = load_workbook(io.BytesIO(itinerary.content), data_only=False)
+        try:
+            sheet = workbook["Itinerary Form"]
+            assert sheet["O36"].value == "=+$M$8-$M$7"
+            assert sheet["O39"].value == "=K36*O36"
+            assert sheet["K36"].value == 189.0
+        finally:
+            workbook.close()
+
+    # Matching case: 3 nights == 3-night span emits no mismatch notice.
+    matching_draft_id, _location = _create_portal_draft(client, payload=_draft_payload("3"))
+    matching_review = _get_portal_review(client, matching_draft_id)
+    assert matching_review.status_code == 200
+    assert 'data-notice="lodging-nights-mismatch"' not in matching_review.text
+    assert "mismatch" not in matching_review.text.lower()
