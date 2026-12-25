@@ -2053,7 +2053,7 @@ def test_expense_portal_resolves_linkage_via_exception_request_store(
         ),
     )
     raw = store.exception_requests_by_draft_id[portal_draft.draft_id][0]
-    raw.status = http_service.ExceptionStatus.APPROVED
+    raw.status = ExceptionStatus.APPROVED
     payload = _expense_form_payload()
     payload["approved_request_id"] = portal_draft.draft_id
     client = TestClient(create_app(store), headers=expense_auth_header)
@@ -2071,14 +2071,14 @@ def test_expense_portal_resolves_linkage_via_exception_request_store(
 @pytest.mark.parametrize(
     "exception_status",
     [
-        http_service.ExceptionStatus.PENDING,
-        http_service.ExceptionStatus.REJECTED,
-        http_service.ExceptionStatus.WITHDRAWN,
+        ExceptionStatus.PENDING,
+        ExceptionStatus.REJECTED,
+        ExceptionStatus.WITHDRAWN,
     ],
 )
 def test_expense_portal_blocks_export_when_exception_request_unapproved(
     expense_auth_header,
-    exception_status: http_service.ExceptionStatus,
+    exception_status: ExceptionStatus,
 ) -> None:
     store = PlannerProposalStore()
     portal_draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
@@ -2116,7 +2116,7 @@ def _seed_exception_request(
     *,
     traveler_name: str = "Alex Rivera",
     trip_id: str = "TRIP-410",
-    status: http_service.ExceptionStatus = http_service.ExceptionStatus.APPROVED,
+    status: ExceptionStatus = ExceptionStatus.APPROVED,
     justification: str = "Reimbursement cycle requires the prior advance-booking exception.",
 ) -> str:
     portal_draft = store.save_portal_draft({"traveler_name": traveler_name, "trip_id": trip_id})
@@ -2136,7 +2136,7 @@ def _seed_exception_request(
 
 def test_expense_linkage_validation_marks_unapproved_exception_as_export_blocking() -> None:
     store = PlannerProposalStore()
-    draft_id = _seed_exception_request(store, status=http_service.ExceptionStatus.REJECTED)
+    draft_id = _seed_exception_request(store, status=ExceptionStatus.REJECTED)
     answers = _expense_form_payload()
     answers["approved_request_id"] = draft_id
 
@@ -2166,13 +2166,13 @@ def test_expense_linkage_validation_marks_missing_linkage_as_export_blocking() -
 @pytest.mark.parametrize(
     "exception_status",
     [
-        http_service.ExceptionStatus.PENDING,
-        http_service.ExceptionStatus.REJECTED,
-        http_service.ExceptionStatus.WITHDRAWN,
+        ExceptionStatus.PENDING,
+        ExceptionStatus.REJECTED,
+        ExceptionStatus.WITHDRAWN,
     ],
 )
 def test_expense_linkage_validation_marks_unapproved_exception_statuses_as_export_blocking(
-    exception_status: http_service.ExceptionStatus,
+    exception_status: ExceptionStatus,
 ) -> None:
     store = PlannerProposalStore()
     draft_id = _seed_exception_request(store, status=exception_status)
@@ -2267,7 +2267,7 @@ def test_expense_review_state_blocks_artifacts_when_manager_review_unapproved() 
 
 def test_expense_review_state_blocks_artifacts_when_exception_request_rejected() -> None:
     store = PlannerProposalStore()
-    draft_id = _seed_exception_request(store, status=http_service.ExceptionStatus.REJECTED)
+    draft_id = _seed_exception_request(store, status=ExceptionStatus.REJECTED)
     answers = _expense_form_payload()
     answers["approved_request_id"] = draft_id
 
@@ -2288,13 +2288,13 @@ def test_expense_review_state_blocks_artifacts_when_exception_request_rejected()
 @pytest.mark.parametrize(
     "exception_status",
     [
-        http_service.ExceptionStatus.PENDING,
-        http_service.ExceptionStatus.REJECTED,
-        http_service.ExceptionStatus.WITHDRAWN,
+        ExceptionStatus.PENDING,
+        ExceptionStatus.REJECTED,
+        ExceptionStatus.WITHDRAWN,
     ],
 )
 def test_expense_review_state_blocks_artifacts_when_exception_request_unapproved(
-    exception_status: http_service.ExceptionStatus,
+    exception_status: ExceptionStatus,
 ) -> None:
     store = PlannerProposalStore()
     draft_id = _seed_exception_request(store, status=exception_status)
