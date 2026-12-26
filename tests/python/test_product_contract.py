@@ -36,7 +36,9 @@ def _assert_product_contract(text: str) -> None:
     delimiter = [cell.strip() for cell in table_lines[1].strip().strip("|").split("|")]
     assert len(header) == len(delimiter) == 5, "Core functions table needs five columns"
     assert header[0] == "id", "Core functions table must start with the id column"
-    assert header[-1] == "status (live probe)", "Core functions status header must use the neutral live probe label"
+    assert (
+        header[-1] == "status (live probe)"
+    ), "Core functions status header must use the neutral live probe label"
     assert all(
         re.fullmatch(r":?-+:?", cell) for cell in delimiter
     ), "Core functions table delimiter must contain hyphens and optional colons"
@@ -109,9 +111,16 @@ def _assert_product_contract(text: str) -> None:
     assert (
         "unapproved returns 400 without saving an expense draft" in expense[3]
     ), "PP9 must describe the rejected-linkage outcome"
+    assert (
+        "non-reimbursable keywords return 400 without CSV/XLSX" in expense[3]
+    ), "PP9 must describe non-reimbursable export blocking"
+    assert (
+        "non-reimbursable" in expense[1].casefold()
+    ), "PP9 must describe non-reimbursable expense blocking"
     for test_name in (
         "test_expense_portal_generates_exports_and_policy_warning",
         "test_expense_portal_blocks_export_when_linkage_not_approved",
+        "test_expense_review_blocks_non_reimbursable_items",
     ):
         assert (
             f"`tests/python/test_http_service.py::{test_name}`" in expense[3]
@@ -235,6 +244,8 @@ def test_product_contract_rejects_duplicate_expense_row() -> None:
         "unapproved returns 400 without saving an expense draft",
         "tests/python/test_http_service.py::test_expense_portal_generates_exports_and_policy_warning",
         "tests/python/test_http_service.py::test_expense_portal_blocks_export_when_linkage_not_approved",
+        "tests/python/test_http_service.py::test_expense_review_blocks_non_reimbursable_items",
+        "non-reimbursable keywords return 400 without CSV/XLSX",
     ],
 )
 def test_product_contract_rejects_missing_expense_content(required_content: str) -> None:
