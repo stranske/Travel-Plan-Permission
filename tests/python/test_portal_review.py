@@ -175,6 +175,118 @@ def test_portal_validation_state_rejects_conflicting_fare_pairs() -> None:
     assert any("Conflicting fare fields" in message for message in state.validation_errors)
 
 
+@pytest.mark.parametrize("bad_amount", ["Infinity", "-Infinity", "NaN", "1e30", "invalid", True])
+def test_portal_decimal_answer_rejects_non_finite_and_unquantizable(bad_amount: object) -> None:
+    assert portal_review._portal_decimal_answer(bad_amount) is None
+
+
+def test_portal_decimal_answer_accepts_ordinary_fare() -> None:
+    from decimal import Decimal
+
+    assert portal_review._portal_decimal_answer("430.5") == Decimal("430.50")
+    assert portal_review._portal_decimal_answer(430) == Decimal("430.00")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("   ", False),
+        ("invalid", True),
+        ("Infinity", True),
+        ("1e30", True),
+        ("430.00", True),
+        (False, True),
+    ],
+)
+def test_is_provided_portal_fare(value: object, expected: bool) -> None:
+    assert portal_review._is_provided_portal_fare(value) is expected
+
+
+@pytest.mark.parametrize(
+    ("invalid_field", "valid_field", "valid_value"),
+    [
+        ("lowest_cost_roundtrip", "lowest_fare", "430.00"),
+        ("lowest_fare", "lowest_cost_roundtrip", "430.00"),
+        ("flight_pref_outbound.roundtrip_cost", "selected_fare", "455.25"),
+        ("selected_fare", "flight_pref_outbound.roundtrip_cost", "455.25"),
+    ],
+)
+def test_align_portal_fare_answers_never_overwrites_invalid_provided_fare(
+    invalid_field: str, valid_field: str, valid_value: str
+) -> None:
+    aligned = portal_review._align_portal_fare_answers(
+        {invalid_field: "invalid", valid_field: valid_value}
+    )
+    assert aligned[invalid_field] == "invalid"
+    assert aligned[valid_field] == valid_value
+
+
+@pytest.mark.parametrize("bad_amount", ["invalid", "Infinity", "1e30"])
+@pytest.mark.parametrize(
+    "fare_field",
+    [
+        "flight_pref_outbound.roundtrip_cost",
+        "selected_fare",
+        "lowest_cost_roundtrip",
+        "lowest_fare",
+    ],
+)
+def test_portal_fare_field_conflicts_flags_invalid_provided_fares(
+    fare_field: str, bad_amount: str
+) -> None:
+    errors = portal_review._portal_fare_field_conflicts({fare_field: bad_amount})
+    assert errors == [f"Invalid fare value for {fare_field}."]
+
+
+def test_portal_fare_field_conflicts_ignores_blank_fares() -> None:
+    assert (
+        portal_review._portal_fare_field_conflicts({"selected_fare": "  ", "lowest_fare": ""}) == []
+    )
+
+
+@pytest.mark.parametrize("bad_amount", ["Infinity", "1e30", "invalid"])
+def test_portal_validation_state_rejects_invalid_fare_without_raising(bad_amount: str) -> None:
+    from travel_plan_permission.http_service import (
+        _PORTAL_REQUIRED_FIELDS,
+        _canonical_payload_from_answers,
+    )
+
+    state = portal_review.portal_validation_state(
+        {**_portal_form_payload(), "lowest_cost_roundtrip": bad_amount},
+        required_fields=_PORTAL_REQUIRED_FIELDS,
+        canonical_payload_builder=_canonical_payload_from_answers,
+    )
+    assert state.canonical_plan is None
+    assert "Invalid fare value for lowest_cost_roundtrip." in state.validation_errors
+
+
+@pytest.mark.parametrize(
+    ("itinerary_value", "policy_value"),
+    [("invalid", "430.00"), ("430.00", "invalid")],
+)
+def test_portal_validation_state_flags_mixed_invalid_and_valid_fare_pair(
+    itinerary_value: str, policy_value: str
+) -> None:
+    from travel_plan_permission.http_service import (
+        _PORTAL_REQUIRED_FIELDS,
+        _canonical_payload_from_answers,
+    )
+
+    state = portal_review.portal_validation_state(
+        {
+            **_portal_form_payload(),
+            "lowest_cost_roundtrip": itinerary_value,
+            "lowest_fare": policy_value,
+        },
+        required_fields=_PORTAL_REQUIRED_FIELDS,
+        canonical_payload_builder=_canonical_payload_from_answers,
+    )
+    assert state.canonical_plan is None
+    assert any(message.startswith("Invalid fare value for") for message in state.validation_errors)
+
+
 def test_workbook_is_not_generated_for_a_blocking_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
     _set_runtime_env(monkeypatch)
     monkeypatch.setattr(

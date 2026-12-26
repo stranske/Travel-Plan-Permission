@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
@@ -40,21 +40,32 @@ _PORTAL_FARE_FIELD_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _portal_decimal_answer(value: object) -> Decimal | None:
+def _is_provided_portal_fare(value: object) -> bool:
+    """Return False only for an absent or blank fare entry; invalid values count as provided."""
+
     if value is None:
+        return False
+    return not (isinstance(value, str) and not value.strip())
+
+
+def _portal_decimal_answer(value: object) -> Decimal | None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
-        amount = value
+        raw = value
     elif isinstance(value, int | float):
-        amount = Decimal(str(value))
+        raw = Decimal(str(value))
     elif isinstance(value, str):
-        try:
-            amount = Decimal(value)
-        except Exception:
-            return None
+        raw = None
     else:
         return None
-    return amount.quantize(Decimal("0.01"))
+    try:
+        amount = raw if raw is not None else Decimal(str(value).strip())
+        if not amount.is_finite():
+            return None
+        return amount.quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        return None
 
 
 def _reconcile_portal_fare_posted_fields(
@@ -81,17 +92,29 @@ def _align_portal_fare_answers(answers: dict[str, object]) -> dict[str, object]:
     for itinerary_field, policy_field in _PORTAL_FARE_FIELD_PAIRS:
         itinerary_amount = _portal_decimal_answer(aligned.get(itinerary_field))
         policy_amount = _portal_decimal_answer(aligned.get(policy_field))
-        if itinerary_amount is not None and policy_amount is None:
+        if (
+            itinerary_amount is not None
+            and policy_amount is None
+            and not _is_provided_portal_fare(aligned.get(policy_field))
+        ):
             aligned[policy_field] = aligned[itinerary_field]
-        elif policy_amount is not None and itinerary_amount is None:
+        elif (
+            policy_amount is not None
+            and itinerary_amount is None
+            and not _is_provided_portal_fare(aligned.get(itinerary_field))
+        ):
             aligned[itinerary_field] = aligned[policy_field]
     return aligned
 
 
 def _portal_fare_field_conflicts(answers: dict[str, object]) -> list[str]:
-    """Flag disagreeing canonical itinerary fares vs policy-readiness fare answers."""
+    """Flag invalid provided fares and disagreeing itinerary vs policy fares."""
 
     errors: list[str] = []
+    for fare_field in (field for pair in _PORTAL_FARE_FIELD_PAIRS for field in pair):
+        fare_value = answers.get(fare_field)
+        if _is_provided_portal_fare(fare_value) and _portal_decimal_answer(fare_value) is None:
+            errors.append(f"Invalid fare value for {fare_field}.")
     for itinerary_field, policy_field in _PORTAL_FARE_FIELD_PAIRS:
         itinerary_amount = _portal_decimal_answer(answers.get(itinerary_field))
         policy_amount = _portal_decimal_answer(answers.get(policy_field))

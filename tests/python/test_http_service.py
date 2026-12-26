@@ -2750,6 +2750,53 @@ def test_draft_correction_reconciles_stale_policy_fare_before_validation(
     store.close()
 
 
+@pytest.mark.parametrize(
+    ("itinerary_field", "policy_field"),
+    [
+        ("flight_pref_outbound.roundtrip_cost", "selected_fare"),
+        ("lowest_cost_roundtrip", "lowest_fare"),
+    ],
+)
+def test_draft_correction_clears_blank_itinerary_fare_and_stale_policy_counterpart(
+    monkeypatch, tmp_path, itinerary_field: str, policy_field: str
+) -> None:
+    """Blanking an itinerary fare while omitting its policy twin must drop both keys."""
+    _set_bootstrap_runtime_env(monkeypatch)
+    store = PlannerProposalStore(state_path=tmp_path / "fare-edit-blank.sqlite3")
+    client = TestClient(create_app(store))
+    traveler = _bootstrap_auth_header(
+        subject="traveler", permissions=(Permission.VIEW, Permission.CREATE)
+    )
+    manager = _bootstrap_auth_header(
+        subject="manager", permissions=(Permission.VIEW, Permission.APPROVE)
+    )
+    payload = _portal_form_payload()
+    draft_id = _draft_in_changes_requested(client, store, payload, traveler, manager)
+    draft = store.lookup_portal_draft(draft_id)
+    assert draft is not None
+    assert itinerary_field in draft.answers
+    assert policy_field in draft.answers
+    browser_post = {
+        key: value
+        for key, value in payload.items()
+        if key not in {"selected_fare", "lowest_fare", itinerary_field}
+    }
+    browser_post[itinerary_field] = ""
+
+    edited = client.post(
+        f"/portal/draft/{draft_id}/edit",
+        headers=traveler,
+        data=browser_post,
+        follow_redirects=False,
+    )
+
+    assert edited.status_code == 303, edited.text
+    answers = store.lookup_portal_draft(draft_id).answers
+    assert itinerary_field not in answers
+    assert policy_field not in answers
+    store.close()
+
+
 def test_draft_correction_rejects_conflicting_fare_fields(monkeypatch, tmp_path) -> None:
     """Correction posts with disagreeing itinerary and policy fares must not save."""
     _set_bootstrap_runtime_env(monkeypatch)
@@ -7824,3 +7871,71 @@ def test_hotel_nights_vs_trip_span_surfaces_notice(monkeypatch) -> None:
     assert 'data-notice="lodging-nights-mismatch"' not in matching_review.text
     assert "mismatch" not in matching_review.text.lower()
     assert _review_state_for(matching_draft_id).lodging_nights_notice is None
+
+
+@pytest.mark.parametrize("bad_amount", ["Infinity", "-Infinity", "NaN", "1e30"])
+@pytest.mark.parametrize(
+    "fare_field",
+    [
+        "flight_pref_outbound.roundtrip_cost",
+        "selected_fare",
+        "lowest_cost_roundtrip",
+        "lowest_fare",
+    ],
+)
+def test_non_finite_or_overflow_fare_returns_validation_feedback(
+    monkeypatch, fare_field: str, bad_amount: str
+) -> None:
+    """Non-finite and unquantizable fares must return 400 feedback, not raise."""
+    _set_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+    payload = _portal_form_payload()
+    payload[fare_field] = bad_amount
+
+    response = client.post("/portal/draft", data=payload)
+
+    assert response.status_code == 400
+    assert 'data-template="validation-feedback"' in response.text
+    assert f"Invalid fare value for {fare_field}." in response.text
+    assert store.portal_drafts_by_id == {}
+
+
+@pytest.mark.parametrize(
+    ("itinerary_field", "policy_field", "valid_value"),
+    [
+        ("lowest_cost_roundtrip", "lowest_fare", "430.00"),
+        ("flight_pref_outbound.roundtrip_cost", "selected_fare", "455.25"),
+    ],
+)
+@pytest.mark.parametrize("invalid_side", ["itinerary", "policy"])
+def test_mixed_invalid_and_valid_fare_pair_is_rejected_without_saving(
+    monkeypatch, itinerary_field: str, policy_field: str, valid_value: str, invalid_side: str
+) -> None:
+    """An invalid fare must not be silently overwritten by its valid counterpart."""
+    _set_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+    payload = _portal_form_payload()
+    invalid_field = itinerary_field if invalid_side == "itinerary" else policy_field
+    valid_field = policy_field if invalid_side == "itinerary" else itinerary_field
+    payload[invalid_field] = "invalid"
+    payload[valid_field] = valid_value
+
+    response = client.post("/portal/draft", data=payload)
+
+    assert response.status_code == 400
+    assert 'data-template="validation-feedback"' in response.text
+    assert f"Invalid fare value for {invalid_field}." in response.text
+    assert store.portal_drafts_by_id == {}
+
+
+def test_ordinary_fare_values_still_save_draft(monkeypatch) -> None:
+    _set_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    client = TestClient(create_app(store))
+
+    response = client.post("/portal/draft", data=_portal_form_payload(), follow_redirects=False)
+
+    assert response.status_code == 303
+    assert len(store.portal_drafts_by_id) == 1
