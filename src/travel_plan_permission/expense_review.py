@@ -129,6 +129,7 @@ def _build_report_with_non_reimbursable_policy(
 
     expenses = [expense]
     non_reimbursable_result: PolicyResult | None
+    policy_load_failed = False
     try:
         non_reimbursable_result = _evaluate_non_reimbursable_rule(expenses)
     except FileNotFoundError:
@@ -136,11 +137,19 @@ def _build_report_with_non_reimbursable_policy(
             "Policy configuration is unavailable; expense policy review cannot be completed."
         )
         non_reimbursable_result = None
+        policy_load_failed = True
     except yaml.YAMLError:
         validation_errors.append(
             "Policy configuration is not valid YAML; expense policy review cannot be completed."
         )
         non_reimbursable_result = None
+        policy_load_failed = True
+    except InvalidOperation:
+        validation_errors.append(
+            "Policy configuration contains invalid numeric values; expense policy review cannot be completed."
+        )
+        non_reimbursable_result = None
+        policy_load_failed = True
 
     policy_blocks_export = (
         non_reimbursable_result is not None
@@ -157,6 +166,12 @@ def _build_report_with_non_reimbursable_policy(
             expenses=expenses,
         )
     )
+    if policy_load_failed:
+        flagged_report = expense_report.model_copy(
+            update={"approval_status": ApprovalStatus.FLAGGED}
+        )
+        return flagged_report, {}
+
     if policy_blocks_export:
         assert non_reimbursable_result is not None
         validation_errors.append(non_reimbursable_result.message)
@@ -167,6 +182,15 @@ def _build_report_with_non_reimbursable_policy(
             update={"approval_status": ApprovalStatus.FLAGGED}
         )
         return flagged_report, {}
+
+    if (
+        non_reimbursable_result is not None
+        and not non_reimbursable_result.passed
+        and non_reimbursable_result.severity != Severity.BLOCKING
+    ):
+        review_warnings.append(
+            "Policy warning (non_reimbursable): " + non_reimbursable_result.message
+        )
 
     if expense_report.approval_status == ApprovalStatus.FLAGGED:
         review_warnings.append(

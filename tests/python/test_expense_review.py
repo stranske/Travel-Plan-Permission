@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pytest
@@ -134,8 +134,8 @@ def test_build_report_records_error_when_policy_config_missing(
         artifact_builder=lambda **_: {"csv": "ok"},
     )
 
-    assert report.approval_status in {ApprovalStatus.AUTO_APPROVED, ApprovalStatus.FLAGGED}
-    assert artifacts == {"csv": "ok"}
+    assert report.approval_status == ApprovalStatus.FLAGGED
+    assert artifacts == {}
     assert any("Policy configuration is unavailable" in error for error in validation_errors)
     assert review_warnings == []
 
@@ -149,16 +149,130 @@ def test_build_report_records_error_when_policy_config_invalid_yaml(
     monkeypatch.setattr(expense_review.PolicyEngine, "from_file", staticmethod(_raise_yaml))
     validation_errors: list[str] = []
 
-    _build_report_with_non_reimbursable_policy(
+    _report, artifacts = _build_report_with_non_reimbursable_policy(
         draft_id="draft-policy-invalid",
         expense=_reimbursable_meal_expense(),
         answers={"trip_id": "TRIP-1", "traveler_name": "Traveler", "cost_center": ""},
         validation_errors=validation_errors,
         review_warnings=[],
-        artifact_builder=lambda **_: {},
+        artifact_builder=lambda **_: {"csv": "unexpected"},
     )
 
+    assert _report.approval_status == ApprovalStatus.FLAGGED
+    assert artifacts == {}
     assert any("not valid YAML" in error for error in validation_errors)
+
+
+def test_build_report_records_error_when_policy_config_has_invalid_decimal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _raise_invalid(_: object = None) -> PolicyEngine:
+        raise InvalidOperation("invalid fare_comparison threshold")
+
+    monkeypatch.setattr(expense_review.PolicyEngine, "from_file", staticmethod(_raise_invalid))
+    validation_errors: list[str] = []
+
+    report, artifacts = _build_report_with_non_reimbursable_policy(
+        draft_id="draft-policy-bad-decimal",
+        expense=_reimbursable_meal_expense(),
+        answers={"trip_id": "TRIP-1", "traveler_name": "Traveler", "cost_center": ""},
+        validation_errors=validation_errors,
+        review_warnings=[],
+        artifact_builder=lambda **_: {"csv": "unexpected"},
+    )
+
+    assert report.approval_status == ApprovalStatus.FLAGGED
+    assert artifacts == {}
+    assert any("invalid numeric values" in error for error in validation_errors)
+
+
+def test_build_report_adds_advisory_warning_for_non_blocking_non_reimbursable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy_yaml = """
+rules:
+  non_reimbursable:
+    blocked_keywords: [liquor]
+    severity: advisory
+"""
+    advisory_engine = PolicyEngine.from_yaml(policy_yaml)
+
+    def _from_file(_: object = None) -> PolicyEngine:
+        return advisory_engine
+
+    monkeypatch.setattr(expense_review.PolicyEngine, "from_file", staticmethod(_from_file))
+    liquor_expense = ExpenseItem(
+        category=ExpenseCategory.MEALS,
+        description="Hotel bar wine and liquor",
+        amount=Decimal("19.00"),
+        expense_date=date.today(),
+    )
+    review_warnings: list[str] = []
+
+    report, artifacts = _build_report_with_non_reimbursable_policy(
+        draft_id="draft-advisory",
+        expense=liquor_expense,
+        answers={"trip_id": "TRIP-1", "traveler_name": "Traveler", "cost_center": ""},
+        validation_errors=[],
+        review_warnings=review_warnings,
+        artifact_builder=lambda **_: {"csv": "ok"},
+    )
+
+    assert artifacts == {"csv": "ok"}
+    assert any("Policy warning (non_reimbursable)" in warning for warning in review_warnings)
+    assert not any("Policy block (non_reimbursable)" in warning for warning in review_warnings)
+
+
+def test_build_report_respects_configured_non_reimbursable_keywords(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy_yaml = """
+rules:
+  non_reimbursable:
+    blocked_keywords: [souvenir]
+    severity: blocking
+"""
+    custom_engine = PolicyEngine.from_yaml(policy_yaml)
+
+    def _from_file(_: object = None) -> PolicyEngine:
+        return custom_engine
+
+    monkeypatch.setattr(expense_review.PolicyEngine, "from_file", staticmethod(_from_file))
+    answers = {"trip_id": "TRIP-1", "traveler_name": "Traveler", "cost_center": ""}
+
+    souvenir_expense = ExpenseItem(
+        category=ExpenseCategory.MEALS,
+        description="Conference souvenir mug",
+        amount=Decimal("12.00"),
+        expense_date=date.today(),
+    )
+    blocked_report, blocked_artifacts = _build_report_with_non_reimbursable_policy(
+        draft_id="draft-souvenir",
+        expense=souvenir_expense,
+        answers=answers,
+        validation_errors=[],
+        review_warnings=[],
+        artifact_builder=lambda **_: {"csv": "blocked"},
+    )
+    assert blocked_report.approval_status == ApprovalStatus.FLAGGED
+    assert blocked_artifacts == {}
+
+    liquor_expense = ExpenseItem(
+        category=ExpenseCategory.MEALS,
+        description="Hotel bar wine and liquor",
+        amount=Decimal("19.00"),
+        expense_date=date.today(),
+    )
+    allowed_report, allowed_artifacts = _build_report_with_non_reimbursable_policy(
+        draft_id="draft-liquor",
+        expense=liquor_expense,
+        answers=answers,
+        validation_errors=[],
+        review_warnings=[],
+        artifact_builder=lambda **_: {"csv": "allowed"},
+    )
+    assert allowed_artifacts == {"csv": "allowed"}
+    assert allowed_report.approval_status == ApprovalStatus.AUTO_APPROVED
 
 
 def _receipt(*, total: str) -> Receipt:
