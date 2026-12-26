@@ -12,7 +12,12 @@ from pydantic import ValidationError
 
 from .canonical import canonical_trip_plan_to_model
 from .planner_auth import PlannerAuthMode
-from .portal_review import _apply_policy_answers, _review_validation_errors, portal_validation_state
+from .portal_review import (
+    _apply_policy_answers,
+    _reconcile_portal_fare_posted_fields,
+    _review_validation_errors,
+    portal_validation_state,
+)
 from .security import Permission
 
 if TYPE_CHECKING:
@@ -94,10 +99,17 @@ def register_portal_draft_edit_routes(app: FastAPI, proposal_store: PlannerPropo
         # Fields the form did not post keep their stored values; posted fields,
         # including ones cleared to blank, replace them.
         posted_fields = set(parse_qs(body.decode("utf-8"), keep_blank_values=True))
-        answers = {
-            **{name: value for name, value in draft.answers.items() if name not in posted_fields},
-            **service._portal_answers_from_encoded_body(body),
-        }
+        answers = _reconcile_portal_fare_posted_fields(
+            {
+                **{
+                    name: value
+                    for name, value in draft.answers.items()
+                    if name not in posted_fields
+                },
+                **service._portal_answers_from_encoded_body(body),
+            },
+            posted_fields,
+        )
         review = portal_validation_state(
             answers,
             required_fields=service._PORTAL_REQUIRED_FIELDS,
@@ -111,7 +123,7 @@ def register_portal_draft_edit_routes(app: FastAPI, proposal_store: PlannerPropo
             try:
                 _apply_policy_answers(
                     canonical_trip_plan_to_model(review.canonical_plan),
-                    answers,
+                    review.answers,
                 )
             except ValidationError as exc:
                 review = replace(review, validation_errors=_review_validation_errors(exc))
@@ -133,7 +145,7 @@ def register_portal_draft_edit_routes(app: FastAPI, proposal_store: PlannerPropo
             return response
         proposal_store.update_portal_draft_for_changes_requested(
             draft_id,
-            answers,
+            review.answers,
             auth_context=auth_context,
             base_answers=draft.answers,
         )

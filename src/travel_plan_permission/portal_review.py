@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
@@ -32,6 +32,102 @@ from .prompt_flow import build_output_bundle, generate_questions, required_field
 
 if TYPE_CHECKING:
     from .review_workflow import ReviewRequest
+
+
+_PORTAL_FARE_FIELD_PAIRS: tuple[tuple[str, str], ...] = (
+    ("flight_pref_outbound.roundtrip_cost", "selected_fare"),
+    ("lowest_cost_roundtrip", "lowest_fare"),
+)
+
+
+def _is_provided_portal_fare(value: object) -> bool:
+    """Return False only for an absent or blank fare entry; invalid values count as provided."""
+
+    if value is None:
+        return False
+    return not (isinstance(value, str) and not value.strip())
+
+
+def _portal_decimal_answer(value: object) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        raw = value
+    elif isinstance(value, int | float):
+        raw = Decimal(str(value))
+    elif isinstance(value, str):
+        raw = None
+    else:
+        return None
+    try:
+        amount = raw if raw is not None else Decimal(str(value).strip())
+        if not amount.is_finite():
+            return None
+        return amount.quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _reconcile_portal_fare_posted_fields(
+    answers: dict[str, object],
+    posted_fields: set[str],
+) -> dict[str, object]:
+    """Drop stale mirrored fare keys when the form posted only one side of a pair."""
+
+    reconciled = dict(answers)
+    for itinerary_field, policy_field in _PORTAL_FARE_FIELD_PAIRS:
+        itinerary_posted = itinerary_field in posted_fields
+        policy_posted = policy_field in posted_fields
+        if itinerary_posted and not policy_posted:
+            reconciled.pop(policy_field, None)
+        elif policy_posted and not itinerary_posted:
+            reconciled.pop(itinerary_field, None)
+    return reconciled
+
+
+def _align_portal_fare_answers(answers: dict[str, object]) -> dict[str, object]:
+    """Mirror a single fare entry across itinerary and policy-readiness answer keys."""
+
+    aligned = dict(answers)
+    for itinerary_field, policy_field in _PORTAL_FARE_FIELD_PAIRS:
+        itinerary_amount = _portal_decimal_answer(aligned.get(itinerary_field))
+        policy_amount = _portal_decimal_answer(aligned.get(policy_field))
+        if (
+            itinerary_amount is not None
+            and policy_amount is None
+            and not _is_provided_portal_fare(aligned.get(policy_field))
+        ):
+            aligned[policy_field] = aligned[itinerary_field]
+        elif (
+            policy_amount is not None
+            and itinerary_amount is None
+            and not _is_provided_portal_fare(aligned.get(itinerary_field))
+        ):
+            aligned[itinerary_field] = aligned[policy_field]
+    return aligned
+
+
+def _portal_fare_field_conflicts(answers: dict[str, object]) -> list[str]:
+    """Flag invalid provided fares and disagreeing itinerary vs policy fares."""
+
+    errors: list[str] = []
+    for fare_field in (field for pair in _PORTAL_FARE_FIELD_PAIRS for field in pair):
+        fare_value = answers.get(fare_field)
+        if _is_provided_portal_fare(fare_value) and _portal_decimal_answer(fare_value) is None:
+            errors.append(f"Invalid fare value for {fare_field}.")
+    for itinerary_field, policy_field in _PORTAL_FARE_FIELD_PAIRS:
+        itinerary_amount = _portal_decimal_answer(answers.get(itinerary_field))
+        policy_amount = _portal_decimal_answer(answers.get(policy_field))
+        if (
+            itinerary_amount is not None
+            and policy_amount is not None
+            and itinerary_amount != policy_amount
+        ):
+            errors.append(
+                f"Conflicting fare fields: {itinerary_field} is {itinerary_amount} "
+                f"but {policy_field} is {policy_amount}."
+            )
+    return errors
 
 
 _POLICY_ANSWER_FIELDS: tuple[str, ...] = (
@@ -176,6 +272,7 @@ def portal_validation_state(
     required_fields: tuple[str, ...],
     canonical_payload_builder: Callable[[dict[str, object]], dict[str, object]],
 ) -> PortalReviewState:
+    answers = _align_portal_fare_answers(answers)
     missing_fields = required_field_gaps(answers, required_fields=required_fields)
     next_questions: list[dict[str, object]] = [
         {
@@ -185,11 +282,11 @@ def portal_validation_state(
         }
         for question in generate_questions(answers, max_questions=4)
     ]
-    validation_errors: list[str] = []
+    validation_errors: list[str] = _portal_fare_field_conflicts(answers)
     canonical_payload: dict[str, object] | None = None
     canonical_plan: CanonicalTripPlan | None = None
 
-    if not missing_fields:
+    if not missing_fields and not validation_errors:
         canonical_payload = canonical_payload_builder(answers)
         try:
             canonical_plan = CanonicalTripPlan.model_validate(canonical_payload)
@@ -228,6 +325,7 @@ def portal_review_state(
         required_fields=required_fields,
         canonical_payload_builder=canonical_payload_builder,
     )
+    answers = validation_state.answers
     missing_fields = validation_state.missing_fields
     next_questions = validation_state.next_questions
     validation_errors = validation_state.validation_errors
