@@ -14,6 +14,7 @@ from travel_plan_permission.http_service import (
     ExceptionRequest,
     ExceptionType,
     PlannerProposalStore,
+    ReviewAction,
     ReviewRequest,
     ReviewStatus,
 )
@@ -435,3 +436,53 @@ def test_validate_expense_linkage_enforces_traveler_and_status_for_evicted_reque
         f"Approved request id '{pending_request_id}' was found in the manager_review store "
         "but its status is 'pending_manager_review', not approved.",
     )
+
+
+def test_resolve_expense_linkage_tracks_post_eviction_manager_approval() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    request_id = "req-evicted-approved-later"
+    _record_submission_response(store, draft.draft_id, request_id=request_id)
+    review = _seed_manager_review(
+        store,
+        review_id="rev-evicted-approved-later",
+        draft_id=draft.draft_id,
+        status=ReviewStatus.PENDING_MANAGER_REVIEW,
+    )
+
+    for index in range(_PORTAL_MAX_DRAFTS):
+        store.save_portal_draft({"traveler_name": f"Newer Traveler {index}"})
+
+    assert store.lookup_portal_draft(draft.draft_id) is None
+
+    before_approval = resolve_expense_linkage(store, request_id)
+    assert before_approval is not None
+    assert before_approval.kind == "manager_review"
+    assert before_approval.status_value == "pending_manager_review"
+    assert before_approval.is_approved is False
+
+    store.apply_manager_review_action(
+        review.review_id,
+        action=ReviewAction.APPROVE,
+        actor_id="manager-1",
+        rationale="Approved after draft eviction.",
+    )
+
+    after_approval = resolve_expense_linkage(store, request_id)
+    assert after_approval is not None
+    assert after_approval.kind == "manager_review"
+    assert after_approval.status_value == "approved"
+    assert after_approval.is_approved is True
+    assert after_approval.traveler_name == "Alex Rivera"
+    assert after_approval.trip_id == "TRIP-410"
+
+    validation = validate_expense_linkage(
+        store,
+        {
+            "approved_request_id": request_id,
+            "traveler_name": "Alex Rivera",
+            "trip_id": "TRIP-410",
+        },
+    )
+    assert validation.blocks_export is False
+    assert validation.errors == ()

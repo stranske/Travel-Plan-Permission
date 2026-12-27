@@ -913,6 +913,78 @@ def test_two_live_service_instances_refresh_and_preserve_drafts(tmp_path):
     reopened.close()
 
 
+def test_two_live_service_instances_resolve_evicted_submission_request_id(tmp_path):
+    from travel_plan_permission.expense_linkage import resolve_expense_linkage
+    from travel_plan_permission.models import TripPlan
+    from travel_plan_permission.policy_api import (
+        PlannerCorrelationId,
+        PlannerProposalOperationResponse,
+        check_trip_plan,
+        get_policy_snapshot,
+    )
+
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "planner_integration"
+        / "proposal_submission.json"
+    )
+    trip_plan = TripPlan.model_validate(json.loads(fixture_path.read_text(encoding="utf-8")))
+    trip_plan = trip_plan.model_copy(
+        update={"trip_id": "TRIP-LIVE-EVICT", "traveler_name": "Alex Rivera"}
+    )
+    timestamp = datetime.now(UTC)
+    request_id = "req-live-evicted"
+
+    path = tmp_path / "service-evicted-linkage.sqlite3"
+    first = PlannerProposalStore(state_path=path)
+    second = PlannerProposalStore(state_path=path)
+    try:
+        draft = first.save_portal_draft(
+            {"traveler_name": "Alex Rivera", "trip_id": "TRIP-LIVE-EVICT"}
+        )
+        first.record_portal_submission(
+            draft.draft_id,
+            PlannerProposalOperationResponse(
+                operation="submit_proposal",
+                submission_status="pending",
+                request_id=request_id,
+                correlation_id=PlannerCorrelationId(value="corr-live-evicted"),
+                transport_pattern="async",
+                result_payload={"trip_id": "TRIP-LIVE-EVICT"},
+                received_at=timestamp,
+            ),
+        )
+        review = http_service.ReviewRequest(
+            review_id="rev-live-evicted",
+            draft_id=draft.draft_id,
+            trip_plan=trip_plan,
+            policy_snapshot=get_policy_snapshot(trip_plan),
+            policy_result=check_trip_plan(trip_plan),
+            status=http_service.ReviewStatus.APPROVED,
+            submitted_at=timestamp,
+            updated_at=timestamp,
+            history=(),
+        )
+        first.manager_reviews.reviews_by_id[review.review_id] = review
+        first.manager_reviews.review_ids_by_draft_id[draft.draft_id] = review.review_id
+        first._persist_state()
+
+        for index in range(_PORTAL_MAX_DRAFTS):
+            first.save_portal_draft({"traveler_name": f"Newer Traveler {index}"})
+
+        assert second.lookup_portal_draft(draft.draft_id) is None
+        resolution = resolve_expense_linkage(second, request_id)
+        assert resolution is not None
+        assert resolution.kind == "manager_review"
+        assert resolution.is_approved is True
+        assert resolution.traveler_name == "Alex Rivera"
+        assert resolution.trip_id == "TRIP-LIVE-EVICT"
+    finally:
+        first.close()
+        second.close()
+
+
 def test_shared_service_operation_preserves_concurrent_writers(tmp_path):
     path = tmp_path / "concurrent-service.sqlite3"
     first = PlannerProposalStore(state_path=path)
