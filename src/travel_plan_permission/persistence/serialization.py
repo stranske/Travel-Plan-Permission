@@ -74,6 +74,9 @@ def serialize_planner_state(
             for review_id, review in store.manager_reviews.reviews_by_id.items()
         },
         "review_ids_by_draft_id": dict(store.manager_reviews.review_ids_by_draft_id),
+        "evicted_submission_draft_ids_by_request_id": dict(
+            store.evicted_submission_draft_ids_by_request_id
+        ),
         "exception_requests_by_draft_id": {
             draft_id: [request.model_dump(mode="json") for request in requests]
             for draft_id, requests in store.exception_requests_by_draft_id.items()

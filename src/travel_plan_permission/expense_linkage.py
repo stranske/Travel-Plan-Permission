@@ -40,6 +40,8 @@ class ExpenseLinkageStore(Protocol):
         self, request_id: str
     ) -> PortalDraft | None: ...
 
+    def lookup_evicted_submission_draft_id(self, request_id: str) -> str | None: ...
+
     def lookup_manager_review_for_draft(self, draft_id: str) -> ReviewRequest | None: ...
 
     def lookup_expense_draft(self, draft_id: str) -> PortalDraft | None: ...
@@ -106,14 +108,24 @@ def resolve_expense_linkage(
             approved_request_id
         )
 
-    linked_draft_id = portal_draft.draft_id if portal_draft is not None else approved_request_id
+    evicted_draft_id = (
+        proposal_store.lookup_evicted_submission_draft_id(approved_request_id)
+        if portal_draft is None
+        else None
+    )
+    linked_draft_id = (
+        portal_draft.draft_id
+        if portal_draft is not None
+        else (evicted_draft_id if evicted_draft_id is not None else approved_request_id)
+    )
+    review_draft_id = portal_draft.draft_id if portal_draft is not None else evicted_draft_id
 
     exception_resolution = _exception_linkage_resolution(
         proposal_store, linked_draft_id, portal_draft
     )
     draft_manager_review = (
-        proposal_store.lookup_manager_review_for_draft(portal_draft.draft_id)
-        if portal_draft is not None
+        proposal_store.lookup_manager_review_for_draft(review_draft_id)
+        if review_draft_id is not None
         else None
     )
 
