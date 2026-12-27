@@ -819,6 +819,23 @@ def test_distinct_review_index_records_survive_independent_writers(tmp_path):
         second.close()
 
 
+def test_distinct_evicted_submission_records_survive_independent_writers(tmp_path):
+    path = tmp_path / "evicted-index.sqlite3"
+    first, second = SQLitePortalStateStore(path), SQLitePortalStateStore(path)
+    first.initialize()
+    second.initialize()
+    first.save_snapshot({"evicted_submission_draft_ids_by_request_id": {"req-a": "draft-a"}})
+    second.save_snapshot({"evicted_submission_draft_ids_by_request_id": {"req-b": "draft-b"}})
+    try:
+        assert first.load_snapshot()["evicted_submission_draft_ids_by_request_id"] == {
+            "req-a": "draft-a",
+            "req-b": "draft-b",
+        }
+    finally:
+        first.close()
+        second.close()
+
+
 def test_app_lifespan_closes_portal_database(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
