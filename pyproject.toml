@@ -161,3 +161,9 @@ show_error_codes = true
 [[tool.mypy.overrides]]
 module = ["reportlab", "reportlab.*", "openpyxl", "openpyxl.*", "psycopg", "psycopg.*"]
 ignore_missing_imports = true
+
+[tool.uv]
+# Managed by stranske/Workflows (scripts/sync_dev_dependencies.py): lock refreshes
+# take no release younger than this; Workflows-pinned dev tools are exempt.
+exclude-newer = "3 days"
+exclude-newer-package = { "ruff" = false, "black" = false, "isort" = false, "mypy" = false, "pytest" = false, "pytest-cov" = false, "pytest-xdist" = false, "coverage" = false, "docformatter" = false, "hypothesis" = false }
