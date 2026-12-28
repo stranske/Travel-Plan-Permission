@@ -10,9 +10,11 @@ import pytest
 
 from travel_plan_permission.expense_linkage import resolve_expense_linkage, validate_expense_linkage
 from travel_plan_permission.http_service import (
+    _PORTAL_MAX_DRAFTS,
     ExceptionRequest,
     ExceptionType,
     PlannerProposalStore,
+    ReviewAction,
     ReviewRequest,
     ReviewStatus,
 )
@@ -59,7 +61,27 @@ def _seed_manager_review(
     )
     store.manager_reviews.reviews_by_id[review_id] = review
     store.manager_reviews.review_ids_by_draft_id[draft_id] = review_id
+    store._persist_state()
     return review
+
+
+def _record_submission_response(
+    store: PlannerProposalStore,
+    draft_id: str,
+    *,
+    request_id: str,
+    trip_id: str = "TRIP-410",
+) -> None:
+    response = PlannerProposalOperationResponse(
+        operation="submit_proposal",
+        submission_status="pending",
+        request_id=request_id,
+        correlation_id=PlannerCorrelationId(value=f"corr-{request_id}"),
+        transport_pattern="async",
+        result_payload={"trip_id": trip_id},
+        received_at=datetime.now(UTC),
+    )
+    store.record_portal_submission(draft_id, response)
 
 
 def test_resolve_expense_linkage_accepts_manager_review_id() -> None:
@@ -236,3 +258,231 @@ def test_validate_expense_linkage_marks_unknown_request_id_as_export_blocking(
         f"Approved request id '{unknown_id}' was not found in the manager-review or "
         "exception-request stores.",
     )
+
+
+def test_resolve_expense_linkage_finds_submission_request_id_after_newer_drafts() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    request_id = "req-evicted-approved"
+    _record_submission_response(store, draft.draft_id, request_id=request_id)
+    _seed_manager_review(store, review_id="rev-evicted-approved", draft_id=draft.draft_id)
+
+    for index in range(_PORTAL_MAX_DRAFTS):
+        store.save_portal_draft({"traveler_name": f"Newer Traveler {index}"})
+
+    assert store.lookup_portal_draft(draft.draft_id) is None
+
+    resolution = resolve_expense_linkage(store, request_id)
+
+    assert resolution is not None
+    assert resolution.kind == "manager_review"
+    assert resolution.is_approved is True
+    assert resolution.traveler_name == "Alex Rivera"
+    assert resolution.trip_id == "TRIP-410"
+
+
+def test_resolve_expense_linkage_keeps_all_64_approved_request_ids_when_65th_draft_saves() -> None:
+    store = PlannerProposalStore()
+    expected_trips_by_request_id: dict[str, str] = {}
+
+    for index in range(_PORTAL_MAX_DRAFTS):
+        trip_id = f"TRIP-FULL-{index}"
+        request_id = f"req-full-{index}"
+        draft = store.save_portal_draft({"traveler_name": f"Traveler {index}", "trip_id": trip_id})
+        _record_submission_response(store, draft.draft_id, request_id=request_id, trip_id=trip_id)
+        _seed_manager_review(
+            store,
+            review_id=f"rev-full-{index}",
+            draft_id=draft.draft_id,
+            traveler_name=f"Traveler {index}",
+            trip_id=trip_id,
+        )
+        expected_trips_by_request_id[request_id] = trip_id
+
+    extra_draft = store.save_portal_draft({"traveler_name": "Overflow Traveler"})
+
+    assert store.lookup_portal_draft(extra_draft.draft_id) is not None
+    assert len(store.portal_drafts_by_id) == _PORTAL_MAX_DRAFTS
+    assert len(store.evicted_submission_draft_ids_by_request_id) == 1
+    assert len(store.evicted_submission_draft_ids_by_request_id) <= len(
+        store.manager_reviews.reviews_by_id
+    )
+
+    for request_id, expected_trip_id in expected_trips_by_request_id.items():
+        resolution = resolve_expense_linkage(store, request_id)
+        assert resolution is not None
+        assert resolution.kind == "manager_review"
+        assert resolution.is_approved is True
+        assert resolution.trip_id == expected_trip_id
+
+
+def test_resolve_expense_linkage_finds_evicted_submission_request_id_after_state_reload(
+    tmp_path: Path,
+) -> None:
+    state_path = tmp_path / "portal-state.sqlite3"
+    request_id = "req-evicted-persisted"
+    store = PlannerProposalStore(state_path=state_path)
+    try:
+        draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+        _record_submission_response(store, draft.draft_id, request_id=request_id)
+        _seed_manager_review(store, review_id="rev-evicted-persisted", draft_id=draft.draft_id)
+
+        for index in range(_PORTAL_MAX_DRAFTS):
+            store.save_portal_draft({"traveler_name": f"Newer Traveler {index}"})
+
+        assert store.lookup_portal_draft(draft.draft_id) is None
+    finally:
+        store.close()
+
+    reloaded = PlannerProposalStore(state_path=state_path)
+    try:
+        assert reloaded.lookup_portal_draft(draft.draft_id) is None
+
+        resolution = resolve_expense_linkage(reloaded, request_id)
+
+        assert resolution is not None
+        assert resolution.kind == "manager_review"
+        assert resolution.is_approved is True
+        assert resolution.traveler_name == "Alex Rivera"
+        assert resolution.trip_id == "TRIP-410"
+
+        validation = validate_expense_linkage(
+            reloaded,
+            {
+                "approved_request_id": request_id,
+                "traveler_name": "Alex Rivera",
+                "trip_id": "TRIP-410",
+            },
+        )
+        assert validation.blocks_export is False
+        assert validation.errors == ()
+    finally:
+        reloaded.close()
+
+
+def test_resolve_expense_linkage_ignores_evicted_draft_without_manager_review() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    request_id = "req-evicted-unreviewed"
+    _record_submission_response(store, draft.draft_id, request_id=request_id)
+
+    for index in range(_PORTAL_MAX_DRAFTS):
+        store.save_portal_draft({"traveler_name": f"Newer Traveler {index}"})
+
+    assert store.lookup_portal_draft(draft.draft_id) is None
+    assert resolve_expense_linkage(store, request_id) is None
+    assert request_id not in store.evicted_submission_draft_ids_by_request_id
+    assert store.evicted_submission_draft_ids_by_request_id == {}
+
+
+def test_validate_expense_linkage_enforces_traveler_and_status_for_evicted_request_id() -> None:
+    store = PlannerProposalStore()
+    approved_draft = store.save_portal_draft(
+        {"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"}
+    )
+    approved_request_id = "req-evicted-approved-validate"
+    _record_submission_response(store, approved_draft.draft_id, request_id=approved_request_id)
+    _seed_manager_review(
+        store,
+        review_id="rev-evicted-approved-validate",
+        draft_id=approved_draft.draft_id,
+        status=ReviewStatus.APPROVED,
+    )
+
+    pending_draft = store.save_portal_draft({"traveler_name": "Sam Patel", "trip_id": "TRIP-411"})
+    pending_request_id = "req-evicted-pending-validate"
+    _record_submission_response(
+        store, pending_draft.draft_id, request_id=pending_request_id, trip_id="TRIP-411"
+    )
+    _seed_manager_review(
+        store,
+        review_id="rev-evicted-pending-validate",
+        draft_id=pending_draft.draft_id,
+        traveler_name="Sam Patel",
+        trip_id="TRIP-411",
+        status=ReviewStatus.PENDING_MANAGER_REVIEW,
+    )
+
+    for index in range(_PORTAL_MAX_DRAFTS):
+        store.save_portal_draft({"traveler_name": f"Newer Traveler {index}"})
+
+    assert store.lookup_portal_draft(approved_draft.draft_id) is None
+    assert store.lookup_portal_draft(pending_draft.draft_id) is None
+
+    mismatch = validate_expense_linkage(
+        store,
+        {
+            "approved_request_id": approved_request_id,
+            "traveler_name": "Jordan Lee",
+            "trip_id": "TRIP-410",
+        },
+    )
+    assert mismatch.blocks_export is True
+    assert mismatch.errors == (
+        f"Approved request id '{approved_request_id}' is for traveler 'Alex Rivera', "
+        "but the expense draft lists traveler 'Jordan Lee'.",
+    )
+
+    pending_validation = validate_expense_linkage(
+        store,
+        {
+            "approved_request_id": pending_request_id,
+            "traveler_name": "Sam Patel",
+            "trip_id": "TRIP-411",
+        },
+    )
+    assert pending_validation.blocks_export is True
+    assert pending_validation.errors == (
+        f"Approved request id '{pending_request_id}' was found in the manager_review store "
+        "but its status is 'pending_manager_review', not approved.",
+    )
+
+
+def test_resolve_expense_linkage_tracks_post_eviction_manager_approval() -> None:
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    request_id = "req-evicted-approved-later"
+    _record_submission_response(store, draft.draft_id, request_id=request_id)
+    review = _seed_manager_review(
+        store,
+        review_id="rev-evicted-approved-later",
+        draft_id=draft.draft_id,
+        status=ReviewStatus.PENDING_MANAGER_REVIEW,
+    )
+
+    for index in range(_PORTAL_MAX_DRAFTS):
+        store.save_portal_draft({"traveler_name": f"Newer Traveler {index}"})
+
+    assert store.lookup_portal_draft(draft.draft_id) is None
+
+    before_approval = resolve_expense_linkage(store, request_id)
+    assert before_approval is not None
+    assert before_approval.kind == "manager_review"
+    assert before_approval.status_value == "pending_manager_review"
+    assert before_approval.is_approved is False
+
+    store.apply_manager_review_action(
+        review.review_id,
+        action=ReviewAction.APPROVE,
+        actor_id="manager-1",
+        rationale="Approved after draft eviction.",
+    )
+
+    after_approval = resolve_expense_linkage(store, request_id)
+    assert after_approval is not None
+    assert after_approval.kind == "manager_review"
+    assert after_approval.status_value == "approved"
+    assert after_approval.is_approved is True
+    assert after_approval.traveler_name == "Alex Rivera"
+    assert after_approval.trip_id == "TRIP-410"
+
+    validation = validate_expense_linkage(
+        store,
+        {
+            "approved_request_id": request_id,
+            "traveler_name": "Alex Rivera",
+            "trip_id": "TRIP-410",
+        },
+    )
+    assert validation.blocks_export is False
+    assert validation.errors == ()

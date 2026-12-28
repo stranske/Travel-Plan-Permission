@@ -21,6 +21,16 @@ if git diff --cached --name-only | grep -q "pyproject.toml"; then
         exit 0
     fi
     
+    # uv older than 0.9.25 cannot read [tool.uv] exclude-newer-package: it warns, drops the
+    # whole [tool.uv] table and would lock releases younger than the fleet's age limit.
+    UV_MINIMUM="0.9.25"
+    UV_VERSION="$(uv --version | awk '{print $2}')"
+    if [ "$(printf '%s\n%s\n' "$UV_MINIMUM" "$UV_VERSION" | sort -V | head -n 1)" != "$UV_MINIMUM" ]; then
+        echo "⚠️  uv $UV_VERSION is older than $UV_MINIMUM - skipping lock file regeneration"
+        echo "   Upgrade uv: uv self update"
+        exit 0
+    fi
+
     # Generate fresh lock file to temp location
     echo "Compiling dependencies..."
     uv pip compile pyproject.toml --extra dev --extra ocr --extra orchestration --output-file requirements.check 2>&1 || {
