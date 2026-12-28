@@ -522,6 +522,10 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
     portal_drafts_by_id: dict[str, PortalDraft] = field(default_factory=dict)
     expense_drafts_by_id: dict[str, PortalDraft] = field(default_factory=dict)
     manager_reviews: ReviewWorkflowStore = field(default_factory=ReviewWorkflowStore)
+    # Bounded by stored manager reviews: an entry is added only at draft
+    # eviction and only when the evicted draft has a manager review, so this
+    # map never holds more entries than there are stored reviews.
+    evicted_submission_draft_ids_by_request_id: dict[str, str] = field(default_factory=dict)
     exception_requests_by_draft_id: dict[str, list[ExceptionRequest]] = field(default_factory=dict)
     security: SecurityModel = field(default_factory=SecurityModel)
     pending_audit_events: list[audit.AuditEvent] = field(default_factory=list)
@@ -690,7 +694,15 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 evictable.items(),
                 key=lambda item: item[1].updated_at,
             )[0]
-            del self.portal_drafts_by_id[oldest_draft_id]
+            evicted_draft = self.portal_drafts_by_id.pop(oldest_draft_id)
+            if (
+                evicted_draft.submission_response is not None
+                and evicted_draft.submission_response.request_id
+                and self.manager_reviews.lookup_by_draft(oldest_draft_id) is not None
+            ):
+                self.evicted_submission_draft_ids_by_request_id[
+                    evicted_draft.submission_response.request_id
+                ] = oldest_draft_id
             self.exception_requests_by_draft_id.pop(oldest_draft_id, None)
         draft = PortalDraft(
             draft_id=uuid4().hex[:12],
@@ -784,6 +796,12 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             if submission_response is not None and submission_response.request_id == request_id:
                 return self.lookup_portal_draft(draft.draft_id)
         return None
+
+    @_serialized_store_operation
+    def lookup_evicted_submission_draft_id(self, request_id: str) -> str | None:
+        """Return the evicted draft ID recorded for submission ``request_id``, if any."""
+
+        return self.evicted_submission_draft_ids_by_request_id.get(request_id)
 
     @_serialized_store_operation
     def save_expense_draft(self, answers: dict[str, object]) -> PortalDraft:
@@ -1264,6 +1282,12 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             },
             review_ids_by_draft_id=dict(payload.get("review_ids_by_draft_id", {})),
         )
+        self.evicted_submission_draft_ids_by_request_id = {
+            str(request_id): str(draft_id)
+            for request_id, draft_id in payload.get(
+                "evicted_submission_draft_ids_by_request_id", {}
+            ).items()
+        }
         self.exception_requests_by_draft_id = {
             draft_id: [ExceptionRequest.model_validate(item) for item in serialized_requests]
             for draft_id, serialized_requests in payload.get(
