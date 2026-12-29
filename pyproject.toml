@@ -163,6 +163,7 @@ module = ["reportlab", "reportlab.*", "openpyxl", "openpyxl.*", "psycopg", "psyc
 ignore_missing_imports = true
 
 [tool.uv]
+constraint-dependencies = ["coverage==7.18.0"]
 # Managed by stranske/Workflows (scripts/sync_dev_dependencies.py): lock refreshes
 # take no release younger than this; Workflows-pinned dev tools are exempt.
 exclude-newer = "3 days"
