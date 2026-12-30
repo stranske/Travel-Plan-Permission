@@ -78,6 +78,11 @@ jobs:
           # tests/baseline. See tests/baseline/README.md.
           uv pip compile --upgrade pyproject.toml tests/baseline/requirements-baseline.txt --extra dev --extra ocr --extra orchestration -o requirements.lock
 
+          # Verify the lock is reproducible. Seeding the check file with the new
+          # lock keeps its pins, and uv's header records the output file name, so
+          # comment lines always differ and are ignored.
+          cp requirements.lock requirements.check
+
           python - <<'PY'
           import subprocess
           import sys
@@ -89,7 +94,7 @@ jobs:
                                          '-o', 'requirements.check'])
           if compiled_proc.returncode != 0:
               sys.exit(compiled_proc.returncode)
-          subprocess.run(['diff', '-u', 'requirements.lock', 'requirements.check'], check=True)
+          subprocess.run(['diff', '-u', '-I', '^ *#', 'requirements.lock', 'requirements.check'], check=True)
           PY
           rm -f requirements.check
           
