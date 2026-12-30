@@ -123,7 +123,8 @@ jobs:
           (github.event.inputs.dry_run != 'true')
         uses: peter-evans/create-pull-request@v8
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # GitHub starts no workflows for a PR opened with GITHUB_TOKEN.
+          token: ${{ secrets.ACTIONS_BOT_PAT || secrets.GITHUB_TOKEN }}
           commit-message: "chore(deps): refresh dependency lockfile"
           title: "chore(deps): refresh dependency lockfile"
           body: |
