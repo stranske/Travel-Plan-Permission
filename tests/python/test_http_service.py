@@ -1978,6 +1978,7 @@ def test_expense_review_validation_error_when_expense_exceeds_with_accounting_di
     )
 
 
+@pytest.mark.usefixtures("expense_auth_header")
 def test_expense_review_traveler_disposition_does_not_explain_over_receipt_claim(
     monkeypatch,
 ) -> None:
