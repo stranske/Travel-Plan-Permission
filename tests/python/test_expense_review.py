@@ -290,26 +290,24 @@ def test_receipt_review_warnings_flags_expense_over_receipt_total() -> None:
         expense_amount=Decimal("477.00"),
         receipt=_receipt(total="47.70"),
         receipt_extraction=None,
-        amount_discrepancy_explanation="Manager approved partial lodging bundle.",
     )
 
-    assert errors == []
-    assert warnings == [
+    assert warnings == []
+    assert errors == [
         "Amount mismatch: claimed expense amount (477.00) exceeds "
         "attached receipt total (47.70); verify the discrepancy before reimbursement."
     ]
 
 
-def test_receipt_review_warnings_warning_when_expense_exceeds_with_accounting_disposition() -> None:
+def test_receipt_review_warnings_error_when_expense_exceeds_with_disposition() -> None:
     warnings, errors = _receipt_review_warnings(
         expense_amount=Decimal("477.00"),
         receipt=_receipt(total="47.70"),
         receipt_extraction=None,
-        amount_discrepancy_explanation="Accounting noted bundled taxes not on receipt scan.",
     )
 
-    assert errors == []
-    assert warnings == [
+    assert warnings == []
+    assert errors == [
         "Amount mismatch: claimed expense amount (477.00) exceeds "
         "attached receipt total (47.70); verify the discrepancy before reimbursement."
     ]
@@ -322,7 +320,6 @@ def test_receipt_review_warnings_validation_error_when_expense_exceeds_without_e
         expense_amount=Decimal("477.00"),
         receipt=_receipt(total="47.70"),
         receipt_extraction=None,
-        amount_discrepancy_explanation=None,
     )
 
     assert warnings == []
@@ -337,7 +334,6 @@ def test_receipt_review_warnings_validation_error_when_explanation_is_whitespace
         expense_amount=Decimal("477.00"),
         receipt=_receipt(total="47.70"),
         receipt_extraction=None,
-        amount_discrepancy_explanation="   \t  ",
     )
 
     assert warnings == []
