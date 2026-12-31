@@ -14,7 +14,7 @@ import threading
 import time
 import zipfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -1049,6 +1049,89 @@ def test_unavailable_proposal_poll_and_retry_are_idempotent_after_restart(
         (audit.EVENT_PROPOSAL_CREATED, audit.OUTCOME_SUCCESS),
         (audit.EVENT_PROPOSAL_STATUS_CHANGE, "submitted"),
     ]
+
+
+def test_blocked_proposal_submission_replay_after_restart_matches_audit_and_evaluation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _set_runtime_env(monkeypatch)
+    state_path = tmp_path / "blocked-proposal-state.sqlite3"
+    audit_path = tmp_path / "blocked-proposal-audit.sqlite3"
+    monkeypatch.setenv(audit.AUDIT_PATH_ENV_VAR, str(audit_path))
+    trip_plan = _load_fixture("proposal_submission.json")
+    departure = date.today() + timedelta(days=45)
+    trip_plan.update(
+        {
+            "departure_date": departure.isoformat(),
+            "return_date": (departure + timedelta(days=2)).isoformat(),
+            "booking_date": date.today().isoformat(),
+            "fare_evidence_attached": False,
+        }
+    )
+    request = {
+        "trip_id": trip_plan["trip_id"],
+        "proposal_id": "proposal-blocked-audit-restart",
+        "proposal_version": "v1",
+        "request_id": "submit-blocked-audit-restart",
+    }
+    submission = {"trip_plan": trip_plan, "request": request}
+
+    def proposal_events() -> list[audit.AuditEvent]:
+        with closing(audit.SQLiteAuditEventStore(audit_path)) as audit_store:
+            audit_store.initialize()
+            return [
+                event for event in audit_store.query() if event.target_id == request["proposal_id"]
+            ]
+
+    with TestClient(create_app(PlannerProposalStore(state_path=state_path))) as client:
+        first = client.post("/api/planner/proposals", headers=AUTH_HEADER, json=submission)
+        assert first.status_code == 200
+        blocked = first.json()
+        assert blocked["submission_status"] == "failed"
+        assert blocked["result_payload"]["queue_state"] == "blocked_by_policy"
+        execution_id = blocked["result_payload"]["execution_id"]
+        status_url = blocked["status_endpoint"].removeprefix("GET ")
+        status_response = client.get(status_url, headers=AUTH_HEADER)
+        assert status_response.status_code == 200
+        status = status_response.json()
+        assert status["submission_status"] == "failed"
+        assert status["result_payload"]["queue_state"] == "blocked_by_policy"
+        evaluation_url = f"/api/planner/executions/{execution_id}/evaluation-result"
+        evaluation_response = client.get(evaluation_url, headers=AUTH_HEADER)
+        assert evaluation_response.status_code == 200
+        evaluation = evaluation_response.json()
+        assert evaluation["outcome"] == "non_compliant"
+        assert any(issue["code"] == "fare_evidence" for issue in evaluation["blocking_issues"])
+
+    events = proposal_events()
+    assert len(events) == 1
+    assert events[0].event_type == audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT
+    assert events[0].outcome == "blocked_by_policy"
+    assert events[0].metadata["execution_id"] == execution_id
+    assert "fare_evidence" in events[0].metadata["blocking_codes"]
+
+    store = PlannerProposalStore(state_path=state_path)
+    with TestClient(create_app(store)) as client:
+        stored = store.lookup_submission(execution_id, proposal_id=request["proposal_id"])
+        assert stored is not None
+        assert stored.response.model_dump(mode="json") == blocked
+        replay = client.post("/api/planner/proposals", headers=AUTH_HEADER, json=submission)
+        assert replay.status_code == 200
+        assert replay.json() == blocked
+        replayed_status_response = client.get(status_url, headers=AUTH_HEADER)
+        assert replayed_status_response.status_code == 200
+        replayed_status = replayed_status_response.json()
+        assert replayed_status["submission_status"] == status["submission_status"]
+        assert replayed_status["result_payload"] == status["result_payload"]
+        replayed_evaluation = client.get(evaluation_url, headers=AUTH_HEADER)
+        assert replayed_evaluation.status_code == 200
+        replayed_result = replayed_evaluation.json()
+        # This projection sets its generation time on each HTTP read.
+        del replayed_result["generated_at"], evaluation["generated_at"]
+        assert replayed_result == evaluation
+
+    assert proposal_events() == events
 
 
 def test_readyz_reports_invalid_oidc_provider(monkeypatch) -> None:

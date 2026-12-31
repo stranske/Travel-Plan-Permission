@@ -513,6 +513,21 @@ def _portal_state_is_ephemeral() -> bool:
     return _path_is_under_tmp(_default_portal_state_path())
 
 
+def _proposal_submission_disposition(
+    response: PlannerProposalOperationResponse,
+) -> audit.SubmissionDisposition:
+    """Map a planner submission response to the durable audit disposition."""
+
+    if response.submission_status == "unavailable":
+        return "unavailable"
+    if (
+        response.submission_status == "failed"
+        and response.result_payload.get("queue_state") == "blocked_by_policy"
+    ):
+        return "blocked_by_policy"
+    return "submitted"
+
+
 @dataclass
 class PlannerProposalStore(PortalReceiptStoreMixin):
     """In-memory proposal store for local and preview live testing."""
@@ -586,7 +601,13 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         execution_id = response.result_payload.get("execution_id")
         if not isinstance(execution_id, str):
             raise ValueError("Planner proposal response missing required string execution_id")
-        unavailable = response.submission_status == "unavailable"
+        disposition = _proposal_submission_disposition(response)
+        unavailable = disposition == "unavailable"
+        blocking_codes: list[str] = []
+        if disposition == "blocked_by_policy":
+            raw_codes = response.result_payload.get("blocking_codes")
+            if isinstance(raw_codes, list):
+                blocking_codes = [str(code) for code in raw_codes]
         prior_execution_id = execution_id
         prior_submission = self.proposals_by_execution_id.get(execution_id)
         if prior_submission is None and not portal_resubmission:
@@ -627,7 +648,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 raise HTTPException(status_code=409, detail="Stored proposal submission conflict.")
         prior_plan = self.plans_by_trip_id.get(trip_plan.trip_id)
         prior_pending_count = len(self.pending_audit_events)
-        if not unavailable:
+        if disposition != "unavailable":
             self.plans_by_trip_id[trip_plan.trip_id] = trip_plan.model_copy(deep=True)
         if prior_execution_id != execution_id:
             del self.proposals_by_execution_id[prior_execution_id]
@@ -641,7 +662,8 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             proposal_id=request.proposal_id,
             trip_id=trip_plan.trip_id,
             execution_id=execution_id,
-            unavailable=unavailable,
+            disposition=disposition,
+            blocking_codes=blocking_codes,
         )
         try:
             self._persist_state_with_audit(*submission_events)

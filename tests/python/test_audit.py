@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import sqlite3
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from fastapi.testclient import TestClient
 
 from travel_plan_permission import audit
+
+PLANNER_FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "planner_integration"
+_PLANNER_AUTH_HEADER = {"Authorization": "Bearer dev-token"}
 
 if TYPE_CHECKING:
     from travel_plan_permission import http_service
@@ -1108,6 +1113,197 @@ def test_audit_event_survives_a_successful_action(
     assert restored.status == ReviewStatus.APPROVED
     assert len(action_events) == 1
     assert action_events[0].metadata["to_status"] == ReviewStatus.APPROVED.value
+
+
+def test_proposal_submission_events_maps_dispositions_to_audit_rows() -> None:
+    """Blocked refusals emit one non-retryable attempt; accepted paths emit created+submitted."""
+
+    blocked = audit.proposal_submission_events(
+        proposal_id="proposal-blocked",
+        trip_id="trip-blocked",
+        execution_id="exec-blocked",
+        disposition="blocked_by_policy",
+        blocking_codes=["fare_evidence"],
+    )
+    assert len(blocked) == 1
+    blocked_event = blocked[0]
+    assert blocked_event.event_type == audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT
+    assert blocked_event.outcome == "blocked_by_policy"
+    assert blocked_event.target_id == "proposal-blocked"
+    assert blocked_event.metadata == {
+        "trip_id": "trip-blocked",
+        "execution_id": "exec-blocked",
+        "retryable": False,
+        "blocking_codes": ["fare_evidence"],
+    }
+
+    unavailable = audit.proposal_submission_events(
+        proposal_id="proposal-unavailable",
+        trip_id="trip-unavailable",
+        execution_id="exec-unavailable",
+        disposition="unavailable",
+    )
+    assert len(unavailable) == 1
+    assert unavailable[0].event_type == audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT
+    assert unavailable[0].outcome == "unavailable"
+    assert unavailable[0].metadata["retryable"] is True
+    assert "blocking_codes" not in unavailable[0].metadata
+
+    submitted = audit.proposal_submission_events(
+        proposal_id="proposal-accepted",
+        trip_id="trip-accepted",
+        execution_id="exec-accepted",
+        disposition="submitted",
+    )
+    assert [(event.event_type, event.outcome) for event in submitted] == [
+        (audit.EVENT_PROPOSAL_CREATED, audit.OUTCOME_SUCCESS),
+        (audit.EVENT_PROPOSAL_STATUS_CHANGE, "submitted"),
+    ]
+    assert submitted[0].metadata["trip_id"] == "trip-accepted"
+    assert submitted[0].metadata["execution_id"] == "exec-accepted"
+
+
+def _dated_planner_trip_plan(*, fare_evidence_attached: bool) -> dict[str, object]:
+    trip_plan = json.loads(
+        (PLANNER_FIXTURE_ROOT / "proposal_submission.json").read_text(encoding="utf-8")
+    )
+    departure = date.today() + timedelta(days=45)
+    trip_plan.update(
+        {
+            "departure_date": departure.isoformat(),
+            "return_date": (departure + timedelta(days=2)).isoformat(),
+            "booking_date": date.today().isoformat(),
+            "fare_evidence_attached": fare_evidence_attached,
+        }
+    )
+    return trip_plan
+
+
+def _proposal_audit_events_on_disk(
+    audit_path: Path,
+    proposal_id: str,
+) -> list[audit.AuditEvent]:
+    audit.get_default_store().close()
+    audit.reset_default_store()
+    audit_store = audit.SQLiteAuditEventStore(audit_path)
+    audit_store.initialize()
+    try:
+        return [event for event in audit_store.query() if event.target_id == proposal_id]
+    finally:
+        audit_store.close()
+
+
+def _set_planner_http_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TPP_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("TPP_OIDC_PROVIDER", "google")
+    monkeypatch.setenv("TPP_AUTH_MODE", "static-token")
+    monkeypatch.setenv("TPP_ACCESS_TOKEN", "dev-token")
+    monkeypatch.setenv("TPP_HANDOFF_SIGNING_SECRET", "test-handoff-signing-secret")
+
+
+def test_http_proposal_submission_audit_rows_distinguish_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """HTTP submissions must map blocked, accepted, and unavailable rows in SQLite."""
+    from travel_plan_permission.http_service import PlannerProposalStore, create_app
+
+    _set_planner_http_test_env(monkeypatch)
+    state_path = tmp_path / "proposal-audit-state.sqlite3"
+    audit_path = tmp_path / "proposal-audit-events.sqlite3"
+    monkeypatch.setenv(audit.AUDIT_PATH_ENV_VAR, str(audit_path))
+
+    accepted_plan = _dated_planner_trip_plan(fare_evidence_attached=True)
+    blocked_plan = _dated_planner_trip_plan(fare_evidence_attached=False)
+    unavailable_plan = _dated_planner_trip_plan(fare_evidence_attached=True)
+
+    accepted_request = {
+        "trip_id": accepted_plan["trip_id"],
+        "proposal_id": "proposal-accepted-control",
+        "proposal_version": "v1",
+    }
+    blocked_request = {
+        "trip_id": blocked_plan["trip_id"],
+        "proposal_id": "proposal-blocked-fare",
+        "proposal_version": "v1",
+        "request_id": "submit-blocked-fare",
+    }
+    unavailable_request = {
+        "trip_id": unavailable_plan["trip_id"],
+        "proposal_id": "proposal-unavailable-transport",
+        "proposal_version": "v1",
+        "request_id": "submit-unavailable-transport",
+        "service_available": False,
+    }
+
+    with TestClient(create_app(PlannerProposalStore(state_path=state_path))) as client:
+        accepted = client.post(
+            "/api/planner/proposals",
+            headers=_PLANNER_AUTH_HEADER,
+            json={"trip_plan": accepted_plan, "request": accepted_request},
+        )
+        blocked = client.post(
+            "/api/planner/proposals",
+            headers=_PLANNER_AUTH_HEADER,
+            json={"trip_plan": blocked_plan, "request": blocked_request},
+        )
+        unavailable = client.post(
+            "/api/planner/proposals",
+            headers=_PLANNER_AUTH_HEADER,
+            json={"trip_plan": unavailable_plan, "request": unavailable_request},
+        )
+
+    assert accepted.status_code == 200
+    assert accepted.json()["submission_status"] == "pending"
+    assert blocked.status_code == 200
+    blocked_body = blocked.json()
+    assert blocked_body["submission_status"] == "failed"
+    assert blocked_body["result_payload"]["queue_state"] == "blocked_by_policy"
+    blocked_execution_id = blocked_body["result_payload"]["execution_id"]
+    assert unavailable.status_code == 503
+    assert unavailable.json()["submission_status"] == "unavailable"
+
+    accepted_events = _proposal_audit_events_on_disk(audit_path, accepted_request["proposal_id"])
+    blocked_events = _proposal_audit_events_on_disk(audit_path, blocked_request["proposal_id"])
+    unavailable_events = _proposal_audit_events_on_disk(
+        audit_path, unavailable_request["proposal_id"]
+    )
+
+    assert [(event.event_type, event.outcome) for event in accepted_events] == [
+        (audit.EVENT_PROPOSAL_CREATED, audit.OUTCOME_SUCCESS),
+        (audit.EVENT_PROPOSAL_STATUS_CHANGE, "submitted"),
+    ]
+    assert [(event.event_type, event.outcome) for event in unavailable_events] == [
+        (audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT, "unavailable"),
+    ]
+    assert unavailable_events[0].metadata["retryable"] is True
+
+    assert len(blocked_events) == 1
+    blocked_event = blocked_events[0]
+    assert blocked_event.event_type == audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT
+    assert blocked_event.outcome == "blocked_by_policy"
+    assert blocked_event.metadata["trip_id"] == blocked_plan["trip_id"]
+    assert blocked_event.metadata["execution_id"] == blocked_execution_id
+    assert blocked_event.metadata["retryable"] is False
+    assert "fare_evidence" in blocked_event.metadata["blocking_codes"]
+    assert all(
+        event.event_type not in {audit.EVENT_PROPOSAL_CREATED, audit.EVENT_PROPOSAL_STATUS_CHANGE}
+        for event in blocked_events
+    )
+
+    with TestClient(create_app(PlannerProposalStore(state_path=state_path))) as client:
+        retry_blocked = client.post(
+            "/api/planner/proposals",
+            headers=_PLANNER_AUTH_HEADER,
+            json={"trip_plan": blocked_plan, "request": blocked_request},
+        )
+        assert retry_blocked.status_code == 200
+        assert retry_blocked.json() == blocked_body
+
+    blocked_events_after_retry = _proposal_audit_events_on_disk(
+        audit_path, blocked_request["proposal_id"]
+    )
+    assert blocked_events_after_retry == blocked_events
 
 
 def test_invalid_request_writes_no_action_audit_event(

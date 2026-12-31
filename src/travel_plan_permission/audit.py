@@ -50,7 +50,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from typing import IO, Any, Protocol, cast, runtime_checkable
+from typing import IO, Any, Literal, Protocol, cast, runtime_checkable
 from uuid import uuid4
 
 from .csv_export import csv_literal_text
@@ -77,6 +77,8 @@ KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
 
 OUTCOME_SUCCESS = "success"
 OUTCOME_FAILURE = "failure"
+
+SubmissionDisposition = Literal["submitted", "unavailable", "blocked_by_policy"]
 
 RETENTION_ENV_VAR = "TPP_AUDIT_RETENTION_DAYS"
 DEFAULT_RETENTION_DAYS = 365 * 7
@@ -132,12 +134,17 @@ class AuditEvent:
 
 
 def proposal_submission_events(
-    *, proposal_id: str, trip_id: str, execution_id: str, unavailable: bool
+    *,
+    proposal_id: str,
+    trip_id: str,
+    execution_id: str,
+    disposition: SubmissionDisposition,
+    blocking_codes: list[str] | None = None,
 ) -> tuple[AuditEvent, ...]:
-    """Audit transport outages separately from submitted proposals."""
+    """Audit submission attempts separately from accepted planner proposals."""
 
     metadata: dict[str, object] = {"trip_id": trip_id, "execution_id": execution_id}
-    if unavailable:
+    if disposition == "unavailable":
         return (
             AuditEvent(
                 EVENT_PROPOSAL_SUBMISSION_ATTEMPT,
@@ -146,6 +153,18 @@ def proposal_submission_events(
                 target_kind="proposal",
                 target_id=proposal_id,
                 metadata=metadata | {"retryable": True},
+            ),
+        )
+    if disposition == "blocked_by_policy":
+        codes = list(blocking_codes or ())
+        return (
+            AuditEvent(
+                EVENT_PROPOSAL_SUBMISSION_ATTEMPT,
+                actor_subject="planner-service",
+                outcome="blocked_by_policy",
+                target_kind="proposal",
+                target_id=proposal_id,
+                metadata=metadata | {"retryable": False, "blocking_codes": codes},
             ),
         )
     return (

@@ -101,7 +101,19 @@ The shipped vocabulary is intentionally small; new types must be added to
   `metadata.reason_code`.
 - `rbac.permission_change` — reserved for granular permission edits;
   emitted when explicit permission mutations land.
-- `proposal.created` — written by `PlannerProposalStore.record_submission`.
+- `proposal.submission_attempt` — written by
+  `PlannerProposalStore.record_submission` for outcomes that do not create a
+  submitted proposal. Metadata always includes `trip_id`, `execution_id`, and
+  `retryable`. Outcomes:
+  - `unavailable` — planner transport could not accept the submission
+    (`retryable: true`). No `proposal.created` or `proposal.status_change` row
+    is written for that attempt.
+  - `blocked_by_policy` — the policy verdict blocks submission
+    (`retryable: false`, `blocking_codes` lists the veto codes). No
+    `proposal.created` or `proposal.status_change` row is written for that
+    attempt.
+- `proposal.created` — written by `PlannerProposalStore.record_submission`
+  when the planner accepts the submission (`disposition: submitted`).
 - `proposal.status_change` — written by `record_submission`
   (`submitted`) and by `apply_manager_review_action`
   (`approved` / `rejected` / `needs-info` / `withdrawn`).
