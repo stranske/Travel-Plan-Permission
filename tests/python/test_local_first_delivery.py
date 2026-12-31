@@ -14,13 +14,14 @@ import subprocess
 import sys
 from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 import travel_plan_permission.validation as validation_module  # noqa: E402
-from travel_plan_permission import ExceptionRequest  # noqa: E402
+from travel_plan_permission import ExceptionRequest, exception_waivers  # noqa: E402
 from travel_plan_permission.canonical import load_trip_plan_input  # noqa: E402
 from travel_plan_permission.models import ExceptionStatus, ExceptionType  # noqa: E402
 from travel_plan_permission.policy import (  # noqa: E402
@@ -530,12 +531,26 @@ def test_short_notice_approved_without_fare_evidence_stays_blocked(
     assert renderer.verdict_for(policy_results, validation_results) == "BLOCKED"
 
 
-def test_render_policy_report_evaluate_plan_uses_apply_exception_waivers() -> None:
-    """Local report evaluation must share the portal waiver helper."""
+def test_render_policy_report_evaluate_plan_uses_apply_exception_waivers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local report evaluation passes raw violations through the shared waiver helper."""
 
-    source = SCRIPT.read_text(encoding="utf-8")
-    assert "from travel_plan_permission.exception_waivers import apply_exception_waivers" in source
-    assert "apply_exception_waivers(plan, validator, validator.validate_plan(plan))" in source
+    evaluation_date = date(2026, 1, 15)
+    _fixed_evaluation_date(monkeypatch, evaluation_date)
+    payload = _approved_advance_booking_payload(evaluation_date)
+    waiver_helper = Mock(wraps=exception_waivers.apply_exception_waivers)
+    monkeypatch.setattr(exception_waivers, "apply_exception_waivers", waiver_helper)
+    renderer = _load_module()
+
+    plan, _, validation_results = renderer.evaluate_plan(payload)
+
+    waiver_helper.assert_called_once()
+    waiver_plan, _, raw_results = waiver_helper.call_args.args
+    assert waiver_plan is plan
+    assert [result.code for result in raw_results if result.is_blocking] == ["ADV-001"]
+    assert [result.code for result in validation_results] == [result.code for result in raw_results]
+    assert not any(result.is_blocking for result in validation_results)
 
 
 def test_report_verdict_with_advisory_validation(renderer, tmp_path: Path, capsys) -> None:
