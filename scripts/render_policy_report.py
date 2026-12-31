@@ -31,6 +31,7 @@ from travel_plan_permission.policy import (  # noqa: E402
     RuleOutcome,
     Severity,
 )
+from travel_plan_permission.exception_waivers import apply_exception_waivers  # noqa: E402
 from travel_plan_permission.policy_api import _context_from_plan  # noqa: E402
 from travel_plan_permission.validation import (  # noqa: E402
     PolicyValidator,
@@ -50,7 +51,7 @@ def evaluate_plan(
     engine = PolicyEngine.from_file()
     policy_results = engine.validate(_context_from_plan(plan))
     validator = PolicyValidator.from_runtime_config()
-    validation_results = validator.validate_plan(plan)
+    validation_results = apply_exception_waivers(plan, validator, validator.validate_plan(plan))
     return plan, policy_results, validation_results
 
 
