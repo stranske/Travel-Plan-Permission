@@ -1115,6 +1115,54 @@ def test_audit_event_survives_a_successful_action(
     assert action_events[0].metadata["to_status"] == ReviewStatus.APPROVED.value
 
 
+def test_proposal_submission_events_maps_dispositions_to_audit_rows() -> None:
+    """Blocked refusals emit one non-retryable attempt; accepted paths emit created+submitted."""
+
+    blocked = audit.proposal_submission_events(
+        proposal_id="proposal-blocked",
+        trip_id="trip-blocked",
+        execution_id="exec-blocked",
+        disposition="blocked_by_policy",
+        blocking_codes=["fare_evidence"],
+    )
+    assert len(blocked) == 1
+    blocked_event = blocked[0]
+    assert blocked_event.event_type == audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT
+    assert blocked_event.outcome == "blocked_by_policy"
+    assert blocked_event.target_id == "proposal-blocked"
+    assert blocked_event.metadata == {
+        "trip_id": "trip-blocked",
+        "execution_id": "exec-blocked",
+        "retryable": False,
+        "blocking_codes": ["fare_evidence"],
+    }
+
+    unavailable = audit.proposal_submission_events(
+        proposal_id="proposal-unavailable",
+        trip_id="trip-unavailable",
+        execution_id="exec-unavailable",
+        disposition="unavailable",
+    )
+    assert len(unavailable) == 1
+    assert unavailable[0].event_type == audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT
+    assert unavailable[0].outcome == "unavailable"
+    assert unavailable[0].metadata["retryable"] is True
+    assert "blocking_codes" not in unavailable[0].metadata
+
+    submitted = audit.proposal_submission_events(
+        proposal_id="proposal-accepted",
+        trip_id="trip-accepted",
+        execution_id="exec-accepted",
+        disposition="submitted",
+    )
+    assert [(event.event_type, event.outcome) for event in submitted] == [
+        (audit.EVENT_PROPOSAL_CREATED, audit.OUTCOME_SUCCESS),
+        (audit.EVENT_PROPOSAL_STATUS_CHANGE, "submitted"),
+    ]
+    assert submitted[0].metadata["trip_id"] == "trip-accepted"
+    assert submitted[0].metadata["execution_id"] == "exec-accepted"
+
+
 def _dated_planner_trip_plan(*, fare_evidence_attached: bool) -> dict[str, object]:
     trip_plan = json.loads(
         (PLANNER_FIXTURE_ROOT / "proposal_submission.json").read_text(encoding="utf-8")
@@ -1233,6 +1281,7 @@ def test_http_proposal_submission_audit_rows_distinguish_outcomes(
     blocked_event = blocked_events[0]
     assert blocked_event.event_type == audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT
     assert blocked_event.outcome == "blocked_by_policy"
+    assert blocked_event.metadata["trip_id"] == blocked_plan["trip_id"]
     assert blocked_event.metadata["execution_id"] == blocked_execution_id
     assert blocked_event.metadata["retryable"] is False
     assert "fare_evidence" in blocked_event.metadata["blocking_codes"]
