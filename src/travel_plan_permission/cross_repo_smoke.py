@@ -1005,6 +1005,7 @@ def run_cross_repo_smoke(
         timeout=timeout,
         transport=transport or urllib_transport,
     )
+    _resolve_manager_token()
     try:
         submit_contract = client.submit_proposal(
             trip_plan=trip_plan,

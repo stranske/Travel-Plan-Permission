@@ -248,10 +248,11 @@ class _LivePlannerTransport:
         timeout: float,
     ) -> PlannerJsonResponse:
         assert timeout > 0
-        assert headers["Authorization"] in {
-            "Bearer " + os.environ["TPP_PLANNER_TOKEN"],
-            "Bearer " + os.environ["TPP_MANAGER_TOKEN"],
-        }
+        allowed_authorizations = {"Bearer " + os.environ["TPP_PLANNER_TOKEN"]}
+        manager_token = os.environ.get("TPP_MANAGER_TOKEN", "").strip()
+        if manager_token:
+            allowed_authorizations.add("Bearer " + manager_token)
+        assert headers["Authorization"] in allowed_authorizations
         path = urlparse(url).path
         state_path = Path(os.environ["TPP_PORTAL_STATE_PATH"])
         store = PlannerProposalStore(state_path=state_path)
@@ -323,6 +324,24 @@ class _LivePlannerTransport:
             return PlannerJsonResponse(200, evaluation_response.model_dump(mode="json"), "")
 
         return PlannerJsonResponse(404, {"detail": f"unhandled {method} {path}"}, "")
+
+
+class _RecordingTransport:
+    def __init__(self, inner: _LivePlannerTransport) -> None:
+        self._inner = inner
+        self.post_count = 0
+
+    def __call__(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        json_body: dict[str, object] | None,
+        timeout: float,
+    ) -> PlannerJsonResponse:
+        if method == "POST":
+            self.post_count += 1
+        return self._inner(method, url, headers, json_body, timeout)
 
 
 def test_cross_repo_smoke_proves_submission_status_evaluation_and_reload(
@@ -997,6 +1016,38 @@ def test_cross_repo_smoke_cli_accepts_explicit_state_path(
     assert state_path.exists()
 
 
+def test_cross_repo_smoke_requires_manager_token_before_transport_posts(
+    tmp_path, monkeypatch
+) -> None:
+    root = tmp_path / "trip-planner"
+    _write_trip_planner_contracts(root)
+    state_path = tmp_path / "missing-manager.sqlite3"
+    _set_bootstrap_runtime_env(monkeypatch)
+    monkeypatch.setenv("TPP_BASE_URL", "http://live-tpp.test")
+    monkeypatch.setenv(
+        "TPP_PLANNER_TOKEN",
+        mint_bootstrap_token(
+            subject="smoke-traveler",
+            permissions=(Permission.VIEW, Permission.CREATE),
+            provider="google",
+            secret="bootstrap-secret-123",
+            expires_in_seconds=600,
+        ),
+    )
+    monkeypatch.delenv("TPP_MANAGER_TOKEN", raising=False)
+    monkeypatch.setenv("TPP_PORTAL_STATE_PATH", str(state_path))
+    inner = _LivePlannerTransport()
+    recording = _RecordingTransport(inner)
+
+    with pytest.raises(
+        CrossRepoSmokeError,
+        match="TPP_MANAGER_TOKEN with APPROVE permission is required",
+    ):
+        run_cross_repo_smoke(trip_planner_root=root, state_path=state_path, transport=recording)
+
+    assert recording.post_count == 0
+
+
 def test_cross_repo_smoke_reads_real_manager_decision(tmp_path, monkeypatch):
     class FrozenDate(date):
         @classmethod
@@ -1191,6 +1242,7 @@ def test_restart_cli_reads_persisted_approval_without_trip_checkout(tmp_path, mo
     assert main(["--trip-planner-root", str(root), "--receipt-output", str(saved)]) == 0
     assert saved.exists() and "Bearer" not in saved.read_text()
     monkeypatch.setenv("TRIP_PLANNER_REPO", str(tmp_path / "nonexistent"))
+    monkeypatch.delenv("TPP_MANAGER_TOKEN", raising=False)
     assert main(["--verify-receipt", str(saved)]) == 0
     assert "after service restart: decision_recorded/approved" in capsys.readouterr().out
 
@@ -1402,6 +1454,7 @@ def test_consumer_state_retention_break_fails_restart_readback_and_restore_passe
     assert main(["--trip-planner-root", str(root), "--verify-consumer-state", str(saved)]) == 1
     assert "does not match the prepared snapshot" in capsys.readouterr().err
 
+    monkeypatch.delenv("TPP_MANAGER_TOKEN", raising=False)
     saved.write_text(retained, encoding="utf-8")
     assert main(["--trip-planner-root", str(root), "--verify-consumer-state", str(saved)]) == 0
     assert "consumer readback after service restart: decision_recorded/approved" in (
