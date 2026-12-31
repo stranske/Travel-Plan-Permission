@@ -215,9 +215,10 @@ evaluation-result retrieval.
 
 For cross-repo verification with a sibling `trip-planner` checkout, follow the
 ordered bootstrap setup in [Planner Live-Test Runbook](docs/planner-live-test-runbook.md)
-section **6. Run the deterministic cross-repo smoke** (disposable
-`TPP_PORTAL_STATE_PATH`, bootstrap tokens for the traveler and approver, then
-`--receipt-output` / `--consumer-state-output`). On cold local checkouts under
+sections **1. Export runtime configuration** through **6. Run the deterministic
+cross-repo smoke** (disposable `TPP_PORTAL_STATE_PATH`, bootstrap tokens for
+the traveler and approver before service startup, then `--receipt-output` /
+`--consumer-state-output`). On cold local checkouts under
 cloud-synced storage, service startup can take tens of seconds while
 spreadsheet dependencies import before `/readyz` is reachable; wait for
 readiness before treating the integration as failed.

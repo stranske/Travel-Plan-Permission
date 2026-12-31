@@ -71,12 +71,17 @@ export TPP_AUTH_MODE="static-token"
 export TPP_ACCESS_TOKEN="dev-token"
 ```
 
-For the cross-repo restart smoke, configure a disposable state store **before**
-starting the service. Export the same path in both shells, including the shell
-that starts the replacement process:
+For the cross-repo restart smoke, stay in bootstrap-token mode and configure
+both the disposable state store and the two test identities **before** starting
+the service so any token setup failure happens before service startup or
+mutating requests. Export the same `TPP_PORTAL_STATE_PATH` in every shell
+(including the shell that starts the replacement process), and export the two
+bootstrap tokens in the shell that runs `tpp-cross-repo-smoke`:
 
 ```bash
 export TPP_PORTAL_STATE_PATH=/tmp/tpp-smoke-state.sqlite3
+export TPP_PLANNER_TOKEN="$(tpp-planner-token --subject smoke-traveler)"
+export TPP_MANAGER_TOKEN="$(tpp-planner-token --subject smoke-manager --permission approve)"
 ```
 
 ### 2. Start the planner-facing service
@@ -150,16 +155,14 @@ The same override also works through `TPP_PLANNER_FIXTURES_DIR`.
 
 ### 6. Run the deterministic cross-repo smoke
 
-When a sibling `trip-planner` checkout is available, use only a disposable
-local/CI state store and test identities for this mutating rehearsal; no real
-manager action is certified. Export the same `TPP_PORTAL_STATE_PATH` in every
-shell (including the replacement process after restart), set bootstrap mode as
-in section 1, mint **both** identities **before** the first mutating command,
-then run the smoke harness once with receipt outputs:
+When a sibling `trip-planner` checkout is available, use only the disposable
+local/CI state store and test identities configured in section 1 for this
+mutating rehearsal; no real manager action is certified. With the service
+running on `TPP_PORTAL_STATE_PATH` and both `TPP_PLANNER_TOKEN` and
+`TPP_MANAGER_TOKEN` already exported before startup, run the smoke harness once
+with receipt outputs:
 
 ```bash
-export TPP_PLANNER_TOKEN="$(tpp-planner-token --subject smoke-traveler)"
-export TPP_MANAGER_TOKEN="$(tpp-planner-token --subject smoke-manager --permission approve)"
 tpp-cross-repo-smoke --trip-planner-root ../trip-planner \
   --receipt-output /tmp/tpp-approved-receipt.json \
   --consumer-state-output /tmp/tpp-consumer-state.json
