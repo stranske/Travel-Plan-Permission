@@ -327,7 +327,9 @@ def test_poll_status_rejects_misrouted_execution_id() -> None:
 
 
 def test_poll_status_rejects_conflicting_result_payload_and_proposal_status() -> None:
-    payload = _operation_payload(submission_status="succeeded", execution_state="succeeded", terminal=True)
+    payload = _operation_payload(
+        submission_status="succeeded", execution_state="succeeded", terminal=True
+    )
     payload["result_payload"] = {
         **payload["result_payload"],  # type: ignore[dict-item]
         "execution_id": "exec-result",
