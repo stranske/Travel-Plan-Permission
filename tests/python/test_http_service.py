@@ -1579,9 +1579,8 @@ def test_snapshot_route_returns_bad_request_for_contract_mismatch(
     lookup_payload = lookup.json()
     assert lookup_payload["policy_status"] == baseline_payload["policy_status"]
     assert lookup_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
-    assert (
-        store.lookup_trip_plan(trip_id).model_dump(mode="json")
-        == baseline_plan.model_dump(mode="json")
+    assert store.lookup_trip_plan(trip_id).model_dump(mode="json") == baseline_plan.model_dump(
+        mode="json"
     )
 
     store.close()
@@ -1596,9 +1595,8 @@ def test_snapshot_route_returns_bad_request_for_contract_mismatch(
     reopened_payload = lookup_after_reopen.json()
     assert reopened_payload["policy_status"] == baseline_payload["policy_status"]
     assert reopened_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
-    assert (
-        reopened.lookup_trip_plan(trip_id).model_dump(mode="json")
-        == baseline_plan.model_dump(mode="json")
+    assert reopened.lookup_trip_plan(trip_id).model_dump(mode="json") == baseline_plan.model_dump(
+        mode="json"
     )
 
 
@@ -9106,7 +9104,7 @@ def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
         restored.close()
 
 
-def test_pending_validation_snapshot_publishes_once_after_failed_write_and_reopen(
+def test_pending_validation_snapshot_publishes_once_after_partial_write_and_reopen(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -9119,17 +9117,25 @@ def test_pending_validation_snapshot_publishes_once_after_failed_write_and_reope
     review = _seed_pending_manager_review_for_snapshots(store)
     store._persist_state()
     assert store.validation_snapshot_store is not None
-    original_append = ValidationSnapshotStore.append_idempotent
+    original_open = Path.open
     attempts = 0
 
-    def fail_once(self, snapshot):
+    def open_with_partial_snapshot_write(path: Path, mode: str = "r", *args, **kwargs):
         nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise OSError("synthetic snapshot write failure")
-        return original_append(self, snapshot)
+        handle = original_open(path, mode, *args, **kwargs)
+        if mode == "x" and path.is_relative_to(snapshot_dir):
+            attempts += 1
+            if attempts == 1:
+                write = handle.write
 
-    monkeypatch.setattr(ValidationSnapshotStore, "append_idempotent", fail_once)
+                def write_partial_snapshot(payload: str) -> int:
+                    write(payload[: len(payload) // 2])
+                    raise OSError("synthetic interruption during snapshot write")
+
+                monkeypatch.setattr(handle, "write", write_partial_snapshot)
+        return handle
+
+    monkeypatch.setattr(Path, "open", open_with_partial_snapshot_write)
 
     updated = store.apply_manager_review_action(
         review.review_id,
@@ -9149,6 +9155,7 @@ def test_pending_validation_snapshot_publishes_once_after_failed_write_and_reope
     assert len(decision_events) == 1
     assert decision_events[0].outcome == http_service.ReviewAction.APPROVE.value
 
+    store.close()
     reloaded = PlannerProposalStore(state_path=state_path)
     try:
         entries = ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(

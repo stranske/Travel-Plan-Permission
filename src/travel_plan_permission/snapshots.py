@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -234,9 +235,12 @@ class ValidationSnapshotStore:
         if len(payload.encode("utf-8")) > 10_240:
             msg = "Snapshot exceeds 10KB; reduce payload size or adjust snapshot fields"
             raise ValueError(msg)
-        # Immutable writes: refuse to overwrite an existing snapshot.
-        with target.open("x", encoding="utf-8") as handle:
-            handle.write(payload)
+        # Publish only after the write closes successfully, with exclusive creation.
+        with TemporaryDirectory(dir=trip_path, prefix=".snapshot-") as staging_dir:
+            staged = Path(staging_dir) / "snapshot.tmp"
+            with staged.open("x", encoding="utf-8") as handle:
+                handle.write(payload)
+            target.hardlink_to(staged)
         return target
 
     def append_idempotent(self, snapshot: ValidationSnapshot) -> Path:
