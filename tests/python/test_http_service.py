@@ -8903,6 +8903,7 @@ def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
         del replace
         raise RuntimeError("forced portal-state persistence failure")
 
+    original_save_snapshot = store.store.save_snapshot
     store.store.save_snapshot = fail_save_snapshot  # type: ignore[method-assign]
     before_security_events = list(store.security.audit_log.events)
     before_pending_audit = list(store.pending_audit_events)
@@ -8927,17 +8928,37 @@ def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
 
     snapshot_store = ValidationSnapshotStore(snapshot_dir)
     assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == []
+    store.store.save_snapshot = original_save_snapshot  # type: ignore[method-assign]
+    recovered = store.apply_manager_review_action(
+        review.review_id,
+        action=http_service.ReviewAction.APPROVE,
+        actor_id="manager-17",
+        rationale="Retry manager approval after rolled-back persistence failure.",
+    )
+    assert recovered.status == http_service.ReviewStatus.APPROVED
+    entries = snapshot_store.load_trip_snapshots(review.trip_plan.trip_id)
+    assert len(entries) == 1
+    decision_events = _manager_review_security_events(
+        store.list_audit_events(),
+        review_id=review.review_id,
+    )
+    assert len(decision_events) == 1
+    assert decision_events[0].outcome == http_service.ReviewAction.APPROVE.value
+
     restored = PlannerProposalStore(state_path=state_path)
     try:
         assert restored.lookup_manager_review(review.review_id).status == (
-            http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+            http_service.ReviewStatus.APPROVED
         )
+        assert len(snapshot_store.load_trip_snapshots(review.trip_plan.trip_id)) == 1
         assert (
-            _manager_review_security_events(
-                restored.list_audit_events(),
-                review_id=review.review_id,
+            len(
+                _manager_review_security_events(
+                    restored.list_audit_events(),
+                    review_id=review.review_id,
+                )
             )
-            == []
+            == 1
         )
         assert restored.pending_validation_snapshots == []
     finally:
