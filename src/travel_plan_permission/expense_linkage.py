@@ -129,16 +129,17 @@ def resolve_expense_linkage(
         if portal_draft is not None
         else (evicted_draft_id if evicted_draft_id is not None else approved_request_id)
     )
-    review_draft_id = portal_draft.draft_id if portal_draft is not None else evicted_draft_id
 
     exception_resolution = _exception_linkage_resolution(
         proposal_store, linked_draft_id, portal_draft
     )
-    draft_manager_review = (
-        proposal_store.lookup_manager_review_for_draft(review_draft_id)
-        if review_draft_id is not None
-        else None
-    )
+    draft_manager_review = proposal_store.lookup_manager_review_for_draft(linked_draft_id)
+
+    if draft_manager_review is not None and draft_manager_review.status in (
+        ReviewStatus.REJECTED,
+        ReviewStatus.CHANGES_REQUESTED,
+    ):
+        return _manager_review_linkage_resolution(draft_manager_review)
 
     if exception_resolution is not None and exception_resolution.is_approved:
         return exception_resolution

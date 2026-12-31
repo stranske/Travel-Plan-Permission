@@ -28,6 +28,7 @@
 - The browser-facing expense portal lives at `/portal/expenses/new` and links every draft to an approved request identifier before export.
 - Reviewers can see three explicit states in one screen: receipt missing/incomplete vs attached, policy warnings from the approval engine, and the current reimbursement/accounting disposition.
 - Accounting handoff artifacts are generated through `ExportService.to_csv()` and `ExportService.to_excel()` so the portal reuses the existing export layer rather than producing ad hoc files.
+- Manager-review outcome takes precedence over an approved exception request for expense linkage: a rejected or changes-requested manager review blocks new expense review saves and revalidated CSV/XLSX downloads for every supported identifier (manager review ID, portal draft ID, submission request ID, and evicted submission draft mapping). An approved exception still authorizes export when manager review is only pending and has no explicit denial.
 - OCR text is optional and advisory: extracted vendor/total/date are surfaced next to the manually entered receipt values so reviewers can spot mismatches before reimbursement.
 
 ### Literal text in accounting exports
