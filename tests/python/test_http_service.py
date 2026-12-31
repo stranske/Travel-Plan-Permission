@@ -1522,22 +1522,145 @@ def test_main_fails_fast_when_runtime_is_misconfigured(monkeypatch, capsys) -> N
     assert "missing:" in capsys.readouterr().err
 
 
-def test_snapshot_route_returns_bad_request_for_contract_mismatch(monkeypatch) -> None:
+def test_snapshot_route_returns_bad_request_for_contract_mismatch(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A rejected body request must not replace a previously accepted trip-ID cache entry."""
     _set_runtime_env(monkeypatch)
-    client = TestClient(create_app())
+    state_path = tmp_path / "snapshot-mismatch.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
     trip_plan = _load_fixture("proposal_submission.json")
     snapshot_request = _load_fixture("policy_snapshot_request.json")
-    snapshot_request["trip_id"] = "trip-mismatch"
+    trip_id = str(trip_plan["trip_id"])
 
-    response = client.request(
+    seed = client.request(
         "GET",
         "/api/planner/policy-snapshot",
         headers=AUTH_HEADER,
         json={"trip_plan": trip_plan, "request": snapshot_request},
     )
+    assert seed.status_code == 200
+    baseline_payload = seed.json()
+    baseline_plan = store.lookup_trip_plan(trip_id)
+    assert baseline_plan is not None
 
-    assert response.status_code == 400
-    assert "trip_id" in response.json()["detail"]
+    changed_plan = deepcopy(trip_plan)
+    changed_plan["purpose"] = "Changed evidence must not persist on contract mismatch"
+    bad_request = deepcopy(snapshot_request)
+    bad_request["trip_id"] = "trip-mismatch"
+
+    rejected = client.request(
+        "GET",
+        "/api/planner/policy-snapshot",
+        headers=AUTH_HEADER,
+        json={"trip_plan": changed_plan, "request": bad_request},
+    )
+
+    assert rejected.status_code == 400
+    assert "trip_id" in rejected.json()["detail"]
+
+    lookup = client.get(
+        "/api/planner/policy-snapshot",
+        params={"trip_id": trip_id},
+        headers=AUTH_HEADER,
+    )
+    assert lookup.status_code == 200
+    lookup_payload = lookup.json()
+    assert lookup_payload["policy_status"] == baseline_payload["policy_status"]
+    assert lookup_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
+    assert (
+        store.lookup_trip_plan(trip_id).model_dump(mode="json")
+        == baseline_plan.model_dump(mode="json")
+    )
+
+    store.close()
+    reopened = PlannerProposalStore(state_path=state_path)
+    reopened_client = TestClient(create_app(reopened))
+    lookup_after_reopen = reopened_client.get(
+        "/api/planner/policy-snapshot",
+        params={"trip_id": trip_id},
+        headers=AUTH_HEADER,
+    )
+    assert lookup_after_reopen.status_code == 200
+    reopened_payload = lookup_after_reopen.json()
+    assert reopened_payload["policy_status"] == baseline_payload["policy_status"]
+    assert reopened_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
+    assert (
+        reopened.lookup_trip_plan(trip_id).model_dump(mode="json")
+        == baseline_plan.model_dump(mode="json")
+    )
+
+
+def test_snapshot_route_rejected_first_request_leaves_trip_unknown(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _set_runtime_env(monkeypatch)
+    state_path = tmp_path / "snapshot-rejected-first.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    trip_plan = _load_fixture("proposal_submission.json")
+    snapshot_request = _load_fixture("policy_snapshot_request.json")
+    trip_id = str(trip_plan["trip_id"])
+    bad_request = deepcopy(snapshot_request)
+    bad_request["trip_id"] = "trip-mismatch"
+
+    rejected = client.request(
+        "GET",
+        "/api/planner/policy-snapshot",
+        headers=AUTH_HEADER,
+        json={"trip_plan": trip_plan, "request": bad_request},
+    )
+
+    assert rejected.status_code == 400
+    assert "trip_id" in rejected.json()["detail"]
+    assert store.lookup_trip_plan(trip_id) is None
+
+    lookup = client.get(
+        "/api/planner/policy-snapshot",
+        params={"trip_id": trip_id},
+        headers=AUTH_HEADER,
+    )
+    assert lookup.status_code == 404
+
+
+def test_snapshot_route_matching_id_update_changes_guidance_and_etag(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _set_runtime_env(monkeypatch)
+    state_path = tmp_path / "snapshot-matching-update.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    trip_plan = _load_fixture("proposal_submission.json")
+    snapshot_request = _load_fixture("policy_snapshot_request.json")
+    trip_id = str(trip_plan["trip_id"])
+
+    seed = client.request(
+        "GET",
+        "/api/planner/policy-snapshot",
+        headers=AUTH_HEADER,
+        json={"trip_plan": trip_plan, "request": snapshot_request},
+    )
+    assert seed.status_code == 200
+    baseline_payload = seed.json()
+    baseline_trigger_codes = [trigger["code"] for trigger in baseline_payload["approval_triggers"]]
+
+    updated_plan = deepcopy(trip_plan)
+    updated_plan["fare_evidence_attached"] = False
+
+    update = client.request(
+        "GET",
+        "/api/planner/policy-snapshot",
+        headers=AUTH_HEADER,
+        json={"trip_plan": updated_plan, "request": snapshot_request},
+    )
+    assert update.status_code == 200
+    updated_payload = update.json()
+    updated_trigger_codes = [trigger["code"] for trigger in updated_payload["approval_triggers"]]
+    assert updated_trigger_codes != baseline_trigger_codes
+    assert "fare_evidence" in updated_trigger_codes
+    assert updated_payload["versioning"]["etag"] != baseline_payload["versioning"]["etag"]
+    assert store.lookup_trip_plan(trip_id).fare_evidence_attached is False
 
 
 def test_portal_home_and_request_form_render() -> None:
