@@ -272,6 +272,24 @@ examples:
 
 ## Change Management
 
+### Proposal identifier (`proposal_id`) format
+
+- `proposal_id` must be a non-empty, non-whitespace-only UTF-8 string that fits
+  in a single URL path segment for
+  `GET /api/planner/proposals/{proposal_id}/executions/{execution_id}`.
+- Unsupported `proposal_id` values are rejected on `POST /api/planner/proposals`
+  with HTTP `400 Bad Request` before any submission or proposal audit event is
+  recorded. Rejected values include empty or whitespace-only strings, path
+  separators (`/` and `\`), relative dot-segments (`.` and `..`), and ASCII
+  control characters (`U+0000`–`U+001F`, `U+007F`).
+- Characters outside RFC 3986 unreserved characters (for example, spaces and `#`
+  in `April #1`) are accepted in `proposal_id` and percent-encoded as a single
+  path segment (`April%20%231`) by both the server-advertised `status_endpoint`
+  and `TravelPlanPermissionClient.poll_status`.
+- Existing fixtures under `tests/fixtures/planner_integration/` already use
+  ordinary single-segment `proposal_id` values (`proposal-123` and
+  `proposal-2001`), so no fixture file changes were required for this rule.
+
 Any future change to the planner-facing seam should update all three of the
 following together:
 

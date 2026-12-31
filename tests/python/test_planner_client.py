@@ -252,3 +252,48 @@ def test_poll_status_parses_planner_status_contract_fixture() -> None:
     assert result.proposal_status is not None
     assert result.proposal_status.status.value == "approved"
     assert result.proposal_status.approval_history[0].approver_id == "manager-001"
+
+
+@pytest.mark.parametrize(
+    ("proposal_id", "expected_segment"),
+    [
+        ("proposal-123", "proposal-123"),
+        ("April 1", "April%201"),
+        ("April #1", "April%20%231"),
+        ("regional/123", "regional%2F123"),
+    ],
+    ids=["ordinary", "space", "fragment", "slash"],
+)
+def test_poll_status_percent_encodes_proposal_id_path_segment(
+    proposal_id: str,
+    expected_segment: str,
+) -> None:
+    payload = _operation_payload()
+    payload["result_payload"] = {
+        **payload["result_payload"],  # type: ignore[dict-item]
+        "proposal_id": proposal_id,
+    }
+    payload["proposal_status"] = {
+        **payload["proposal_status"],  # type: ignore[dict-item]
+        "proposal_id": proposal_id,
+    }
+    payload["status_endpoint"] = (
+        f"GET /api/planner/proposals/{expected_segment}/executions/exec-949"
+    )
+    transport = ScriptedTransport([_json_response(payload)])
+    client = _client(transport)
+
+    result = client.poll_status(proposal_id=proposal_id, execution_id="exec-949")
+
+    assert result.result_payload["proposal_id"] == proposal_id
+    assert result.proposal_status is not None
+    assert result.proposal_status.proposal_id == proposal_id
+    method, url, headers, json_body, timeout = transport.calls[0]
+    assert method == "GET"
+    assert (
+        url
+        == f"https://tpp.example.test/api/planner/proposals/{expected_segment}/executions/exec-949"
+    )
+    assert headers["Authorization"] == "Bearer planner-token"
+    assert json_body is None
+    assert timeout == 2.5

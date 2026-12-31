@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib import error, request
 
+from .planner_status import format_proposal_status_path
 from .policy_api import (
     PlannerProposalEvaluationResult,
     PlannerProposalOperationResponse,
@@ -153,7 +154,7 @@ class TravelPlanPermissionClient:
     ) -> PlannerProposalOperationResponse:
         payload = self._request_json(
             "GET",
-            f"/api/planner/proposals/{proposal_id}/executions/{execution_id}",
+            format_proposal_status_path(proposal_id=proposal_id, execution_id=execution_id),
             json_body=None,
             step="proposal status",
         )
