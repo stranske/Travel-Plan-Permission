@@ -91,8 +91,67 @@ def test_portal_review_state_mirrors_single_fare_inputs_in_answers() -> None:
     assert state.trip_plan.lowest_fare == Decimal(state.answers["lowest_fare"])
 
 
-def test_portal_review_sub_cent_fares_normalize_before_policy_and_workbook() -> None:
-    """Sub-cent itinerary fares must not bypass fare_comparison while the workbook shows them."""
+@pytest.mark.parametrize(
+    ("fare_overrides", "fields_to_remove", "expected_lowest"),
+    [
+        pytest.param(
+            {
+                "flight_pref_outbound.roundtrip_cost": "589.904",
+                "selected_fare": "589.90",
+                "lowest_cost_roundtrip": "389.90",
+                "lowest_fare": "389.90",
+            },
+            (),
+            "389.90",
+            id="itinerary-selected-sub-cent",
+        ),
+        pytest.param(
+            {
+                "flight_pref_outbound.roundtrip_cost": "589.90",
+                "selected_fare": "589.904",
+                "lowest_cost_roundtrip": "389.90",
+                "lowest_fare": "389.90",
+            },
+            (),
+            "389.90",
+            id="policy-selected-sub-cent",
+        ),
+        pytest.param(
+            {"flight_pref_outbound.roundtrip_cost": "589.904"},
+            ("selected_fare",),
+            "430.00",
+            id="itinerary-only-sub-cent",
+        ),
+        pytest.param(
+            {
+                "flight_pref_outbound.roundtrip_cost": "589.90",
+                "selected_fare": "589.90",
+                "lowest_cost_roundtrip": "389.904",
+                "lowest_fare": "389.90",
+            },
+            (),
+            "389.90",
+            id="itinerary-lowest-sub-cent",
+        ),
+        pytest.param(
+            {
+                "flight_pref_outbound.roundtrip_cost": "589.90",
+                "selected_fare": "589.90",
+                "lowest_cost_roundtrip": "389.90",
+                "lowest_fare": "389.904",
+            },
+            (),
+            "389.90",
+            id="policy-lowest-sub-cent",
+        ),
+    ],
+)
+def test_portal_review_sub_cent_fares_normalize_before_policy_and_workbook(
+    fare_overrides: dict[str, str],
+    fields_to_remove: tuple[str, ...],
+    expected_lowest: str,
+) -> None:
+    """Sub-cent fare fields must normalize to cents for policy, canonical payload, and workbook."""
     from decimal import Decimal
 
     from travel_plan_permission.http_service import (
@@ -102,10 +161,9 @@ def test_portal_review_sub_cent_fares_normalize_before_policy_and_workbook() -> 
     from travel_plan_permission.policy_api import _context_from_plan, _plan_field_values
 
     answers = _portal_form_payload()
-    answers["flight_pref_outbound.roundtrip_cost"] = "589.904"
-    answers["selected_fare"] = "589.90"
-    answers["lowest_cost_roundtrip"] = "389.90"
-    answers["lowest_fare"] = "389.90"
+    for field in fields_to_remove:
+        answers.pop(field, None)
+    answers.update(fare_overrides)
 
     state = portal_review.portal_review_state(
         "sub-cent-fares",
@@ -119,12 +177,46 @@ def test_portal_review_sub_cent_fares_normalize_before_policy_and_workbook() -> 
     assert state.canonical_plan is not None
     assert state.answers["flight_pref_outbound.roundtrip_cost"] == "589.90"
     assert state.answers["selected_fare"] == "589.90"
+    assert state.answers["lowest_cost_roundtrip"] == expected_lowest
+    assert state.answers["lowest_fare"] == expected_lowest
 
     policy_context = _context_from_plan(state.trip_plan)
     workbook_fields = _plan_field_values(state.trip_plan, canonical_plan=state.canonical_plan)
+    expected_lowest_decimal = Decimal(expected_lowest)
     assert policy_context.selected_fare == Decimal("589.90")
+    assert policy_context.lowest_fare == expected_lowest_decimal
     assert workbook_fields["flight_pref_outbound.roundtrip_cost"] == Decimal("589.90")
+    assert workbook_fields["lowest_cost_roundtrip"] == expected_lowest_decimal
     assert policy_context.selected_fare == workbook_fields["flight_pref_outbound.roundtrip_cost"]
+
+
+def test_portal_review_state_rejects_negative_sub_cent_lowest_fare() -> None:
+    """Negative sub-cent fares must not normalize to zero and bypass ge=0 validation."""
+    from travel_plan_permission.http_service import (
+        _PORTAL_REQUIRED_FIELDS,
+        _canonical_payload_from_answers,
+    )
+
+    answers = _portal_form_payload()
+    answers["lowest_cost_roundtrip"] = "-0.004"
+    answers["lowest_fare"] = "-0.004"
+
+    state = portal_review.portal_review_state(
+        "negative-sub-cent-fare",
+        answers,
+        required_fields=_PORTAL_REQUIRED_FIELDS,
+        canonical_payload_builder=_canonical_payload_from_answers,
+        generate_artifacts=False,
+    )
+
+    assert state.validation_errors
+    assert state.canonical_plan is None
+    assert state.answers["lowest_cost_roundtrip"] == "-0.004"
+
+
+def test_normalize_portal_fare_answers_rounds_positive_sub_cent_to_cents() -> None:
+    normalized = portal_review._normalize_portal_fare_answers({"lowest_cost_roundtrip": "0.004"})
+    assert normalized["lowest_cost_roundtrip"] == "0.00"
 
 
 def test_portal_review_field_values_match_policy_check_context() -> None:

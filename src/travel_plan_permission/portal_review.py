@@ -48,7 +48,7 @@ def _is_provided_portal_fare(value: object) -> bool:
     return not (isinstance(value, str) and not value.strip())
 
 
-def _portal_decimal_answer(value: object) -> Decimal | None:
+def _portal_unquantized_decimal(value: object) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
@@ -63,8 +63,18 @@ def _portal_decimal_answer(value: object) -> Decimal | None:
         amount = raw if raw is not None else Decimal(str(value).strip())
         if not amount.is_finite():
             return None
-        return amount.quantize(Decimal("0.01"))
+        return amount
     except (InvalidOperation, ValueError):
+        return None
+
+
+def _portal_decimal_answer(value: object) -> Decimal | None:
+    amount = _portal_unquantized_decimal(value)
+    if amount is None:
+        return None
+    try:
+        return amount.quantize(Decimal("0.01"))
+    except InvalidOperation:
         return None
 
 
@@ -112,8 +122,10 @@ def _normalize_portal_fare_answers(answers: dict[str, object]) -> dict[str, obje
 
     normalized = dict(answers)
     for fare_field in (field for pair in _PORTAL_FARE_FIELD_PAIRS for field in pair):
-        amount = _portal_decimal_answer(normalized.get(fare_field))
-        if amount is not None:
+        fare_value = normalized.get(fare_field)
+        amount = _portal_decimal_answer(fare_value)
+        raw_amount = _portal_unquantized_decimal(fare_value)
+        if amount is not None and raw_amount is not None and raw_amount >= 0:
             normalized[fare_field] = format(amount, "f")
     return normalized
 
