@@ -34,6 +34,7 @@ from travel_plan_permission.policy_api import (  # noqa: E402
     check_trip_plan,
     get_policy_snapshot,
 )
+from travel_plan_permission.validation import PolicyValidator  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "render_policy_report.py"
@@ -169,7 +170,7 @@ def _run_local_report(
     tmp_path: Path,
     stem: str,
     capsys,
-) -> str:
+) -> tuple[str, str]:
     """Write payload to disk, render HTML, and return the markup."""
 
     source = tmp_path / f"{stem}.json"
@@ -178,6 +179,15 @@ def _run_local_report(
     assert renderer.main([str(source), str(output)]) == 0
     captured = capsys.readouterr()
     return output.read_text(encoding="utf-8"), captured.out
+
+
+def _html_row_for_rule_code(markup: str, rule_code: str) -> str:
+    """Return the first results-table row that lists ``rule_code``."""
+
+    pattern = rf"<tr>\s*<td class=\"rule\">{re.escape(rule_code)}</td>.*?</tr>"
+    match = re.search(pattern, markup, flags=re.DOTALL)
+    assert match is not None, f"{rule_code} row missing from report"
+    return match.group(0)
 
 
 @pytest.fixture(scope="module")
@@ -424,18 +434,24 @@ def test_short_notice_pending_exception_matches_planner_and_snapshot(
     assert f'<span class="verdict verdict-{expected_verdict}">{expected_verdict}</span>' in markup
     captured = capsys.readouterr()
     assert captured.out.startswith(f"{expected_verdict} — wrote")
+    _, _, validation_results = renderer.evaluate_plan(payload)
+    assert renderer.verdict_for([], validation_results) == "BLOCKED"
 
 
 def test_short_notice_approved_advance_booking_exception_report_compliant(
     renderer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    """Approved ADV-001 waiver must match planner pass and show COMPLIANT offline."""
+    """Regression: sole blocking ADV-001 waived offline shows COMPLIANT with waiver text."""
 
     evaluation_date = date(2026, 1, 15)
     _fixed_evaluation_date(monkeypatch, evaluation_date)
     payload = _approved_advance_booking_payload(evaluation_date)
 
     plan = load_trip_plan_input(payload).plan
+    validator = PolicyValidator.from_runtime_config()
+    raw_results = validator.validate_plan(plan)
+    assert [result.code for result in raw_results if result.is_blocking] == ["ADV-001"]
+
     check_result = check_trip_plan(plan)
     snapshot = get_policy_snapshot(plan)
     assert check_result.status == "pass"
@@ -446,13 +462,18 @@ def test_short_notice_approved_advance_booking_exception_report_compliant(
     )
     assert '<span class="verdict verdict-COMPLIANT">COMPLIANT</span>' in markup
     assert cli_line.startswith("COMPLIANT — wrote")
-    assert "ADV-001" in markup
-    assert "Waived by approved advance_booking exception." in markup
-    assert 'class="outcome outcome-error">error</td>' in markup or "outcome-warning" in markup
-    assert (
-        'class="outcome outcome-failed">FAILED</td>'
-        not in markup.split("ADV-001")[1].split("</tr>")[0]
-    )
+
+    _, _, validation_results = renderer.evaluate_plan(payload)
+    adv_results = [result for result in validation_results if result.code == "ADV-001"]
+    assert len(adv_results) == 1
+    assert not adv_results[0].is_blocking
+    assert "Waived by approved advance_booking exception." in adv_results[0].message
+    assert renderer.verdict_for([], validation_results) == "COMPLIANT"
+
+    adv_row = _html_row_for_rule_code(markup, "ADV-001")
+    assert 'class="outcome outcome-error">error</td>' in adv_row
+    assert "outcome-failed" not in adv_row
+    assert "Waived by approved advance_booking exception." in adv_row
 
 
 def test_short_notice_rejected_exception_stays_blocked(
@@ -475,6 +496,8 @@ def test_short_notice_rejected_exception_stays_blocked(
     )
     assert '<span class="verdict verdict-BLOCKED">BLOCKED</span>' in markup
     assert cli_line.startswith("BLOCKED — wrote")
+    _, _, validation_results = renderer.evaluate_plan(payload)
+    assert renderer.verdict_for([], validation_results) == "BLOCKED"
 
 
 def test_short_notice_approved_without_fare_evidence_stays_blocked(
@@ -497,6 +520,16 @@ def test_short_notice_approved_without_fare_evidence_stays_blocked(
     assert '<span class="verdict verdict-BLOCKED">BLOCKED</span>' in markup
     assert cli_line.startswith("BLOCKED — wrote")
     assert "fare_evidence" in markup
+    _, policy_results, validation_results = renderer.evaluate_plan(payload)
+    assert renderer.verdict_for(policy_results, validation_results) == "BLOCKED"
+
+
+def test_render_policy_report_evaluate_plan_uses_apply_exception_waivers() -> None:
+    """Local report evaluation must share the portal waiver helper."""
+
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "from travel_plan_permission.exception_waivers import apply_exception_waivers" in source
+    assert "apply_exception_waivers(plan, validator, validator.validate_plan(plan))" in source
 
 
 def test_report_verdict_with_advisory_validation(renderer, tmp_path: Path, capsys) -> None:
