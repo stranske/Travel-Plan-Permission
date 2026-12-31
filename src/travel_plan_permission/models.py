@@ -504,6 +504,7 @@ class TripPlan(BaseModel):
         timestamp: datetime | None = None,
         snapshot_store: ValidationSnapshotStore | None = None,
         validator: PolicyValidator | None = None,
+        reference_date: date | None = None,
     ) -> ApprovalEvent:
         """Append an immutable approval event and update trip status."""
 
@@ -534,8 +535,13 @@ class TripPlan(BaseModel):
         self.status = new_status
 
         if snapshot_store is not None:
+            from .exception_waivers import apply_exception_waivers
+
             validator = validator or PolicyValidator.from_file()
-            results = self.validation_results or validator.validate_plan(self)
+            raw_results = self.validation_results or validator.validate_plan(
+                self, reference_date=reference_date
+            )
+            results = apply_exception_waivers(self, validator, raw_results)
             self.validation_results = results
             policy_version = policy_version_hash(validator)
             previous_hash = snapshot_store.last_chain_hash(self.trip_id)

@@ -8,7 +8,14 @@ from decimal import Decimal
 
 import pytest
 
-from travel_plan_permission.models import ApprovalOutcome, TripPlan
+import travel_plan_permission.validation as validation_module
+from travel_plan_permission.models import (
+    ApprovalOutcome,
+    ExceptionRequest,
+    ExceptionStatus,
+    ExceptionType,
+    TripPlan,
+)
 from travel_plan_permission.snapshots import (
     ValidationSnapshot,
     ValidationSnapshotStore,
@@ -370,3 +377,81 @@ def test_snapshot_hashes_round_trip_and_chain_reload(tmp_path) -> None:
     assert reopened.load_trip_snapshots(first.trip_id) == [first, second]
     assert reopened.last_chain_hash(first.trip_id) == second.chain_hash
     assert first_path.read_bytes() == original_bytes
+
+
+def _advance_booking_plan(
+    *,
+    evaluation_date: date,
+    exception_status: ExceptionStatus,
+) -> TripPlan:
+    justification = "Urgent invitation received three days prior to the workshop start date."
+    return TripPlan(
+        trip_id="TRIP-ADV-SNAPSHOT",
+        traveler_name="Dana Analyst",
+        destination="New York, NY",
+        departure_date=evaluation_date + timedelta(days=3),
+        return_date=evaluation_date + timedelta(days=5),
+        purpose="Workshop",
+        estimated_cost=Decimal("1200.00"),
+        exception_requests=[
+            ExceptionRequest(
+                type=ExceptionType.ADVANCE_BOOKING,
+                justification=justification,
+                requestor="dana.analyst",
+            ).model_copy(update={"status": exception_status})
+        ],
+    )
+
+
+@pytest.fixture()
+def evaluation_date(monkeypatch: pytest.MonkeyPatch) -> date:
+    fixed = date(2026, 1, 15)
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> FixedDate:
+            return cls(fixed.year, fixed.month, fixed.day)
+
+    monkeypatch.setattr(validation_module, "date", FixedDate)
+    return fixed
+
+
+@pytest.mark.parametrize(
+    ("exception_status", "waived"),
+    [(ExceptionStatus.APPROVED, True), (ExceptionStatus.PENDING, False)],
+)
+def test_recheck_advance_booking_exception_waiver(
+    tmp_path,
+    evaluation_date: date,
+    exception_status: ExceptionStatus,
+    waived: bool,
+) -> None:
+    from travel_plan_permission.exception_waivers import apply_exception_waivers
+
+    validator = PolicyValidator.from_runtime_config()
+    plan = _advance_booking_plan(
+        evaluation_date=evaluation_date,
+        exception_status=exception_status,
+    )
+    results = apply_exception_waivers(
+        plan,
+        validator,
+        validator.validate_plan(plan, reference_date=evaluation_date),
+    )
+    store = ValidationSnapshotStore(base_path=tmp_path)
+    snapshot = snapshot_from_plan(
+        plan,
+        results=results,
+        policy_version=policy_version_hash(validator),
+        previous_hash=store.last_chain_hash(plan.trip_id),
+    )
+    store.append(snapshot)
+
+    rechecked_results, comparison = store.recheck(
+        snapshot, validator, reference_date=evaluation_date
+    )
+
+    advance = [result for result in rechecked_results if result.code == "ADV-001"]
+    assert len(advance) == 1
+    assert advance[0].blocking is not waived
+    assert comparison.has_differences() is False

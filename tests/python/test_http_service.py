@@ -48,6 +48,7 @@ from travel_plan_permission.http_service import (
     main,
 )
 from travel_plan_permission.models import (
+    ApprovalOutcome,
     ApprovalStatus,
     ExceptionApprovalLevel,
     ExceptionStatus,
@@ -6222,15 +6223,15 @@ def test_operator_docs_do_not_reference_legacy_portal_requests_paths() -> None:
         ("README.md", readme),
         ("docs/local-testing-plan.md", local_plan),
     ):
-        assert "/portal/requests" not in text, (
-            f"{label} still references removed /portal/requests paths"
-        )
-        assert "/portal/draft/new" in text, (
-            f"{label} must document /portal/draft/new for draft creation"
-        )
-        assert "/portal/review/{draft_id}" in text, (
-            f"{label} must document /portal/review/{{draft_id}} for review"
-        )
+        assert (
+            "/portal/requests" not in text
+        ), f"{label} still references removed /portal/requests paths"
+        assert (
+            "/portal/draft/new" in text
+        ), f"{label} must document /portal/draft/new for draft creation"
+        assert (
+            "/portal/review/{draft_id}" in text
+        ), f"{label} must document /portal/review/{{draft_id}} for review"
 
 
 def test_portal_artifacts_raise_runtime_error_without_bundle_mappings(
@@ -8180,9 +8181,7 @@ def test_manager_decision_http_process_restart(
         assert evaluation["outcome"] == (
             "exception_required"
             if with_exception
-            else "non_compliant"
-            if action == "reject"
-            else evaluation_before["outcome"]
+            else "non_compliant" if action == "reject" else evaluation_before["outcome"]
         )
         assert evaluation["exception_requirements"] == evaluation_before["exception_requirements"]
         assert evaluation["policy_result"] == evaluation_before["policy_result"]
@@ -8292,9 +8291,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
         and re.search(r"\.\[[^\]]*\borchestration\b[^\]]*\]", step["run"]) is not None
         for step in orchestration_steps
     )
-    assert installs_orchestration_extra, (
-        "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
-    )
+    assert (
+        installs_orchestration_extra
+    ), "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
 
     lines = issues_txt_path.read_text(encoding="utf-8").splitlines()
     orchestration_task_window = "\n".join(lines[111:114])
@@ -8321,9 +8320,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
     ]
     assert len(orchestration_checkbox_lines) >= 2
     for line in orchestration_checkbox_lines:
-        assert line.startswith("- [x] "), (
-            f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
-        )
+        assert line.startswith(
+            "- [x] "
+        ), f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
         assert "(needs-human)" not in line
         assert ".github/workflows/ci.yml:62-88" in line
 
@@ -8570,3 +8569,177 @@ def test_ordinary_fare_values_still_save_draft(monkeypatch) -> None:
 
     assert response.status_code == 303
     assert len(store.portal_drafts_by_id) == 1
+
+
+def _seed_pending_manager_review_for_snapshots(
+    store: PlannerProposalStore,
+    *,
+    review_id: str = "snap-review",
+    draft_id: str = "snap-draft",
+    trip_id: str = "TRIP-SNAP",
+) -> http_service.ReviewRequest:
+    review = _seed_manager_review(
+        store,
+        review_id=review_id,
+        draft_id=draft_id,
+        trip_id=trip_id,
+        status=http_service.ReviewStatus.PENDING_MANAGER_REVIEW,
+    )
+    return review
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_outcome"),
+    [
+        (http_service.ReviewAction.APPROVE, ApprovalOutcome.APPROVED),
+        (http_service.ReviewAction.REJECT, ApprovalOutcome.REJECTED),
+        (http_service.ReviewAction.REQUEST_CHANGES, ApprovalOutcome.FLAGGED),
+    ],
+)
+def test_manager_decision_captures_validation_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: http_service.ReviewAction,
+    expected_outcome: ApprovalOutcome,
+) -> None:
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+
+    store.apply_manager_review_action(
+        review.review_id,
+        action=action,
+        actor_id="manager-17",
+        rationale="Manager decision captured for validation snapshot test.",
+    )
+
+    snapshot_store = ValidationSnapshotStore(snapshot_dir)
+    entries = snapshot_store.load_trip_snapshots(review.trip_plan.trip_id)
+    assert len(entries) == 1
+    history = entries[0].input_data.get("approval_history", [])
+    assert history[-1]["outcome"] == expected_outcome.value
+    assert entries[0].policy_version
+    assert entries[0].results
+
+
+def test_manager_decision_skips_snapshot_files_when_snapshot_dir_unset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SNAPSHOT_DIR", raising=False)
+    state_path = tmp_path / "portal-state.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+
+    store.apply_manager_review_action(
+        review.review_id,
+        action=http_service.ReviewAction.APPROVE,
+        actor_id="manager-17",
+        rationale="Approved without validation snapshot capture enabled.",
+    )
+
+    assert store.validation_snapshot_store is None
+    assert not any(tmp_path.rglob("*.json"))
+
+
+def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+    assert store.store is not None
+
+    def fail_save_snapshot(_snapshot: dict[str, object], *, replace: bool = False) -> None:
+        del replace
+        raise RuntimeError("forced portal-state persistence failure")
+
+    store.store.save_snapshot = fail_save_snapshot  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="forced portal-state persistence failure"):
+        store.apply_manager_review_action(
+            review.review_id,
+            action=http_service.ReviewAction.APPROVE,
+            actor_id="manager-17",
+            rationale="Should roll back snapshot capture with the failed commit.",
+        )
+
+    snapshot_store = ValidationSnapshotStore(snapshot_dir)
+    assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == []
+    restored = PlannerProposalStore(state_path=state_path)
+    try:
+        assert restored.lookup_manager_review(review.review_id).status == (
+            http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+        )
+    finally:
+        restored.close()
+
+
+def test_pending_validation_snapshot_publishes_once_after_failed_write_and_reopen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+    assert store.validation_snapshot_store is not None
+    original_append = ValidationSnapshotStore.append_idempotent
+    attempts = 0
+
+    def fail_once(self, snapshot):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("synthetic snapshot write failure")
+        return original_append(self, snapshot)
+
+    monkeypatch.setattr(ValidationSnapshotStore, "append_idempotent", fail_once)
+
+    updated = store.apply_manager_review_action(
+        review.review_id,
+        action=http_service.ReviewAction.APPROVE,
+        actor_id="manager-17",
+        rationale="Approve once snapshot publication is retried.",
+    )
+    assert updated.status == http_service.ReviewStatus.APPROVED
+    assert attempts == 1
+    assert len(store.pending_validation_snapshots) == 1
+    on_disk = ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(review.trip_plan.trip_id)
+    assert on_disk == []
+
+    reloaded = PlannerProposalStore(state_path=state_path)
+    try:
+        entries = ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(
+            review.trip_plan.trip_id
+        )
+        assert len(entries) == 1
+        assert reloaded.pending_validation_snapshots == []
+        assert reloaded.lookup_manager_review(review.review_id).status == (
+            http_service.ReviewStatus.APPROVED
+        )
+        assert attempts == 2
+
+        again = PlannerProposalStore(state_path=state_path)
+        assert len(
+            ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(review.trip_plan.trip_id)
+        ) == len(entries)
+        again.close()
+    finally:
+        reloaded.close()
