@@ -427,6 +427,13 @@ def test_expense_portal_hides_receipt_bound_request_from_foreign_subject_after_r
         reloaded_client.get(f"/portal/expenses/{expense_draft_id}", headers=foreign).status_code
         == 404
     )
+    assert (
+        reloaded_client.get(
+            f"/portal/expenses/{expense_draft_id}/artifacts/expense-csv",
+            headers=foreign,
+        ).status_code
+        == 404
+    )
     reloaded.close()
     store.close()
 
