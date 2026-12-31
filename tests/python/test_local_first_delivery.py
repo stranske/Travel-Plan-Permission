@@ -508,10 +508,12 @@ def test_short_notice_approved_without_fare_evidence_stays_blocked(
     evaluation_date = date(2026, 1, 15)
     _fixed_evaluation_date(monkeypatch, evaluation_date)
     payload = _approved_advance_booking_payload(evaluation_date)
-    payload["fare_evidence_attached"] = False
+    del payload["fare_evidence_attached"]
 
     plan = load_trip_plan_input(payload).plan
-    assert check_trip_plan(plan).status == "fail"
+    check_result = check_trip_plan(plan)
+    assert check_result.status == "fail"
+    assert {issue.code for issue in check_result.issues if issue.is_blocking} == {"fare_evidence"}
     assert get_policy_snapshot(plan).policy_status == "fail"
 
     markup, cli_line = _run_local_report(
@@ -519,7 +521,11 @@ def test_short_notice_approved_without_fare_evidence_stays_blocked(
     )
     assert '<span class="verdict verdict-BLOCKED">BLOCKED</span>' in markup
     assert cli_line.startswith("BLOCKED — wrote")
-    assert "fare_evidence" in markup
+    fare_row = _html_row_for_rule_code(markup, "fare_evidence")
+    assert 'class="outcome outcome-failed">failed</td>' in fare_row
+    adv_row = _html_row_for_rule_code(markup, "ADV-001")
+    assert "outcome-failed" not in adv_row
+    assert "Waived by approved advance_booking exception." in adv_row
     _, policy_results, validation_results = renderer.evaluate_plan(payload)
     assert renderer.verdict_for(policy_results, validation_results) == "BLOCKED"
 
