@@ -1276,6 +1276,7 @@ def test_http_proposal_submission_audit_rows_distinguish_outcomes(
     assert [(event.event_type, event.outcome) for event in unavailable_events] == [
         (audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT, "unavailable"),
     ]
+    assert unavailable_events[0].metadata["retryable"] is True
 
     assert len(blocked_events) == 1
     blocked_event = blocked_events[0]
