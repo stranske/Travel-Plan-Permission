@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from travel_plan_permission import policy_api as policy_api_module
 from travel_plan_permission.planner_client import (
     PlannerHttpError,
     PlannerJsonResponse,
@@ -299,3 +300,112 @@ def test_poll_status_percent_encodes_proposal_id_path_segment(
     assert headers["Authorization"] == "Bearer planner-token"
     assert json_body is None
     assert timeout == 2.5
+
+
+def test_poll_status_rejects_misrouted_proposal_id() -> None:
+    payload = json.loads((FIXTURE_ROOT / "proposal_status.json").read_text(encoding="utf-8"))
+    transport = ScriptedTransport([_json_response(payload)])
+    client = _client(transport)
+
+    with pytest.raises(PlannerMalformedResponseError) as exc_info:
+        client.poll_status(proposal_id="proposal-other", execution_id="exec-10c6fb4730f2")
+
+    assert exc_info.value.payload == payload
+    assert exc_info.value.retryable is False
+
+
+def test_poll_status_rejects_misrouted_execution_id() -> None:
+    payload = json.loads((FIXTURE_ROOT / "proposal_status.json").read_text(encoding="utf-8"))
+    transport = ScriptedTransport([_json_response(payload)])
+    client = _client(transport)
+
+    with pytest.raises(PlannerMalformedResponseError) as exc_info:
+        client.poll_status(proposal_id="proposal-2001", execution_id="exec-other")
+
+    assert exc_info.value.payload == payload
+    assert exc_info.value.retryable is False
+
+
+def test_poll_status_rejects_conflicting_result_payload_and_proposal_status() -> None:
+    payload = _operation_payload(
+        submission_status="succeeded", execution_state="succeeded", terminal=True
+    )
+    payload["result_payload"] = {
+        **payload["result_payload"],  # type: ignore[dict-item]
+        "execution_id": "exec-result",
+    }
+    assert payload["proposal_status"] is not None
+    payload["proposal_status"] = {
+        **payload["proposal_status"],  # type: ignore[dict-item]
+        "execution_id": "exec-status",
+    }
+    transport = ScriptedTransport([_json_response(payload)])
+    client = _client(transport)
+
+    with pytest.raises(PlannerMalformedResponseError) as exc_info:
+        client.poll_status(proposal_id="proposal-123", execution_id="exec-result")
+
+    assert exc_info.value.payload == payload
+    assert exc_info.value.retryable is False
+
+
+def test_fetch_evaluation_result_rejects_misrouted_execution_id() -> None:
+    payload = json.loads(
+        (FIXTURE_ROOT / "evaluation_result_compliant.json").read_text(encoding="utf-8")
+    )
+    transport = ScriptedTransport([_json_response(payload)])
+    client = _client(transport)
+
+    with pytest.raises(PlannerMalformedResponseError) as exc_info:
+        client.fetch_evaluation_result(execution_id="exec-other")
+
+    assert exc_info.value.payload == payload
+    assert exc_info.value.retryable is False
+
+
+def test_poll_status_accepts_legacy_execution_id_returning_canonical_id() -> None:
+    trip_id = "TRIP-949"
+    proposal_id = "proposal-123"
+    proposal_version = "proposal-v1"
+    canonical_execution_id = policy_api_module._proposal_execution_id(
+        trip_id=trip_id,
+        proposal_id=proposal_id,
+        proposal_version=proposal_version,
+    )
+    legacy_execution_id = policy_api_module._legacy_stable_operation_id(
+        "exec",
+        trip_id,
+        proposal_id,
+        proposal_version,
+    )
+    assert legacy_execution_id != canonical_execution_id
+
+    payload = _operation_payload(
+        submission_status="succeeded",
+        execution_state="succeeded",
+        terminal=True,
+    )
+    payload["result_payload"] = {
+        "trip_id": trip_id,
+        "proposal_version": proposal_version,
+        "execution_id": canonical_execution_id,
+    }
+    assert payload["proposal_status"] is not None
+    payload["proposal_status"] = {
+        **payload["proposal_status"],  # type: ignore[dict-item]
+        "trip_id": trip_id,
+        "proposal_version": proposal_version,
+        "execution_id": canonical_execution_id,
+    }
+
+    transport = ScriptedTransport([_json_response(payload)])
+    client = _client(transport)
+
+    result = client.poll_status(
+        proposal_id=proposal_id,
+        execution_id=legacy_execution_id,
+    )
+
+    assert result.result_payload["execution_id"] == canonical_execution_id
+    assert result.proposal_status is not None
+    assert result.proposal_status.execution_id == canonical_execution_id
