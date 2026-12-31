@@ -51,7 +51,9 @@ from travel_plan_permission.models import (
     ApprovalOutcome,
     ApprovalStatus,
     ExceptionApprovalLevel,
+    ExceptionRequest,
     ExceptionStatus,
+    ExceptionType,
     TripPlan,
 )
 from travel_plan_permission.persistence import SQLitePortalStateStore
@@ -8747,6 +8749,93 @@ def test_manager_decision_exception_history_fixture_verifiable_under_10kb_cap(
     )
     snapshot_path = next(snapshot_store._trip_path(review.trip_plan.trip_id).glob("*.json"))
     assert snapshot_path.stat().st_size < 10_240
+
+
+def _advance_booking_trip_for_manager_snapshot(
+    evaluation_date: date,
+    exception_status: ExceptionStatus,
+) -> TripPlan:
+    justification = "Urgent invitation received three days prior to the workshop start date."
+    return TripPlan(
+        trip_id="TRIP-MGR-ADV-SNAPSHOT",
+        traveler_name="Dana Analyst",
+        destination="New York, NY",
+        departure_date=evaluation_date + timedelta(days=3),
+        return_date=evaluation_date + timedelta(days=5),
+        purpose="Workshop",
+        estimated_cost=Decimal("1200.00"),
+        exception_requests=[
+            ExceptionRequest(
+                type=ExceptionType.ADVANCE_BOOKING,
+                justification=justification,
+                requestor="dana.analyst",
+            ).model_copy(update={"status": exception_status})
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("exception_status", "adv_blocking"),
+    [
+        (ExceptionStatus.APPROVED, False),
+        (ExceptionStatus.PENDING, True),
+    ],
+)
+def test_manager_decision_snapshot_keeps_adv001_visible_with_exception_waiver(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exception_status: ExceptionStatus,
+    adv_blocking: bool,
+) -> None:
+    import travel_plan_permission.validation as validation_module
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    evaluation_date = date(2026, 1, 15)
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> FixedDate:
+            return cls(evaluation_date.year, evaluation_date.month, evaluation_date.day)
+
+    monkeypatch.setattr(validation_module, "date", FixedDate)
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    trip_plan = _advance_booking_trip_for_manager_snapshot(evaluation_date, exception_status)
+    review = _seed_pending_manager_review_for_snapshots(
+        store,
+        review_id=f"snap-adv-{exception_status.value}",
+        draft_id=f"snap-draft-adv-{exception_status.value}",
+        trip_plan=trip_plan,
+    )
+    store._persist_state()
+
+    store.apply_manager_review_action(
+        review.review_id,
+        action=http_service.ReviewAction.APPROVE,
+        actor_id="manager-17",
+        rationale="Manager approval with advance-booking exception on record.",
+    )
+
+    snapshot_store = ValidationSnapshotStore(snapshot_dir)
+    entries = snapshot_store.load_trip_snapshots(trip_plan.trip_id)
+    assert len(entries) == 1
+    advance = [result for result in entries[0].results if result.code == "ADV-001"]
+    assert len(advance) == 1
+    assert advance[0].blocking is adv_blocking
+
+    from travel_plan_permission.validation import PolicyValidator
+
+    validator = PolicyValidator.from_runtime_config()
+    rechecked_results, comparison = snapshot_store.recheck(
+        entries[0], validator, reference_date=evaluation_date
+    )
+    assert comparison.has_differences() is False
+    rechecked_adv = [result for result in rechecked_results if result.code == "ADV-001"]
+    assert len(rechecked_adv) == 1
+    assert rechecked_adv[0].blocking is adv_blocking
 
 
 @pytest.mark.parametrize(
