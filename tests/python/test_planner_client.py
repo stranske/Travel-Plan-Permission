@@ -386,7 +386,6 @@ def test_poll_status_accepts_legacy_execution_id_returning_canonical_id() -> Non
         terminal=True,
     )
     payload["result_payload"] = {
-        **payload["result_payload"],  # type: ignore[dict-item]
         "trip_id": trip_id,
         "proposal_version": proposal_version,
         "execution_id": canonical_execution_id,

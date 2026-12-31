@@ -342,6 +342,8 @@ class TravelPlanPermissionClient:
 
         linked_trip_id = trip_id
         linked_proposal_id = payload_proposal_id
+        if linked_proposal_id is None:
+            linked_proposal_id = status_proposal_id
         linked_proposal_version = proposal_version
         identity_ready = (
             linked_trip_id is not None
