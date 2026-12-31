@@ -150,34 +150,33 @@ The same override also works through `TPP_PLANNER_FIXTURES_DIR`.
 
 ### 6. Run the deterministic cross-repo smoke
 
-When a sibling `trip-planner` checkout is available, run the local cross-repo
-smoke harness from this repo:
+When a sibling `trip-planner` checkout is available, use only a disposable
+local/CI state store and test identities for this mutating rehearsal; no real
+manager action is certified. Export the same `TPP_PORTAL_STATE_PATH` in every
+shell (including the replacement process after restart), set bootstrap mode as
+in section 1, mint **both** identities **before** the first mutating command,
+then run the smoke harness once with receipt outputs:
 
 ```bash
-tpp-cross-repo-smoke --trip-planner-root ../trip-planner
-```
-
-The command validates the pinned `trip-planner` contract docs and proposal fixture,
-submits the packaged synthetic proposal over live HTTP, and reads its status and
-evaluation. Its separate **TripState store round trip** is a smoke-written record;
-it is not evidence that the service persisted a manager decision.
-
-The smoke also prepares a synthetic immutable portal handoff, submits it through
-the existing authenticated portal route, and records a synthetic manager approval
-through the existing manager route. It reads the receipt and requires
-`decision_recorded`, `approved`, nonempty decision timestamp and unchanged
-submission linkage. Use only a disposable local/CI state store and test identities
-for this mutating rehearsal; no real manager action is certified.
-
-Set `TPP_PLANNER_TOKEN` to a `view`/`create` bootstrap token and mint a separate
-approver in the same identity namespace:
-
-```bash
+export TPP_PLANNER_TOKEN="$(tpp-planner-token --subject smoke-traveler)"
 export TPP_MANAGER_TOKEN="$(tpp-planner-token --subject smoke-manager --permission approve)"
 tpp-cross-repo-smoke --trip-planner-root ../trip-planner \
   --receipt-output /tmp/tpp-approved-receipt.json \
   --consumer-state-output /tmp/tpp-consumer-state.json
 ```
+
+The command validates the pinned `trip-planner` contract docs and proposal
+fixture, submits the packaged synthetic proposal over live HTTP, and reads its
+status and evaluation. Its separate **TripState store round trip** is a
+smoke-written record; it is not evidence that the service persisted a manager
+decision.
+
+The smoke also prepares a synthetic immutable portal handoff, submits it through
+the existing authenticated portal route, and records a synthetic manager approval
+through the existing manager route. It reads the receipt and requires
+`decision_recorded`, `approved`, nonempty decision timestamp and unchanged
+submission linkage. `TPP_PLANNER_TOKEN` must carry `view`/`create`; the
+approver token must carry `approve` in the same bootstrap identity namespace.
 
 The output has two labelled parts. Read them as separate evidence:
 
@@ -197,9 +196,13 @@ The output has two labelled parts. Read them as separate evidence:
   request, execution and review identities.
 
 The consumer needs the `trip-planner` package and its dependencies importable,
-for example `pip install -e "../trip-planner[dev]"` in the same environment.
-The pinned `trip-planner` declares `requires-python >=3.13,<3.15`, so the CI job
-runs Python 3.14 rather than the newest available release.
+for example `pip install -e "../trip-planner[dev]"` in the same environment
+with an interpreter that satisfies the pinned checkout's `requires-python`
+(`>=3.13,<3.15`). The `Cross-Repo Smoke (trip-planner)` job in
+`.github/workflows/ci.yml` and the Gate cross-repo step in
+`.github/workflows/pr-00-gate.yml` both select **Python 3.15** for
+Travel-Plan-Permission; the repo's primary Python CI matrix also exercises
+3.13, 3.14 and 3.15.
 `TPP_BASE_URL` must be a loopback `http` origin, or `https`, for the consumer's
 origin check. If the checkout lacks the consumer entry point, the command exits
 nonzero with `CrossRepoSmokeError` instead of reporting the producer diagnostics

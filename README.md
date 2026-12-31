@@ -213,20 +213,14 @@ snapshot request, and then exercises the full HTTP handshake over the live
 socket: policy snapshot, proposal submission, execution-status readback, and
 evaluation-result retrieval.
 
-For cross-repo verification with a sibling `trip-planner` checkout, run:
-
-```bash
-TPP_BASE_URL=http://127.0.0.1:8000 \
-TPP_PLANNER_TOKEN=<token-or-static-token> \
-TPP_PORTAL_STATE_PATH=var/portal-runtime-state.sqlite3 \
-tpp-cross-repo-smoke --trip-planner-root ../trip-planner
-```
-
-Use the same `TPP_PORTAL_STATE_PATH` for the running service and the smoke
-command so the persistence reload assertion checks the file the service wrote.
-On cold local checkouts under cloud-synced storage, service startup can take
-tens of seconds while spreadsheet dependencies import before `/readyz` is
-reachable; wait for readiness before treating the integration as failed.
+For cross-repo verification with a sibling `trip-planner` checkout, follow the
+ordered bootstrap setup in [Planner Live-Test Runbook](docs/planner-live-test-runbook.md)
+section **6. Run the deterministic cross-repo smoke** (disposable
+`TPP_PORTAL_STATE_PATH`, bootstrap tokens for the traveler and approver, then
+`--receipt-output` / `--consumer-state-output`). On cold local checkouts under
+cloud-synced storage, service startup can take tens of seconds while
+spreadsheet dependencies import before `/readyz` is reachable; wait for
+readiness before treating the integration as failed.
 
 ## Documentation
 
