@@ -8925,9 +8925,27 @@ def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
         )
         == []
     )
+    assert store.lookup_manager_review(review.review_id).status == (
+        http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+    )
 
     snapshot_store = ValidationSnapshotStore(snapshot_dir)
     assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == []
+    rolled_back = PlannerProposalStore(state_path=state_path)
+    try:
+        assert rolled_back.lookup_manager_review(review.review_id).status == (
+            http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+        )
+        assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == []
+        assert (
+            _manager_review_security_events(
+                rolled_back.list_audit_events(),
+                review_id=review.review_id,
+            )
+            == []
+        )
+    finally:
+        rolled_back.close()
     store.store.save_snapshot = original_save_snapshot  # type: ignore[method-assign]
     recovered = store.apply_manager_review_action(
         review.review_id,

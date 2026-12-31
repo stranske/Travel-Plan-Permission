@@ -455,6 +455,14 @@ def test_capture_advance_booking_exception_waiver(
     assert len(advance) == 1
     assert advance[0].blocking is not waived
 
+    rechecked_results, comparison = store.recheck(
+        snapshots[0], validator, reference_date=evaluation_date
+    )
+    assert comparison.has_differences() is False
+    rechecked_adv = [result for result in rechecked_results if result.code == "ADV-001"]
+    assert len(rechecked_adv) == 1
+    assert rechecked_adv[0].blocking is not waived
+
 
 @pytest.mark.parametrize(
     ("exception_status", "waived"),
