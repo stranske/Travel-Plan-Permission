@@ -2952,6 +2952,31 @@ def test_expense_portal_same_namespace_approver_reads_foreign_owned_draft(
     assert approver_client.get(f"/portal/expenses/{expense_draft_id}").status_code == 200
 
 
+def test_expense_portal_legacy_unowned_draft_keeps_shared_lookup_and_export(
+    expense_auth_header,
+) -> None:
+    """Unowned expense drafts predate owner scoping and must stay readable across callers."""
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    legacy_draft = store.save_expense_draft(_expense_form_payload())
+    assert legacy_draft.owner is None
+
+    owner_client = TestClient(create_app(store), headers=expense_auth_header)
+    peer_header = _bootstrap_auth_header(
+        subject="peer-expense-accountant",
+        permissions=(Permission.VIEW, Permission.EXPORT),
+    )
+    peer_client = TestClient(create_app(store), headers=peer_header)
+
+    assert owner_client.get(f"/portal/expenses/{legacy_draft.draft_id}").status_code == 200
+    assert peer_client.get(f"/portal/expenses/{legacy_draft.draft_id}").status_code == 200
+    csv_export = peer_client.get(
+        f"/portal/expenses/{legacy_draft.draft_id}/artifacts/expense-csv",
+    )
+    assert csv_export.status_code == 200
+    assert csv_export.headers["content-type"].startswith("text/csv")
+
+
 def test_expense_portal_blocks_export_when_traveler_name_mismatch(
     expense_auth_header,
 ) -> None:
