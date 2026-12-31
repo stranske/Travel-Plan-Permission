@@ -103,6 +103,18 @@ def test_build_packet_rejects_cost_breakdown_that_disagrees_with_trip_total() ->
         )
 
 
+def test_build_packet_rejects_explicit_empty_cost_breakdown_override() -> None:
+    trip = _load_planner_fixture("proposal_submission.json")
+
+    with pytest.raises(ValueError, match="cost_breakdown override total.*does not match"):
+        build_approval_packet(
+            trip_plan=trip,
+            compliance_status="Compliant",
+            approval_links=_approval_links(),
+            cost_breakdown={},
+        )
+
+
 def test_build_packet_rejects_partial_trip_expense_breakdown() -> None:
     trip = _load_planner_fixture("proposal_submission.json")
     partial_breakdown = {

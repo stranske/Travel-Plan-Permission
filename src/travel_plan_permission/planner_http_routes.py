@@ -103,7 +103,6 @@ def register_planner_api_routes(
         if request_body is not None:
             trip_plan = request_body.trip_plan
             snapshot_request = request_body.request
-            proposal_store.remember_plan(trip_plan)
         elif trip_id is not None:
             trip_plan = proposal_store.lookup_trip_plan(trip_id)
         else:
@@ -122,12 +121,15 @@ def register_planner_api_routes(
             trip_id=trip_plan.trip_id
         )
         try:
-            return get_policy_snapshot(trip_plan, snapshot_request)
+            snapshot = get_policy_snapshot(trip_plan, snapshot_request)
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=str(exc),
             ) from exc
+        if request_body is not None:
+            proposal_store.remember_plan(trip_plan)
+        return snapshot
 
     @app.post(
         "/api/planner/proposals",
