@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from urllib.parse import quote
 
 from .policy_contract_models import (
     PlannerErrorRecord,
@@ -10,6 +11,51 @@ from .policy_contract_models import (
     PlannerProposalOperationResponse,
     PolicyCheckResult,
 )
+from .security import PLANNER_EXECUTION_STATUS_ENDPOINT
+
+_PROPOSAL_STATUS_PATH_TEMPLATE = PLANNER_EXECUTION_STATUS_ENDPOINT.removeprefix("GET ")
+
+
+def validate_proposal_id(proposal_id: str) -> str:
+    """Validate that ``proposal_id`` can round-trip as a single URL path segment."""
+
+    if not proposal_id or not proposal_id.strip():
+        raise ValueError(
+            "Unsupported proposal_id: value must be a non-empty, non-whitespace "
+            "single URL path segment."
+        )
+    if "/" in proposal_id or "\\" in proposal_id:
+        raise ValueError(
+            f"Unsupported proposal_id {proposal_id!r}: '/' and '\\\\' path separators "
+            "are not permitted in single-segment proposal identifiers."
+        )
+    if proposal_id in {".", ".."}:
+        raise ValueError(
+            f"Unsupported proposal_id {proposal_id!r}: relative dot-segments '.' and '..' "
+            "are not permitted."
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in proposal_id):
+        raise ValueError(
+            f"Unsupported proposal_id {proposal_id!r}: ASCII control characters are not "
+            "permitted."
+        )
+    return proposal_id
+
+
+def format_proposal_status_path(*, proposal_id: str, execution_id: str) -> str:
+    """Build a single-segment percent-encoded status path for a proposal execution."""
+
+    encoded_proposal_id = quote(proposal_id, safe="")
+    encoded_execution_id = quote(execution_id, safe="")
+    return _PROPOSAL_STATUS_PATH_TEMPLATE.replace(":proposal_id", encoded_proposal_id).replace(
+        ":execution_id", encoded_execution_id
+    )
+
+
+def format_proposal_status_endpoint(*, proposal_id: str, execution_id: str) -> str:
+    """Build the advertised ``GET`` status endpoint for a proposal execution."""
+
+    return f"GET {format_proposal_status_path(proposal_id=proposal_id, execution_id=execution_id)}"
 
 
 def blocking_codes(result: PolicyCheckResult) -> list[str]:

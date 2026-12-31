@@ -15,6 +15,7 @@ from urllib import error, request
 
 from .planner_auth import PlannerAuthConfig, PlannerAuthMode, mint_bootstrap_token
 from .planner_client import TravelPlanPermissionClient
+from .planner_status import format_proposal_status_endpoint
 from .policy_api import PlannerPolicySnapshot
 from .security import Permission
 
@@ -297,8 +298,11 @@ def _validate_smoke_flow(
         raise PlannerSmokeError(
             "Evaluation result response returned an execution_id that does not match submission."
         )
-    expected_suffix = f"/proposals/{proposal_id}/executions/{execution_id}"
-    if not evaluation.status_endpoint.endswith(expected_suffix):
+    expected_endpoint = format_proposal_status_endpoint(
+        proposal_id=proposal_id,
+        execution_id=execution_id,
+    )
+    if evaluation.status_endpoint != expected_endpoint:
         raise PlannerSmokeError(
             f"Evaluation result returned an unexpected status_endpoint: {evaluation.status_endpoint}"
         )

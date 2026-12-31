@@ -1990,6 +1990,56 @@ def test_get_evaluation_result_rejects_mismatched_execution_id(
         get_evaluation_result(trip_plan, request)
 
 
+@pytest.mark.parametrize(
+    ("proposal_id", "expected_segment"),
+    [
+        ("proposal-123", "proposal-123"),
+        ("April 1", "April%201"),
+        ("April #1", "April%20%231"),
+        ("April?v=1", "April%3Fv%3D1"),
+    ],
+    ids=["ordinary", "space", "fragment", "query"],
+)
+def test_submit_proposal_percent_encodes_status_endpoint(
+    trip_plan: TripPlan,
+    proposal_id: str,
+    expected_segment: str,
+) -> None:
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_plan.trip_id,
+        proposal_id=proposal_id,
+        proposal_version="proposal-v1",
+        submitted_at=datetime(2026, 4, 11, 12, 30, tzinfo=UTC),
+    )
+
+    response = submit_proposal(trip_plan, request)
+    execution_id = response.result_payload["execution_id"]
+
+    assert response.status_endpoint == (
+        f"GET /api/planner/proposals/{expected_segment}/executions/{execution_id}"
+    )
+
+
+@pytest.mark.parametrize(
+    "proposal_id",
+    ["regional/123", "regional\\123", "", "   ", ".", "..", "proposal\n1", "proposal\x001"],
+    ids=["slash", "backslash", "empty", "whitespace", "dot", "dotdot", "newline", "nul"],
+)
+def test_submit_proposal_rejects_unsupported_proposal_id(
+    trip_plan: TripPlan,
+    proposal_id: str,
+) -> None:
+    request = PlannerProposalSubmissionRequest(
+        trip_id=trip_plan.trip_id,
+        proposal_id=proposal_id,
+        proposal_version="proposal-v1",
+        submitted_at=datetime(2026, 4, 11, 12, 30, tzinfo=UTC),
+    )
+
+    with pytest.raises(ValueError, match="Unsupported proposal_id"):
+        submit_proposal(trip_plan, request)
+
+
 def test_runtime_config_files_are_packaged() -> None:
     """Every runtime YAML the default engines need must live inside the package.
 

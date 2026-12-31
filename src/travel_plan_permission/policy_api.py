@@ -27,7 +27,12 @@ from .models import (
     TripPlan,
     TripStatus,
 )
-from .planner_status import blocked_policy_response, blocking_codes
+from .planner_status import (
+    blocked_policy_response,
+    blocking_codes,
+    format_proposal_status_endpoint,
+    validate_proposal_id,
+)
 from .policy import PolicyContext, PolicyEngine, PolicyResult, Severity
 from .policy_contract_models import (
     _DOCUMENTATION_RULE_IDS,
@@ -76,7 +81,6 @@ from .providers import ProviderRegistry, ProviderType, provider_type_for_categor
 from .receipts import Receipt, summarize_receipts
 from .security import (
     PLANNER_EVALUATION_RESULT_ENDPOINT,
-    PLANNER_EXECUTION_STATUS_ENDPOINT,
     PLANNER_POLICY_SNAPSHOT_ENDPOINT,
 )
 from .validation import PolicyValidator, ValidationResult
@@ -763,9 +767,7 @@ def _proposal_execution_id(*, trip_id: str, proposal_id: str, proposal_version: 
 
 
 def _proposal_status_endpoint(*, proposal_id: str, execution_id: str) -> str:
-    return PLANNER_EXECUTION_STATUS_ENDPOINT.replace(":proposal_id", proposal_id).replace(
-        ":execution_id", execution_id
-    )
+    return format_proposal_status_endpoint(proposal_id=proposal_id, execution_id=execution_id)
 
 
 def _result_endpoint(*, execution_id: str) -> str:
@@ -1320,6 +1322,7 @@ def submit_proposal(
             "PlannerProposalSubmissionRequest.trip_id does not match plan.trip_id: "
             f"{request.trip_id!r} != {plan.trip_id!r}"
         )
+    validate_proposal_id(request.proposal_id)
 
     submitted_at = _coerce_utc(request.submitted_at)
     request_id = _proposal_request_id(
