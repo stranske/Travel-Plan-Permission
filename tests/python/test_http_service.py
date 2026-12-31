@@ -2835,6 +2835,10 @@ def test_expense_portal_cross_subject_blocks_foreign_owned_request_linkage(
         client_b.get(f"/portal/expenses/{expense_draft_id}/artifacts/expense-csv").status_code
         == 404
     )
+    assert (
+        client_b.get(f"/portal/expenses/{expense_draft_id}/artifacts/expense-xlsx").status_code
+        == 404
+    )
 
 
 def test_expense_portal_finance_export_reads_foreign_owned_draft_without_create(

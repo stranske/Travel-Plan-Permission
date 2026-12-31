@@ -419,6 +419,13 @@ def test_expense_portal_hides_receipt_bound_request_from_foreign_subject_after_r
         ).status_code
         == 404
     )
+    assert (
+        client.get(
+            f"/portal/expenses/{expense_draft_id}/artifacts/expense-xlsx",
+            headers=foreign,
+        ).status_code
+        == 404
+    )
 
     store.close()
     reloaded = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
@@ -434,8 +441,14 @@ def test_expense_portal_hides_receipt_bound_request_from_foreign_subject_after_r
         ).status_code
         == 404
     )
+    assert (
+        reloaded_client.get(
+            f"/portal/expenses/{expense_draft_id}/artifacts/expense-xlsx",
+            headers=foreign,
+        ).status_code
+        == 404
+    )
     reloaded.close()
-    store.close()
 
 
 def test_owner_is_identity_not_traveler_name_or_id(app_client):
