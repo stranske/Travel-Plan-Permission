@@ -108,6 +108,20 @@ def _same_owner_namespace(
     ) == (context.auth_mode.value, context.provider, identity_namespace(context))
 
 
+def _namespace_finance_export_visible(
+    owner: PortalReceiptBinding | PortalDraftOwner | None,
+    context: PlannerAuthContext,
+) -> bool:
+    """Finance export retains cross-traveler reads; traveler CREATE does not."""
+
+    return (
+        owner is not None
+        and _same_owner_namespace(owner, context)
+        and context.can(Permission.EXPORT)
+        and not context.can(Permission.CREATE)
+    )
+
+
 def draft_owner_for(context: PlannerAuthContext) -> PortalDraftOwner:
     """Capture verified individual traveler identity for an ordinary portal draft."""
 
@@ -162,8 +176,10 @@ def review_visible(store: Any, review: ReviewRequest, context: PlannerAuthContex
             owner_record = binding.owner
     if owner_record is None:
         return True  # Legacy, unbound/unowned review behavior is unchanged.
-    return owner_matches(owner_record, context) or (
-        _same_owner_namespace(owner_record, context) and context.can(Permission.APPROVE)
+    return (
+        owner_matches(owner_record, context)
+        or (_same_owner_namespace(owner_record, context) and context.can(Permission.APPROVE))
+        or _namespace_finance_export_visible(owner_record, context)
     )
 
 
@@ -450,4 +466,5 @@ def portal_draft_visible(draft: PortalDraft, context: PlannerAuthContext) -> boo
         draft.owner is None
         or owner_matches(draft.owner, context)
         or (_same_owner_namespace(draft.owner, context) and context.can(Permission.APPROVE))
+        or _namespace_finance_export_visible(draft.owner, context)
     )
