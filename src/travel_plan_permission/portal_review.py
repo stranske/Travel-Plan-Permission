@@ -107,6 +107,17 @@ def _align_portal_fare_answers(answers: dict[str, object]) -> dict[str, object]:
     return aligned
 
 
+def _normalize_portal_fare_answers(answers: dict[str, object]) -> dict[str, object]:
+    """Rewrite parsed portal fare fields to cent precision for downstream consumers."""
+
+    normalized = dict(answers)
+    for fare_field in (field for pair in _PORTAL_FARE_FIELD_PAIRS for field in pair):
+        amount = _portal_decimal_answer(normalized.get(fare_field))
+        if amount is not None:
+            normalized[fare_field] = format(amount, "f")
+    return normalized
+
+
 def _portal_fare_field_conflicts(answers: dict[str, object]) -> list[str]:
     """Flag invalid provided fares and disagreeing itinerary vs policy fares."""
 
@@ -272,7 +283,7 @@ def portal_validation_state(
     required_fields: tuple[str, ...],
     canonical_payload_builder: Callable[[dict[str, object]], dict[str, object]],
 ) -> PortalReviewState:
-    answers = _align_portal_fare_answers(answers)
+    answers = _normalize_portal_fare_answers(_align_portal_fare_answers(answers))
     missing_fields = required_field_gaps(answers, required_fields=required_fields)
     next_questions: list[dict[str, object]] = [
         {
