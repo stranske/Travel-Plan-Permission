@@ -76,6 +76,9 @@ from travel_plan_permission.security import (
 )
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "planner_integration"
+VALIDATION_SNAPSHOT_FIXTURE_ROOT = (
+    Path(__file__).resolve().parents[1] / "fixtures" / "validation_snapshots"
+)
 AUTH_HEADER = {"Authorization": "Bearer dev-token"}
 
 _REVIEW_SUMMARY_INTERNAL_JARGON = (
@@ -100,6 +103,10 @@ _REVIEW_SUMMARY_INTERNAL_JARGON = (
 
 def _load_fixture(name: str) -> dict[str, object]:
     return json.loads((FIXTURE_ROOT / name).read_text(encoding="utf-8"))
+
+
+def _load_validation_snapshot_fixture(name: str) -> dict[str, object]:
+    return json.loads((VALIDATION_SNAPSHOT_FIXTURE_ROOT / name).read_text(encoding="utf-8"))
 
 
 def _set_runtime_env(monkeypatch, *, provider: str = "google") -> None:
@@ -8577,15 +8584,70 @@ def _seed_pending_manager_review_for_snapshots(
     review_id: str = "snap-review",
     draft_id: str = "snap-draft",
     trip_id: str = "TRIP-SNAP",
+    trip_plan: TripPlan | None = None,
 ) -> http_service.ReviewRequest:
-    review = _seed_manager_review(
-        store,
+    if trip_plan is None:
+        return _seed_manager_review(
+            store,
+            review_id=review_id,
+            draft_id=draft_id,
+            trip_id=trip_id,
+            status=http_service.ReviewStatus.PENDING_MANAGER_REVIEW,
+        )
+    snapshot = http_service.get_policy_snapshot(trip_plan)
+    result = http_service.check_trip_plan(trip_plan)
+    timestamp = datetime.now(UTC)
+    review = http_service.ReviewRequest(
         review_id=review_id,
         draft_id=draft_id,
-        trip_id=trip_id,
+        trip_plan=trip_plan,
+        policy_snapshot=snapshot,
+        policy_result=result,
         status=http_service.ReviewStatus.PENDING_MANAGER_REVIEW,
+        submitted_at=timestamp,
+        updated_at=timestamp,
+        history=(),
     )
+    store.manager_reviews.reviews_by_id[review_id] = review
+    store.manager_reviews.review_ids_by_draft_id[draft_id] = review_id
     return review
+
+
+def _assert_verifiable_manager_snapshot_entry(
+    snapshot_store: object,
+    trip_id: str,
+    *,
+    expected_outcome: ApprovalOutcome,
+    reference_date: date | None = None,
+) -> None:
+    from travel_plan_permission.exception_waivers import apply_exception_waivers
+    from travel_plan_permission.snapshots import ValidationSnapshotStore, policy_version_hash
+    from travel_plan_permission.validation import PolicyValidator
+
+    assert isinstance(snapshot_store, ValidationSnapshotStore)
+    entries = snapshot_store.load_trip_snapshots(trip_id)
+    assert len(entries) == 1
+    entry = entries[0]
+    history = entry.input_data.get("approval_history", [])
+    assert history[-1]["outcome"] == expected_outcome.value
+
+    validator = PolicyValidator.from_runtime_config()
+    assert entry.policy_version == policy_version_hash(validator)
+    plan_at_capture = TripPlan.model_validate(entry.input_data)
+    expected_results = apply_exception_waivers(
+        plan_at_capture,
+        validator,
+        validator.validate_plan(plan_at_capture, reference_date=reference_date),
+    )
+    assert entry.results == expected_results
+
+    rechecked_results, comparison = snapshot_store.recheck(
+        entry, validator, reference_date=reference_date
+    )
+    assert comparison.has_differences() is False
+    assert rechecked_results == entry.results
+    assert entry.snapshot_hash is not None
+    assert entry.chain_hash is not None
 
 
 @pytest.mark.parametrize(
@@ -8619,12 +8681,60 @@ def test_manager_decision_captures_validation_snapshot(
     )
 
     snapshot_store = ValidationSnapshotStore(snapshot_dir)
-    entries = snapshot_store.load_trip_snapshots(review.trip_plan.trip_id)
-    assert len(entries) == 1
-    history = entries[0].input_data.get("approval_history", [])
-    assert history[-1]["outcome"] == expected_outcome.value
-    assert entries[0].policy_version
-    assert entries[0].results
+    _assert_verifiable_manager_snapshot_entry(
+        snapshot_store,
+        review.trip_plan.trip_id,
+        expected_outcome=expected_outcome,
+    )
+
+
+def test_manager_decision_exception_history_fixture_verifiable_under_10kb_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import travel_plan_permission.validation as validation_module
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    evaluation_date = date(2026, 1, 15)
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> FixedDate:
+            return cls(evaluation_date.year, evaluation_date.month, evaluation_date.day)
+
+    monkeypatch.setattr(validation_module, "date", FixedDate)
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    trip_plan = TripPlan.model_validate(
+        _load_validation_snapshot_fixture("exception_history_trip_plan.json")
+    )
+    review = _seed_pending_manager_review_for_snapshots(
+        store,
+        review_id="snap-exception-history",
+        draft_id="snap-draft-exception",
+        trip_plan=trip_plan,
+    )
+    store._persist_state()
+
+    store.apply_manager_review_action(
+        review.review_id,
+        action=http_service.ReviewAction.APPROVE,
+        actor_id="manager-17",
+        rationale="Approve trip with documented exception and approval history.",
+    )
+
+    snapshot_store = ValidationSnapshotStore(snapshot_dir)
+    _assert_verifiable_manager_snapshot_entry(
+        snapshot_store,
+        review.trip_plan.trip_id,
+        expected_outcome=ApprovalOutcome.APPROVED,
+        reference_date=evaluation_date,
+    )
+    snapshot_path = next(snapshot_store._trip_path(review.trip_plan.trip_id).glob("*.json"))
+    assert snapshot_path.stat().st_size < 10_240
 
 
 def test_manager_decision_skips_snapshot_files_when_snapshot_dir_unset(

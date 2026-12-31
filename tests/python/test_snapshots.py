@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -28,6 +29,13 @@ from travel_plan_permission.validation import (
     PolicyValidator,
     ValidationResult,
     ValidationSeverity,
+)
+
+EXCEPTION_HISTORY_FIXTURE = (
+    Path(__file__).resolve().parents[1]
+    / "fixtures"
+    / "validation_snapshots"
+    / "exception_history_trip_plan.json"
 )
 
 
@@ -455,3 +463,38 @@ def test_recheck_advance_booking_exception_waiver(
     assert len(advance) == 1
     assert advance[0].blocking is not waived
     assert comparison.has_differences() is False
+
+
+def test_exception_history_fixture_snapshot_fits_10kb_cap_and_rechecks(
+    tmp_path,
+    evaluation_date: date,
+) -> None:
+    from travel_plan_permission.exception_waivers import apply_exception_waivers
+
+    plan = TripPlan.model_validate(
+        json.loads(EXCEPTION_HISTORY_FIXTURE.read_text(encoding="utf-8"))
+    )
+    validator = PolicyValidator.from_runtime_config()
+    results = apply_exception_waivers(
+        plan,
+        validator,
+        validator.validate_plan(plan, reference_date=evaluation_date),
+    )
+    store = ValidationSnapshotStore(base_path=tmp_path)
+    snapshot = snapshot_from_plan(
+        plan,
+        results=results,
+        policy_version=policy_version_hash(validator),
+        previous_hash=store.last_chain_hash(plan.trip_id),
+    )
+    stored_path = store.append(snapshot)
+    assert stored_path.stat().st_size < 10_240
+
+    rechecked_results, comparison = store.recheck(
+        snapshot, validator, reference_date=evaluation_date
+    )
+    assert comparison.has_differences() is False
+    assert rechecked_results == results
+    advance = [result for result in rechecked_results if result.code == "ADV-001"]
+    assert len(advance) == 1
+    assert advance[0].blocking is False
