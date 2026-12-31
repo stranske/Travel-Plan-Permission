@@ -428,6 +428,38 @@ def evaluation_date(monkeypatch: pytest.MonkeyPatch) -> date:
     ("exception_status", "waived"),
     [(ExceptionStatus.APPROVED, True), (ExceptionStatus.PENDING, False)],
 )
+def test_capture_advance_booking_exception_waiver(
+    tmp_path,
+    evaluation_date: date,
+    exception_status: ExceptionStatus,
+    waived: bool,
+) -> None:
+    validator = PolicyValidator.from_runtime_config()
+    plan = _advance_booking_plan(
+        evaluation_date=evaluation_date,
+        exception_status=exception_status,
+    )
+    store = ValidationSnapshotStore(base_path=tmp_path)
+    plan.record_approval_decision(
+        approver_id="manager-17",
+        level="manager",
+        outcome=ApprovalOutcome.APPROVED,
+        snapshot_store=store,
+        validator=validator,
+        reference_date=evaluation_date,
+    )
+
+    snapshots = store.load_trip_snapshots(plan.trip_id)
+    assert len(snapshots) == 1
+    advance = [result for result in snapshots[0].results if result.code == "ADV-001"]
+    assert len(advance) == 1
+    assert advance[0].blocking is not waived
+
+
+@pytest.mark.parametrize(
+    ("exception_status", "waived"),
+    [(ExceptionStatus.APPROVED, True), (ExceptionStatus.PENDING, False)],
+)
 def test_recheck_advance_booking_exception_waiver(
     tmp_path,
     evaluation_date: date,

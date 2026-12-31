@@ -8578,6 +8578,18 @@ def test_ordinary_fare_values_still_save_draft(monkeypatch) -> None:
     assert len(store.portal_drafts_by_id) == 1
 
 
+def _manager_review_security_events(
+    events: list[http_service.AuditLogEvent],
+    *,
+    review_id: str,
+) -> list[http_service.AuditLogEvent]:
+    return [
+        event
+        for event in events
+        if event.subject == review_id and event.event_type == AuditEventType.REVIEW
+    ]
+
+
 def _seed_pending_manager_review_for_snapshots(
     store: PlannerProposalStore,
     *,
@@ -8756,6 +8768,15 @@ def test_manager_decision_skips_snapshot_files_when_snapshot_dir_unset(
 
     assert store.validation_snapshot_store is None
     assert not any(tmp_path.rglob("*.json"))
+    assert (
+        store.lookup_manager_review(review.review_id).status == http_service.ReviewStatus.APPROVED
+    )
+    decision_events = _manager_review_security_events(
+        store.list_audit_events(),
+        review_id=review.review_id,
+    )
+    assert len(decision_events) == 1
+    assert decision_events[0].outcome == http_service.ReviewAction.APPROVE.value
 
 
 def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
@@ -8777,6 +8798,8 @@ def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
         raise RuntimeError("forced portal-state persistence failure")
 
     store.store.save_snapshot = fail_save_snapshot  # type: ignore[method-assign]
+    before_security_events = list(store.security.audit_log.events)
+    before_pending_audit = list(store.pending_audit_events)
 
     with pytest.raises(RuntimeError, match="forced portal-state persistence failure"):
         store.apply_manager_review_action(
@@ -8786,6 +8809,16 @@ def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
             rationale="Should roll back snapshot capture with the failed commit.",
         )
 
+    assert store.security.audit_log.events == before_security_events
+    assert store.pending_audit_events == before_pending_audit
+    assert (
+        _manager_review_security_events(
+            store.list_audit_events(),
+            review_id=review.review_id,
+        )
+        == []
+    )
+
     snapshot_store = ValidationSnapshotStore(snapshot_dir)
     assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == []
     restored = PlannerProposalStore(state_path=state_path)
@@ -8793,6 +8826,14 @@ def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
         assert restored.lookup_manager_review(review.review_id).status == (
             http_service.ReviewStatus.PENDING_MANAGER_REVIEW
         )
+        assert (
+            _manager_review_security_events(
+                restored.list_audit_events(),
+                review_id=review.review_id,
+            )
+            == []
+        )
+        assert restored.pending_validation_snapshots == []
     finally:
         restored.close()
 
@@ -8833,6 +8874,12 @@ def test_pending_validation_snapshot_publishes_once_after_failed_write_and_reope
     assert len(store.pending_validation_snapshots) == 1
     on_disk = ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(review.trip_plan.trip_id)
     assert on_disk == []
+    decision_events = _manager_review_security_events(
+        store.list_audit_events(),
+        review_id=review.review_id,
+    )
+    assert len(decision_events) == 1
+    assert decision_events[0].outcome == http_service.ReviewAction.APPROVE.value
 
     reloaded = PlannerProposalStore(state_path=state_path)
     try:
@@ -8845,11 +8892,28 @@ def test_pending_validation_snapshot_publishes_once_after_failed_write_and_reope
             http_service.ReviewStatus.APPROVED
         )
         assert attempts == 2
+        reloaded_decisions = _manager_review_security_events(
+            reloaded.list_audit_events(),
+            review_id=review.review_id,
+        )
+        assert len(reloaded_decisions) == 1
+        assert reloaded_decisions[0].outcome == http_service.ReviewAction.APPROVE.value
 
         again = PlannerProposalStore(state_path=state_path)
-        assert len(
-            ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(review.trip_plan.trip_id)
-        ) == len(entries)
-        again.close()
+        try:
+            assert len(
+                ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(review.trip_plan.trip_id)
+            ) == len(entries)
+            assert (
+                len(
+                    _manager_review_security_events(
+                        again.list_audit_events(),
+                        review_id=review.review_id,
+                    )
+                )
+                == 1
+            )
+        finally:
+            again.close()
     finally:
         reloaded.close()
