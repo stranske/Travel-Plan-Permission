@@ -408,35 +408,38 @@ def test_report_verdict_matches_check_trip_plan_within_budget(
     assert cli_verdict == expected_verdict
 
 
-def test_short_notice_pending_exception_matches_planner_and_snapshot(
-    renderer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+@pytest.mark.parametrize("exception_status", [ExceptionStatus.PENDING, ExceptionStatus.REJECTED])
+def test_short_notice_unapproved_exception_matches_planner_and_snapshot(
+    renderer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    exception_status: ExceptionStatus,
 ) -> None:
-    """Pending advance-booking exceptions stay blocking everywhere, including offline HTML."""
+    """Pending and rejected advance-booking exceptions keep ADV-001 blocking."""
 
     evaluation_date = date(2026, 1, 15)
     _fixed_evaluation_date(monkeypatch, evaluation_date)
-    payload = _short_notice_proposal_payload(
-        evaluation_date, exception_status=ExceptionStatus.PENDING
-    )
+    payload = _short_notice_proposal_payload(evaluation_date, exception_status=exception_status)
 
     plan = load_trip_plan_input(payload).plan
     check_result = check_trip_plan(plan)
     snapshot = get_policy_snapshot(plan)
     assert check_result.status == "fail"
     assert snapshot.policy_status == "fail"
-    assert any(issue.code == "ADV-001" for issue in check_result.issues)
+    assert {issue.code for issue in check_result.issues if issue.is_blocking} == {"ADV-001"}
+    assert any(
+        trigger.code == "ADV-001" and trigger.blocking for trigger in snapshot.approval_triggers
+    )
 
-    expected_verdict = "BLOCKED"
-    output = tmp_path / "short-notice-pending.html"
-    source = tmp_path / "short-notice-pending.json"
-    source.write_text(json.dumps(payload), encoding="utf-8")
-    assert renderer.main([str(source), str(output)]) == 0
-    markup = output.read_text(encoding="utf-8")
-    assert f'<span class="verdict verdict-{expected_verdict}">{expected_verdict}</span>' in markup
-    captured = capsys.readouterr()
-    assert captured.out.startswith(f"{expected_verdict} — wrote")
-    _, _, validation_results = renderer.evaluate_plan(payload)
-    assert renderer.verdict_for([], validation_results) == "BLOCKED"
+    markup, cli_line = _run_local_report(
+        renderer, payload, tmp_path, f"short-notice-{exception_status.value}", capsys
+    )
+    assert '<span class="verdict verdict-BLOCKED">BLOCKED</span>' in markup
+    assert cli_line.startswith("BLOCKED — wrote")
+    adv_row = _html_row_for_rule_code(markup, "ADV-001")
+    assert 'class="outcome outcome-failed">FAILED</td>' in adv_row
+    assert "Waived by approved advance_booking exception." not in adv_row
 
 
 def test_short_notice_approved_advance_booking_exception_report_compliant(
@@ -475,30 +478,6 @@ def test_short_notice_approved_advance_booking_exception_report_compliant(
     assert 'class="outcome outcome-error">error</td>' in adv_row
     assert "outcome-failed" not in adv_row
     assert "Waived by approved advance_booking exception." in adv_row
-
-
-def test_short_notice_rejected_exception_stays_blocked(
-    renderer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
-) -> None:
-    """Rejected advance-booking exceptions do not waive ADV-001 offline."""
-
-    evaluation_date = date(2026, 1, 15)
-    _fixed_evaluation_date(monkeypatch, evaluation_date)
-    payload = _short_notice_proposal_payload(
-        evaluation_date, exception_status=ExceptionStatus.REJECTED
-    )
-
-    plan = load_trip_plan_input(payload).plan
-    assert check_trip_plan(plan).status == "fail"
-    assert get_policy_snapshot(plan).policy_status == "fail"
-
-    markup, cli_line = _run_local_report(
-        renderer, payload, tmp_path, "short-notice-rejected", capsys
-    )
-    assert '<span class="verdict verdict-BLOCKED">BLOCKED</span>' in markup
-    assert cli_line.startswith("BLOCKED — wrote")
-    _, _, validation_results = renderer.evaluate_plan(payload)
-    assert renderer.verdict_for([], validation_results) == "BLOCKED"
 
 
 def test_short_notice_approved_without_fare_evidence_stays_blocked(
