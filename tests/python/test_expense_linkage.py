@@ -70,18 +70,34 @@ def _record_submission_response(
     draft_id: str,
     *,
     request_id: str,
-    trip_id: str = "TRIP-410",
+    trip_id: str | None = "TRIP-410",
 ) -> None:
+    result_payload: dict[str, object] = {}
+    if trip_id is not None:
+        result_payload["trip_id"] = trip_id
     response = PlannerProposalOperationResponse(
         operation="submit_proposal",
         submission_status="pending",
         request_id=request_id,
         correlation_id=PlannerCorrelationId(value=f"corr-{request_id}"),
         transport_pattern="async",
-        result_payload={"trip_id": trip_id},
+        result_payload=result_payload,
         received_at=datetime.now(UTC),
     )
     store.record_portal_submission(draft_id, response)
+
+
+def _seed_approved_exception(store: PlannerProposalStore, draft_id: str) -> None:
+    store.create_exception_request(
+        draft_id,
+        ExceptionRequest(
+            type=ExceptionType.ADVANCE_BOOKING,
+            justification="Approved exception for linkage identity fallback regression coverage.",
+            requestor="alex.rivera",
+            amount="100",
+        ),
+    )
+    store.exception_requests_by_draft_id[draft_id][0].status = ExceptionStatus.APPROVED
 
 
 def test_resolve_expense_linkage_accepts_manager_review_id() -> None:
@@ -262,6 +278,73 @@ def test_validate_expense_linkage_enforces_trip_mismatch_when_exception_wins_via
     )
     assert by_submission.blocks_export is True
     assert by_submission.errors == (submission_error,)
+
+
+def test_exception_linkage_trip_id_falls_back_to_submission_response_without_manager_review() -> (
+    None
+):
+    """Trip id must come from submission payload when answers omit it and there is no manager review."""
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera"})
+    request_id = "req-exception-submission-trip-fallback"
+    _seed_approved_exception(store, draft.draft_id)
+    _record_submission_response(store, draft.draft_id, request_id=request_id, trip_id="TRIP-410")
+
+    resolution = resolve_expense_linkage(store, request_id)
+    assert resolution is not None
+    assert resolution.kind == "exception_request"
+    assert resolution.is_approved is True
+    assert resolution.traveler_name == "Alex Rivera"
+    assert resolution.trip_id == "TRIP-410"
+
+    validation = validate_expense_linkage(
+        store,
+        {
+            "approved_request_id": request_id,
+            "traveler_name": "Alex Rivera",
+            "trip_id": "TRIP-OTHER",
+        },
+    )
+    assert validation.blocks_export is True
+    assert validation.errors == (
+        f"Approved request id '{request_id}' is for trip 'TRIP-410', but the expense draft lists "
+        "trip 'TRIP-OTHER'.",
+    )
+
+
+def test_exception_linkage_identity_falls_back_to_manager_review_when_portal_omits_trip() -> None:
+    """Traveler and trip must fall back to manager review when answers and submission omit them."""
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({})
+    review = _seed_manager_review(
+        store,
+        review_id="rev-exception-manager-identity-fallback",
+        draft_id=draft.draft_id,
+    )
+    request_id = "req-exception-manager-identity-fallback"
+    _seed_approved_exception(store, draft.draft_id)
+    _record_submission_response(store, draft.draft_id, request_id=request_id, trip_id=None)
+
+    resolution = resolve_expense_linkage(store, request_id)
+    assert resolution is not None
+    assert resolution.kind == "exception_request"
+    assert resolution.is_approved is True
+    assert resolution.traveler_name == review.trip_plan.traveler_name
+    assert resolution.trip_id == review.trip_plan.trip_id
+
+    validation = validate_expense_linkage(
+        store,
+        {
+            "approved_request_id": request_id,
+            "traveler_name": "Alex Rivera",
+            "trip_id": "TRIP-UNRELATED",
+        },
+    )
+    assert validation.blocks_export is True
+    assert validation.errors == (
+        f"Approved request id '{request_id}' is for trip 'TRIP-410', but the expense draft lists "
+        "trip 'TRIP-UNRELATED'.",
+    )
 
 
 def test_resolve_expense_linkage_prefers_approved_exception_over_pending_manager_review() -> None:
