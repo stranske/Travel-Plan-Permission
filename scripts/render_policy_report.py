@@ -42,7 +42,7 @@ VERDICT_BLOCKED = "BLOCKED"
 
 
 def evaluate_plan(
-    payload: dict[str, object]
+    payload: dict[str, object],
 ) -> tuple[object, list[PolicyResult], list[ValidationResult]]:
     """Evaluate a canonical or internal TripPlan payload against policy and validation rules."""
 
@@ -67,9 +67,7 @@ def verdict_for(
         and result.outcome in {RuleOutcome.FAILED, RuleOutcome.MISSING_DATA}
     ]
     # Check validation results for blocking violations
-    validation_blocking = [
-        result for result in validation_results if result.is_blocking
-    ]
+    validation_blocking = [result for result in validation_results if result.is_blocking]
     return VERDICT_BLOCKED if policy_blocking or validation_blocking else VERDICT_COMPLIANT
 
 
