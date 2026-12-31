@@ -2897,6 +2897,61 @@ def test_expense_portal_finance_export_reads_foreign_owned_draft_without_create(
     assert csv_export.headers["content-type"].startswith("text/csv")
 
 
+def test_expense_portal_same_namespace_approver_reads_foreign_owned_draft(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    receipt = tmp_path / "receipts" / "hotel-folio.pdf"
+    receipt.parent.mkdir()
+    receipt.write_bytes(b"fixture receipt")
+    monkeypatch.setenv("TPP_RECEIPT_MODE", "local-reference")
+    monkeypatch.setenv("TPP_RECEIPT_ROOT", str(tmp_path))
+    _set_bootstrap_runtime_env(monkeypatch)
+
+    store = PlannerProposalStore()
+    owner_a = _bootstrap_auth_header(
+        subject="traveler-a",
+        permissions=(Permission.VIEW, Permission.CREATE, Permission.EXPORT),
+    )
+    namespace_approver = _bootstrap_auth_header(
+        subject="manager-approver",
+        permissions=(Permission.VIEW, Permission.APPROVE),
+    )
+    portal_draft = store.save_portal_draft(
+        {"traveler_name": "Owned Traveler", "trip_id": "TRIP-OWNED"},
+        owner=http_service.PortalDraftOwner(
+            owner_mode="bootstrap-token",
+            owner_provider="google",
+            owner_subject="traveler-a",
+            owner_namespace="google",
+        ),
+    )
+    review_id = "REQ-NAMESPACE-APPROVER"
+    _seed_manager_review(
+        store,
+        review_id=review_id,
+        draft_id=portal_draft.draft_id,
+        traveler_name="Owned Traveler",
+        trip_id="TRIP-OWNED",
+    )
+    client_a = TestClient(create_app(store), headers=owner_a)
+    approver_client = TestClient(create_app(store), headers=namespace_approver)
+
+    owner_payload = {
+        **_expense_form_payload(),
+        "approved_request_id": review_id,
+        "traveler_name": "Owned Traveler",
+        "trip_id": "TRIP-OWNED",
+    }
+    owner_save = client_a.post(
+        "/portal/expenses/review", data=owner_payload, follow_redirects=False
+    )
+    assert owner_save.status_code == 303, owner_save.text
+    expense_draft_id = owner_save.headers["location"].rstrip("/").split("/")[-1]
+
+    assert approver_client.get(f"/portal/expenses/{expense_draft_id}").status_code == 200
+
+
 def test_expense_portal_blocks_export_when_traveler_name_mismatch(
     expense_auth_header,
 ) -> None:
