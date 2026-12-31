@@ -140,6 +140,12 @@ def resolve_expense_linkage(
         else None
     )
 
+    if draft_manager_review is not None and draft_manager_review.status in (
+        ReviewStatus.REJECTED,
+        ReviewStatus.CHANGES_REQUESTED,
+    ):
+        return _manager_review_linkage_resolution(draft_manager_review)
+
     if exception_resolution is not None and exception_resolution.is_approved:
         return exception_resolution
 
