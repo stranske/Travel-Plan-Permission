@@ -1,5 +1,6 @@
 """Real ASGI/auth/persistence contract for owner-scoped portal receipts."""
 
+import html
 import re
 import threading
 import time
@@ -32,7 +33,11 @@ from travel_plan_permission.policy_api import (
 from travel_plan_permission.security import AuditEventType, Permission
 
 from .portal_postgres_fixtures import configure_resolved_portal_backend
-from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
+from .test_http_service import (
+    _expense_form_payload,
+    _portal_form_payload,
+    _set_bootstrap_runtime_env,
+)
 
 BASE = "/api/planner/portal-handoffs"
 RECEIPT_SQLITE_FILENAME = "receipts.sqlite3"
@@ -347,6 +352,83 @@ def test_decision_is_not_reset_by_submission_retry(app_client, decision):
     assert after["decision"] == before["decision"], "retry must preserve the recorded decision"
     assert after["decision_at"] == before["decision_at"]
     assert len(store.list_manager_reviews()) == 1
+
+
+def test_expense_portal_hides_receipt_bound_request_from_foreign_subject_after_reopen(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    configure_resolved_portal_backend(monkeypatch, None)
+    receipt = tmp_path / "receipts" / "hotel-folio.pdf"
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_bytes(b"fixture receipt")
+    monkeypatch.setenv("TPP_RECEIPT_MODE", "local-reference")
+    monkeypatch.setenv("TPP_RECEIPT_ROOT", str(tmp_path))
+
+    store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+    client = _receipt_client(store)
+    prepared = prepare(client)
+    draft_id = prepared["draft_id"]
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=auth()).status_code == 200
+    pending = lookup(client).json()
+    review_id = pending["review_id"]
+    assert (
+        client.post(
+            f"/portal/manager/reviews/{review_id}/decision",
+            headers=auth("manager", (Permission.APPROVE,)),
+            data={"action": "approve", "rationale": "Approved for expense linkage test."},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+    approved_review = store.manager_reviews.reviews_by_id[review_id]
+    owner_payload = {
+        **_expense_form_payload(),
+        "approved_request_id": review_id,
+        "traveler_name": approved_review.trip_plan.traveler_name,
+        "trip_id": approved_review.trip_plan.trip_id,
+    }
+    owner_save = client.post(
+        "/portal/expenses/review",
+        data=owner_payload,
+        headers=auth(),
+        follow_redirects=False,
+    )
+    assert owner_save.status_code == 303, html.unescape(owner_save.text)
+    expense_draft_id = owner_save.headers["location"].rstrip("/").split("/")[-1]
+
+    foreign = auth("traveler-b", (Permission.VIEW, Permission.CREATE, Permission.EXPORT))
+    blocked = client.post(
+        "/portal/expenses/review",
+        data={**owner_payload, "traveler_name": "Foreign traveler label"},
+        headers=foreign,
+    )
+    assert blocked.status_code == 400
+    blocked_body = html.unescape(blocked.text)
+    assert (
+        f"Approved request id '{review_id}' was not found in the manager-review or "
+        "exception-request stores." in blocked_body
+    )
+    assert client.get(f"/portal/expenses/{expense_draft_id}", headers=foreign).status_code == 404
+    assert (
+        client.get(
+            f"/portal/expenses/{expense_draft_id}/artifacts/expense-csv",
+            headers=foreign,
+        ).status_code
+        == 404
+    )
+
+    store.close()
+    reloaded = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+    reloaded_client = _receipt_client(reloaded)
+    assert (
+        reloaded_client.get(f"/portal/expenses/{expense_draft_id}", headers=foreign).status_code
+        == 404
+    )
+    reloaded.close()
+    store.close()
 
 
 def test_owner_is_identity_not_traveler_name_or_id(app_client):

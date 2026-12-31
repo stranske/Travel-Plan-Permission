@@ -7,6 +7,8 @@ from typing import Protocol
 
 from .http_contract_models import PortalDraft
 from .models import ExceptionRequest, ExceptionStatus
+from .planner_auth import PlannerAuthContext
+from .portal_receipts import portal_draft_visible, review_visible
 from .review_workflow import ReviewRequest, ReviewStatus
 
 
@@ -45,6 +47,38 @@ class ExpenseLinkageStore(Protocol):
     def lookup_manager_review_for_draft(self, draft_id: str) -> ReviewRequest | None: ...
 
     def lookup_expense_draft(self, draft_id: str) -> PortalDraft | None: ...
+
+
+def _expense_linkage_owner_gate(
+    proposal_store: ExpenseLinkageStore,
+    approved_request_id: str,
+    context: PlannerAuthContext,
+) -> bool:
+    """Hide foreign owned requests the same way as unknown IDs for expense linkage."""
+
+    manager_review = proposal_store.lookup_manager_review(approved_request_id)
+    if manager_review is not None:
+        return review_visible(proposal_store, manager_review, context)
+
+    portal_draft = proposal_store.lookup_portal_draft(approved_request_id)
+    if portal_draft is None:
+        portal_draft = proposal_store.lookup_portal_draft_by_submission_request_id(
+            approved_request_id
+        )
+    if portal_draft is not None:
+        return portal_draft_visible(portal_draft, context)
+
+    evicted_draft_id = proposal_store.lookup_evicted_submission_draft_id(approved_request_id)
+    linked_draft_id = evicted_draft_id if evicted_draft_id is not None else approved_request_id
+    manager_review = proposal_store.lookup_manager_review_for_draft(linked_draft_id)
+    if manager_review is not None:
+        return review_visible(proposal_store, manager_review, context)
+
+    portal_draft = proposal_store.lookup_portal_draft(linked_draft_id)
+    if portal_draft is not None:
+        return portal_draft_visible(portal_draft, context)
+
+    return True
 
 
 def _manager_review_linkage_resolution(
@@ -106,8 +140,14 @@ def _exception_linkage_resolution(
 def resolve_expense_linkage(
     proposal_store: ExpenseLinkageStore | None,
     approved_request_id: str,
+    *,
+    auth_context: PlannerAuthContext | None = None,
 ) -> ExpenseLinkageResolution | None:
     if proposal_store is None:
+        return None
+    if auth_context is not None and not _expense_linkage_owner_gate(
+        proposal_store, approved_request_id, auth_context
+    ):
         return None
     manager_review = proposal_store.lookup_manager_review(approved_request_id)
     if manager_review is not None:
@@ -156,6 +196,8 @@ def resolve_expense_linkage(
 def validate_expense_linkage(
     proposal_store: ExpenseLinkageStore | None,
     answers: dict[str, object],
+    *,
+    auth_context: PlannerAuthContext | None = None,
 ) -> ExpenseLinkageValidation:
     raw = answers.get("approved_request_id")
     if not isinstance(raw, str) or not raw.strip():
@@ -163,7 +205,11 @@ def validate_expense_linkage(
     if proposal_store is None:
         return ExpenseLinkageValidation()
     approved_request_id = raw.strip()
-    resolution = resolve_expense_linkage(proposal_store, approved_request_id)
+    resolution = resolve_expense_linkage(
+        proposal_store,
+        approved_request_id,
+        auth_context=auth_context,
+    )
     if resolution is None:
         missing_linkage_errors = (
             f"Approved request id '{approved_request_id}' was not found in the "
