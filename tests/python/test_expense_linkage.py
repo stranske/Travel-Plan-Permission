@@ -211,6 +211,59 @@ def test_resolve_expense_linkage_uses_approved_manager_over_pending_exception() 
     assert by_request == expected
 
 
+def test_validate_expense_linkage_enforces_trip_mismatch_when_exception_wins_via_submission_id() -> (
+    None
+):
+    """Regression for #1900: trip checks must not skip when portal answers omit trip_id."""
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera"})
+    review = _seed_manager_review(
+        store,
+        review_id="rev-both-approved-trip-guard",
+        draft_id=draft.draft_id,
+        trip_id="TRIP-410",
+    )
+    store.create_exception_request(
+        draft.draft_id,
+        ExceptionRequest(
+            type=ExceptionType.ADVANCE_BOOKING,
+            justification="Approved exception coexists with approved manager review.",
+            requestor="alex.rivera",
+            amount="100",
+        ),
+    )
+    store.exception_requests_by_draft_id[draft.draft_id][0].status = ExceptionStatus.APPROVED
+    request_id = "req-both-approved-trip-guard"
+    _record_submission_response(store, draft.draft_id, request_id=request_id, trip_id="TRIP-410")
+
+    mismatched_answers = {
+        "traveler_name": "Alex Rivera",
+        "trip_id": "TRIP-UNRELATED",
+    }
+    by_review = validate_expense_linkage(
+        store,
+        {"approved_request_id": review.review_id, **mismatched_answers},
+    )
+    by_submission = validate_expense_linkage(
+        store,
+        {"approved_request_id": request_id, **mismatched_answers},
+    )
+
+    expected_error = (
+        f"Approved request id '{review.review_id}' is for trip 'TRIP-410', but the expense draft "
+        "lists trip 'TRIP-UNRELATED'."
+    )
+    assert by_review.blocks_export is True
+    assert by_review.errors == (expected_error,)
+
+    submission_error = (
+        f"Approved request id '{request_id}' is for trip 'TRIP-410', but the expense draft lists "
+        "trip 'TRIP-UNRELATED'."
+    )
+    assert by_submission.blocks_export is True
+    assert by_submission.errors == (submission_error,)
+
+
 def test_resolve_expense_linkage_prefers_approved_exception_over_pending_manager_review() -> None:
     store = PlannerProposalStore()
     draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
