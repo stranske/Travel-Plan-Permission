@@ -2473,6 +2473,74 @@ def test_expense_portal_blocks_export_when_linkage_not_approved(
     assert not store.expense_drafts_by_id
 
 
+@pytest.mark.parametrize(
+    "status_value",
+    [
+        http_service.ReviewStatus.REJECTED,
+        http_service.ReviewStatus.CHANGES_REQUESTED,
+    ],
+)
+def test_expense_portal_blocks_export_when_manager_denies_despite_approved_exception(
+    expense_auth_header,
+    status_value: http_service.ReviewStatus,
+) -> None:
+    store = PlannerProposalStore()
+    portal_draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    store.create_exception_request(
+        portal_draft.draft_id,
+        http_service.ExceptionRequest(
+            type=http_service.ExceptionType.HOTEL_COMPARISON,
+            justification="Advisory hotel comparison exception must not override manager denial.",
+            requestor="alex.rivera",
+            amount="100",
+        ),
+    )
+    store.exception_requests_by_draft_id[portal_draft.draft_id][0].status = ExceptionStatus.APPROVED
+    review = _seed_manager_review(
+        store,
+        review_id="rev-expense-exception-denial",
+        draft_id=portal_draft.draft_id,
+        status=status_value,
+    )
+    client = TestClient(create_app(store), headers=expense_auth_header)
+
+    payload = _expense_form_payload()
+    payload["approved_request_id"] = portal_draft.draft_id
+
+    blocked = client.post("/portal/expenses/review", data=payload)
+    assert blocked.status_code == 400
+    assert (
+        f"Approved request id '{portal_draft.draft_id}' was found in the manager_review store but "
+        f"its status is '{status_value.value}', not approved." in html.unescape(blocked.text)
+    )
+    assert not store.expense_drafts_by_id
+
+    store.manager_reviews.reviews_by_id[review.review_id] = replace(
+        review,
+        status=http_service.ReviewStatus.APPROVED,
+        updated_at=datetime.now(UTC),
+    )
+    saved = client.post("/portal/expenses/review", data=payload, follow_redirects=True)
+    assert saved.status_code == 200
+    match = re.search(r"/portal/expenses/([^/]+)/artifacts/expense-csv", saved.text)
+    assert match is not None
+    expense_draft_id = match.group(1)
+
+    store.manager_reviews.reviews_by_id[review.review_id] = replace(
+        review,
+        status=status_value,
+        updated_at=datetime.now(UTC),
+    )
+    csv_export = client.get(f"/portal/expenses/{expense_draft_id}/artifacts/expense-csv")
+    excel_export = client.get(f"/portal/expenses/{expense_draft_id}/artifacts/expense-xlsx")
+    assert csv_export.status_code == 403
+    assert excel_export.status_code == 403
+    assert (
+        f"Approved request id '{portal_draft.draft_id}' was found in the manager_review store but "
+        f"its status is '{status_value.value}', not approved." in csv_export.json()["detail"]
+    )
+
+
 def test_expense_portal_blocks_export_when_traveler_name_mismatch(
     expense_auth_header,
 ) -> None:
@@ -6071,15 +6139,15 @@ def test_operator_docs_do_not_reference_legacy_portal_requests_paths() -> None:
         ("README.md", readme),
         ("docs/local-testing-plan.md", local_plan),
     ):
-        assert (
-            "/portal/requests" not in text
-        ), f"{label} still references removed /portal/requests paths"
-        assert (
-            "/portal/draft/new" in text
-        ), f"{label} must document /portal/draft/new for draft creation"
-        assert (
-            "/portal/review/{draft_id}" in text
-        ), f"{label} must document /portal/review/{{draft_id}} for review"
+        assert "/portal/requests" not in text, (
+            f"{label} still references removed /portal/requests paths"
+        )
+        assert "/portal/draft/new" in text, (
+            f"{label} must document /portal/draft/new for draft creation"
+        )
+        assert "/portal/review/{draft_id}" in text, (
+            f"{label} must document /portal/review/{{draft_id}} for review"
+        )
 
 
 def test_portal_artifacts_raise_runtime_error_without_bundle_mappings(
@@ -8029,7 +8097,9 @@ def test_manager_decision_http_process_restart(
         assert evaluation["outcome"] == (
             "exception_required"
             if with_exception
-            else "non_compliant" if action == "reject" else evaluation_before["outcome"]
+            else "non_compliant"
+            if action == "reject"
+            else evaluation_before["outcome"]
         )
         assert evaluation["exception_requirements"] == evaluation_before["exception_requirements"]
         assert evaluation["policy_result"] == evaluation_before["policy_result"]
@@ -8139,9 +8209,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
         and re.search(r"\.\[[^\]]*\borchestration\b[^\]]*\]", step["run"]) is not None
         for step in orchestration_steps
     )
-    assert (
-        installs_orchestration_extra
-    ), "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
+    assert installs_orchestration_extra, (
+        "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
+    )
 
     lines = issues_txt_path.read_text(encoding="utf-8").splitlines()
     orchestration_task_window = "\n".join(lines[111:114])
@@ -8168,9 +8238,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
     ]
     assert len(orchestration_checkbox_lines) >= 2
     for line in orchestration_checkbox_lines:
-        assert line.startswith(
-            "- [x] "
-        ), f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
+        assert line.startswith("- [x] "), (
+            f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
+        )
         assert "(needs-human)" not in line
         assert ".github/workflows/ci.yml:62-88" in line
 
