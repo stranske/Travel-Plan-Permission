@@ -25,13 +25,13 @@ if str(SRC_PATH) not in sys.path:  # pragma: no cover - import bootstrap
     sys.path.insert(0, str(SRC_PATH))
 
 from travel_plan_permission.canonical import load_trip_plan_input  # noqa: E402
+from travel_plan_permission.exception_waivers import apply_exception_waivers  # noqa: E402
 from travel_plan_permission.policy import (  # noqa: E402
     PolicyEngine,
     PolicyResult,
     RuleOutcome,
     Severity,
 )
-from travel_plan_permission.exception_waivers import apply_exception_waivers  # noqa: E402
 from travel_plan_permission.policy_api import _context_from_plan  # noqa: E402
 from travel_plan_permission.validation import (  # noqa: E402
     PolicyValidator,

@@ -19,21 +19,21 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
+import travel_plan_permission.validation as validation_module  # noqa: E402
+from travel_plan_permission import ExceptionRequest  # noqa: E402
 from travel_plan_permission.canonical import load_trip_plan_input  # noqa: E402
+from travel_plan_permission.models import ExceptionStatus, ExceptionType  # noqa: E402
 from travel_plan_permission.policy import (  # noqa: E402
     PolicyEngine,
     PolicyResult,
     RuleOutcome,
     Severity,
 )
-from travel_plan_permission.models import ExceptionStatus, ExceptionType  # noqa: E402
 from travel_plan_permission.policy_api import (  # noqa: E402
     _context_from_plan,
     check_trip_plan,
     get_policy_snapshot,
 )
-from travel_plan_permission import ExceptionRequest  # noqa: E402
-import travel_plan_permission.validation as validation_module  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "render_policy_report.py"
