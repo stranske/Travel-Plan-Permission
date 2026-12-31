@@ -423,6 +423,42 @@ def test_validate_expense_linkage_blocks_export_for_evicted_submission_when_mana
     )
 
 
+def test_validate_expense_linkage_blocks_export_for_evicted_draft_id_when_manager_denies_despite_approved_exception() -> (
+    None
+):
+    """Rejected manager review must win when the portal draft was evicted but the draft id is supplied."""
+    store = PlannerProposalStore()
+    draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
+    _seed_manager_review(
+        store,
+        review_id="rev-evicted-draft-id-denial",
+        draft_id=draft.draft_id,
+        status=ReviewStatus.REJECTED,
+    )
+    _seed_approved_exception(store, draft.draft_id)
+
+    for index in range(_PORTAL_MAX_DRAFTS):
+        store.save_portal_draft({"traveler_name": f"Newer Traveler {index}"})
+
+    assert store.lookup_portal_draft(draft.draft_id) is None
+    assert store.lookup_evicted_submission_draft_id(draft.draft_id) is None
+
+    validation = validate_expense_linkage(
+        store,
+        {
+            "approved_request_id": draft.draft_id,
+            "traveler_name": "Alex Rivera",
+            "trip_id": "TRIP-410",
+        },
+    )
+
+    assert validation.blocks_export is True
+    assert validation.errors == (
+        f"Approved request id '{draft.draft_id}' was found in the manager_review store but "
+        "its status is 'rejected', not approved.",
+    )
+
+
 def test_resolve_expense_linkage_prefers_approved_exception_over_pending_manager_review() -> None:
     store = PlannerProposalStore()
     draft = store.save_portal_draft({"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"})
