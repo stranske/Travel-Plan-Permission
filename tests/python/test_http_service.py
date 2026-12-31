@@ -739,7 +739,11 @@ def test_persisted_legacy_submissions_with_empty_and_nul_versions_survive_restar
         assert snapshot["proposals_by_execution_id"] == legacy_records
 
 
-def _planner_client_for_asgi(client: TestClient) -> TravelPlanPermissionClient:
+def _planner_client_for_asgi(
+    client: TestClient,
+    *,
+    requested_paths: list[str] | None = None,
+) -> TravelPlanPermissionClient:
     base_url = "http://tpp.test"
 
     def _transport(
@@ -750,6 +754,8 @@ def _planner_client_for_asgi(client: TestClient) -> TravelPlanPermissionClient:
         _timeout: float,
     ) -> PlannerJsonResponse:
         path = url.removeprefix(base_url)
+        if requested_paths is not None:
+            requested_paths.append(f"{method} {path}")
         response = client.request(method, path, headers=headers, json=json_body)
         try:
             body: object = response.json()
@@ -795,9 +801,11 @@ def _proposal_audit_events(audit_path: Path, proposal_id: str) -> list[audit.Aud
         ("proposal-123", "proposal-123", True),
         ("April 1", "April%201", True),
         ("April #1", "April%20%231", True),
+        ("April?v=1", "April%3Fv%3D1", True),
+        ("café #1", "caf%C3%A9%20%231", True),
         ("regional/123", None, False),
     ],
-    ids=["ordinary", "space", "fragment", "slash"],
+    ids=["ordinary", "space", "fragment", "query", "unicode", "slash"],
 )
 def test_submission_status_and_evaluation_routes_round_trip(
     monkeypatch: pytest.MonkeyPatch,
@@ -846,6 +854,9 @@ def test_submission_status_and_evaluation_routes_round_trip(
             f"GET /api/planner/proposals/{expected_segment}/executions/{execution_id}"
         )
         assert submit_contract.status_endpoint == expected_endpoint
+        stored = store.lookup_submission(execution_id, proposal_id=proposal_id)
+        assert stored is not None
+        assert stored.request.proposal_id == proposal_id
 
         status_url = submit_contract.status_endpoint.removeprefix("GET ")
         status_response = client.get(status_url, headers=AUTH_HEADER)
@@ -858,12 +869,16 @@ def test_submission_status_and_evaluation_routes_round_trip(
         assert status_payload["proposal_status"]["execution_id"] == execution_id
         assert status_payload["status_endpoint"] == expected_endpoint
 
-        planner_client = _planner_client_for_asgi(client)
+        requested_paths: list[str] = []
+        planner_client = _planner_client_for_asgi(client, requested_paths=requested_paths)
         polled = planner_client.poll_status(proposal_id=proposal_id, execution_id=execution_id)
+        assert requested_paths == [expected_endpoint]
         assert polled.operation == "poll_execution_status"
+        assert polled.result_payload == status_payload["result_payload"]
         assert polled.result_payload["proposal_id"] == proposal_id
         assert polled.result_payload["execution_id"] == execution_id
         assert polled.proposal_status is not None
+        assert polled.proposal_status.model_dump(mode="json") == status_payload["proposal_status"]
         assert polled.proposal_status.proposal_id == proposal_id
         assert polled.proposal_status.execution_id == execution_id
         assert polled.status_endpoint == expected_endpoint
@@ -912,14 +927,18 @@ def test_submission_rejects_unsupported_proposal_ids_before_persistence_or_audit
     }
 
     with TestClient(create_app(store)) as client:
-        response = client.post(
-            "/api/planner/proposals",
-            headers=AUTH_HEADER,
-            json={"trip_plan": trip_plan, "request": request_payload},
-        )
+        for service_available in (True, False):
+            response = client.post(
+                "/api/planner/proposals",
+                headers=AUTH_HEADER,
+                json={
+                    "trip_plan": trip_plan,
+                    "request": request_payload | {"service_available": service_available},
+                },
+            )
+            assert response.status_code == 400
+            assert "proposal_id" in response.json()["detail"]
 
-    assert response.status_code == 400
-    assert "proposal_id" in response.json()["detail"]
     assert store.proposals_by_execution_id == {}
     assert store.plans_by_trip_id == {}
     assert store.pending_audit_events == []

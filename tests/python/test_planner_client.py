@@ -260,9 +260,11 @@ def test_poll_status_parses_planner_status_contract_fixture() -> None:
         ("proposal-123", "proposal-123"),
         ("April 1", "April%201"),
         ("April #1", "April%20%231"),
+        ("April?v=1", "April%3Fv%3D1"),
+        ("café #1", "caf%C3%A9%20%231"),
         ("regional/123", "regional%2F123"),
     ],
-    ids=["ordinary", "space", "fragment", "slash"],
+    ids=["ordinary", "space", "fragment", "query", "unicode", "slash"],
 )
 def test_poll_status_percent_encodes_proposal_id_path_segment(
     proposal_id: str,
