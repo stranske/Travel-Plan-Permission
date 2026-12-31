@@ -83,6 +83,17 @@ def _exception_linkage_resolution(
         trip_value = portal_draft.answers.get("trip_id")
         traveler_name = str(traveler_value) if traveler_value else None
         trip_id = str(trip_value) if trip_value else None
+        if trip_id is None and portal_draft.submission_response is not None:
+            payload_trip_id = portal_draft.submission_response.result_payload.get("trip_id")
+            if isinstance(payload_trip_id, str) and payload_trip_id:
+                trip_id = payload_trip_id
+    if traveler_name is None or trip_id is None:
+        manager_review = proposal_store.lookup_manager_review_for_draft(linked_draft_id)
+        if manager_review is not None:
+            if traveler_name is None:
+                traveler_name = manager_review.trip_plan.traveler_name
+            if trip_id is None:
+                trip_id = manager_review.trip_plan.trip_id
     return ExpenseLinkageResolution(
         kind="exception_request",
         status_value=chosen.status.value,
