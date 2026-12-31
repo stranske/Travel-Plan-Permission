@@ -1454,6 +1454,7 @@ def test_consumer_state_retention_break_fails_restart_readback_and_restore_passe
     assert main(["--trip-planner-root", str(root), "--verify-consumer-state", str(saved)]) == 1
     assert "does not match the prepared snapshot" in capsys.readouterr().err
 
+    monkeypatch.delenv("TPP_MANAGER_TOKEN", raising=False)
     saved.write_text(retained, encoding="utf-8")
     assert main(["--trip-planner-root", str(root), "--verify-consumer-state", str(saved)]) == 0
     assert "consumer readback after service restart: decision_recorded/approved" in (

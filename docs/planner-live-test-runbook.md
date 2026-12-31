@@ -198,11 +198,11 @@ The output has two labelled parts. Read them as separate evidence:
 The consumer needs the `trip-planner` package and its dependencies importable,
 for example `pip install -e "../trip-planner[dev]"` in the same environment
 with an interpreter that satisfies the pinned checkout's `requires-python`
-(`>=3.13,<3.15`). The `Cross-Repo Smoke (trip-planner)` job in
+(`>=3.15,<3.16`). The `Cross-Repo Smoke (trip-planner)` job in
 `.github/workflows/ci.yml` and the Gate cross-repo step in
-`.github/workflows/pr-00-gate.yml` both select **Python 3.15** for
-Travel-Plan-Permission; the repo's primary Python CI matrix also exercises
-3.13, 3.14 and 3.15.
+`.github/workflows/pr-00-gate.yml` both select **Python 3.15**;
+Travel-Plan-Permission's primary Python CI matrix also exercises 3.13, 3.14
+and 3.15.
 `TPP_BASE_URL` must be a loopback `http` origin, or `https`, for the consumer's
 origin check. If the checkout lacks the consumer entry point, the command exits
 nonzero with `CrossRepoSmokeError` instead of reporting the producer diagnostics
