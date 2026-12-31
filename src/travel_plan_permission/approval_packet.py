@@ -239,7 +239,6 @@ def build_approval_packet(
     total_cost = sum(costs.values(), Decimal("0"))
     if (
         not using_estimated_fallback
-        and costs
         and total_cost.quantize(Decimal("0.01"))
         != trip_plan.estimated_cost.quantize(Decimal("0.01"))
     ):
