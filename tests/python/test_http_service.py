@@ -55,6 +55,10 @@ from travel_plan_permission.models import (
 )
 from travel_plan_permission.persistence import SQLitePortalStateStore
 from travel_plan_permission.planner_auth import mint_bootstrap_token
+from travel_plan_permission.planner_client import (
+    PlannerJsonResponse,
+    TravelPlanPermissionClient,
+)
 from travel_plan_permission.policy_api import (
     PlannerCorrelationId,
     PlannerProposalOperationResponse,
@@ -735,48 +739,212 @@ def test_persisted_legacy_submissions_with_empty_and_nul_versions_survive_restar
         assert snapshot["proposals_by_execution_id"] == legacy_records
 
 
-def test_submission_status_and_evaluation_routes_round_trip(monkeypatch) -> None:
-    _set_runtime_env(monkeypatch, provider="okta")
+def _planner_client_for_asgi(
+    client: TestClient,
+    *,
+    requested_paths: list[str] | None = None,
+) -> TravelPlanPermissionClient:
+    base_url = "http://tpp.test"
 
-    client = TestClient(create_app(PlannerProposalStore()))
+    def _transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        json_body: dict[str, object] | None,
+        _timeout: float,
+    ) -> PlannerJsonResponse:
+        path = url.removeprefix(base_url)
+        if requested_paths is not None:
+            requested_paths.append(f"{method} {path}")
+        response = client.request(method, path, headers=headers, json=json_body)
+        try:
+            body: object = response.json()
+        except ValueError:
+            body = response.text
+        return PlannerJsonResponse(
+            status_code=response.status_code,
+            body=body,
+            text=response.text,
+        )
+
+    return TravelPlanPermissionClient(
+        base_url=base_url,
+        token="dev-token",
+        transport=_transport,
+    )
+
+
+def _proposal_audit_events(audit_path: Path, proposal_id: str) -> list[audit.AuditEvent]:
+    audit.get_default_store().close()
+    audit.reset_default_store()
+    audit_store = audit.SQLiteAuditEventStore(audit_path)
+    audit_store.initialize()
+    try:
+        return [
+            event
+            for event in audit_store.query()
+            if event.target_id == proposal_id
+            or event.event_type
+            in {
+                audit.EVENT_PROPOSAL_SUBMISSION_ATTEMPT,
+                audit.EVENT_PROPOSAL_CREATED,
+                audit.EVENT_PROPOSAL_STATUS_CHANGE,
+            }
+        ]
+    finally:
+        audit_store.close()
+
+
+@pytest.mark.parametrize(
+    ("proposal_id", "expected_segment", "accepted"),
+    [
+        ("proposal-123", "proposal-123", True),
+        ("April 1", "April%201", True),
+        ("April #1", "April%20%231", True),
+        ("April?v=1", "April%3Fv%3D1", True),
+        ("café #1", "caf%C3%A9%20%231", True),
+        ("regional/123", None, False),
+    ],
+    ids=["ordinary", "space", "fragment", "query", "unicode", "slash"],
+)
+def test_submission_status_and_evaluation_routes_round_trip(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    proposal_id: str,
+    expected_segment: str | None,
+    accepted: bool,
+) -> None:
+    _set_runtime_env(monkeypatch, provider="okta")
+    state_path = tmp_path / "round-trip-state.sqlite3"
+    audit_path = tmp_path / "round-trip-audit.sqlite3"
+    monkeypatch.setenv(audit.AUDIT_PATH_ENV_VAR, str(audit_path))
+
+    store = PlannerProposalStore(state_path=state_path)
     trip_plan = _load_fixture("proposal_submission.json")
     request_payload = {
         "trip_id": trip_plan["trip_id"],
-        "proposal_id": "proposal-123",
+        "proposal_id": proposal_id,
         "proposal_version": "proposal-v1",
         "payload": {"selected_options": ["flight-1", "hotel-3"]},
     }
 
-    submit_response = client.post(
-        "/api/planner/proposals",
-        headers=AUTH_HEADER,
-        json={"trip_plan": trip_plan, "request": request_payload},
-    )
+    with TestClient(create_app(store)) as client:
+        submit_response = client.post(
+            "/api/planner/proposals",
+            headers=AUTH_HEADER,
+            json={"trip_plan": trip_plan, "request": request_payload},
+        )
 
-    assert submit_response.status_code == 200
-    submit_payload = submit_response.json()
-    submit_contract = PlannerProposalOperationResponse.model_validate(submit_payload)
-    execution_id = str(submit_contract.result_payload["execution_id"])
+        if not accepted:
+            assert submit_response.status_code == 400
+            assert "proposal_id" in submit_response.json()["detail"]
+            assert store.proposals_by_execution_id == {}
+            assert store.plans_by_trip_id == {}
+            assert store.pending_audit_events == []
+            assert store.store is not None
+            assert store.store.load_snapshot() is None
+            assert _proposal_audit_events(audit_path, proposal_id) == []
+            return
 
-    status_response = client.get(
-        f"/api/planner/proposals/proposal-123/executions/{execution_id}",
-        headers=AUTH_HEADER,
-    )
-    assert status_response.status_code == 200
-    status_payload = status_response.json()
-    assert status_payload["operation"] == "poll_execution_status"
-    assert status_payload["result_payload"]["execution_id"] == execution_id
+        assert submit_response.status_code == 200
+        submit_payload = submit_response.json()
+        submit_contract = PlannerProposalOperationResponse.model_validate(submit_payload)
+        execution_id = str(submit_contract.result_payload["execution_id"])
+        expected_endpoint = (
+            f"GET /api/planner/proposals/{expected_segment}/executions/{execution_id}"
+        )
+        assert submit_contract.status_endpoint == expected_endpoint
+        stored = store.lookup_submission(execution_id, proposal_id=proposal_id)
+        assert stored is not None
+        assert stored.request.proposal_id == proposal_id
 
-    evaluation_response = client.get(
-        f"/api/planner/executions/{execution_id}/evaluation-result",
-        headers=AUTH_HEADER,
-    )
-    assert evaluation_response.status_code == 200
-    evaluation_payload = evaluation_response.json()
-    assert evaluation_payload["execution_id"] == execution_id
-    assert evaluation_payload["status_endpoint"].endswith(
-        f"/proposal-123/executions/{execution_id}"
-    )
+        status_url = submit_contract.status_endpoint.removeprefix("GET ")
+        status_response = client.get(status_url, headers=AUTH_HEADER)
+        assert status_response.status_code == 200
+        status_payload = status_response.json()
+        assert status_payload["operation"] == "poll_execution_status"
+        assert status_payload["result_payload"]["proposal_id"] == proposal_id
+        assert status_payload["result_payload"]["execution_id"] == execution_id
+        assert status_payload["proposal_status"]["proposal_id"] == proposal_id
+        assert status_payload["proposal_status"]["execution_id"] == execution_id
+        assert status_payload["status_endpoint"] == expected_endpoint
+
+        requested_paths: list[str] = []
+        planner_client = _planner_client_for_asgi(client, requested_paths=requested_paths)
+        polled = planner_client.poll_status(proposal_id=proposal_id, execution_id=execution_id)
+        assert requested_paths == [expected_endpoint]
+        assert polled.operation == "poll_execution_status"
+        assert polled.result_payload == status_payload["result_payload"]
+        assert polled.result_payload["proposal_id"] == proposal_id
+        assert polled.result_payload["execution_id"] == execution_id
+        assert polled.proposal_status is not None
+        assert polled.proposal_status.model_dump(mode="json") == status_payload["proposal_status"]
+        assert polled.proposal_status.proposal_id == proposal_id
+        assert polled.proposal_status.execution_id == execution_id
+        assert polled.status_endpoint == expected_endpoint
+
+        evaluation_response = client.get(
+            f"/api/planner/executions/{execution_id}/evaluation-result",
+            headers=AUTH_HEADER,
+        )
+        assert evaluation_response.status_code == 200
+        evaluation_payload = evaluation_response.json()
+        assert evaluation_payload["proposal_id"] == proposal_id
+        assert evaluation_payload["execution_id"] == execution_id
+        assert evaluation_payload["status_endpoint"] == expected_endpoint
+
+
+@pytest.mark.parametrize(
+    "proposal_id",
+    [
+        "regional/123",
+        "regional\\123",
+        "",
+        "   ",
+        ".",
+        "..",
+        "proposal\n1",
+        "proposal\x001",
+    ],
+    ids=["slash", "backslash", "empty", "whitespace", "dot", "dotdot", "newline", "nul"],
+)
+def test_submission_rejects_unsupported_proposal_ids_before_persistence_or_audit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    proposal_id: str,
+) -> None:
+    _set_runtime_env(monkeypatch, provider="okta")
+    state_path = tmp_path / "rejected-state.sqlite3"
+    audit_path = tmp_path / "rejected-audit.sqlite3"
+    monkeypatch.setenv(audit.AUDIT_PATH_ENV_VAR, str(audit_path))
+
+    store = PlannerProposalStore(state_path=state_path)
+    trip_plan = _load_fixture("proposal_submission.json")
+    request_payload = {
+        "trip_id": trip_plan["trip_id"],
+        "proposal_id": proposal_id,
+        "proposal_version": "proposal-v1",
+    }
+
+    with TestClient(create_app(store)) as client:
+        for service_available in (True, False):
+            response = client.post(
+                "/api/planner/proposals",
+                headers=AUTH_HEADER,
+                json={
+                    "trip_plan": trip_plan,
+                    "request": request_payload | {"service_available": service_available},
+                },
+            )
+            assert response.status_code == 400
+            assert "proposal_id" in response.json()["detail"]
+
+    assert store.proposals_by_execution_id == {}
+    assert store.plans_by_trip_id == {}
+    assert store.pending_audit_events == []
+    assert store.store is not None
+    assert store.store.load_snapshot() is None
+    assert _proposal_audit_events(audit_path, proposal_id) == []
 
 
 @pytest.mark.parametrize("legacy_id", [False, True], ids=["canonical", "legacy"])

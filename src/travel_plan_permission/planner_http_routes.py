@@ -25,6 +25,7 @@ from .intake_requirements import (
     get_intake_requirement_catalog,
 )
 from .models import TripPlan
+from .planner_status import validate_proposal_id
 from .policy_api import (
     PlannerPolicySnapshot,
     PlannerPolicySnapshotRequest,
@@ -145,6 +146,7 @@ def register_planner_api_routes(
             route=_route_identifier(request),
         )
         try:
+            validate_proposal_id(payload.request.proposal_id)
             planner_response = submit_proposal(payload.trip_plan, payload.request)
         except ValueError as exc:
             raise HTTPException(
