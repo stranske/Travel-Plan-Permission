@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from travel_plan_permission.expense_linkage import resolve_expense_linkage, validate_expense_linkage
+from travel_plan_permission.http_contract_models import PortalDraftOwner
 from travel_plan_permission.http_service import (
     _PORTAL_MAX_DRAFTS,
     ExceptionRequest,
@@ -19,12 +20,14 @@ from travel_plan_permission.http_service import (
     ReviewStatus,
 )
 from travel_plan_permission.models import ExceptionStatus, TripPlan
+from travel_plan_permission.planner_auth import PlannerAuthContext, PlannerAuthMode
 from travel_plan_permission.policy_api import (
     PlannerCorrelationId,
     PlannerProposalOperationResponse,
     check_trip_plan,
     get_policy_snapshot,
 )
+from travel_plan_permission.security import Permission
 
 _FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "planner_integration"
 
@@ -734,3 +737,96 @@ def test_resolve_expense_linkage_tracks_post_eviction_manager_approval() -> None
     )
     assert validation.blocks_export is False
     assert validation.errors == ()
+
+
+def _bootstrap_auth_context(
+    subject: str,
+    *,
+    permissions: tuple[Permission, ...] = (Permission.VIEW, Permission.CREATE, Permission.EXPORT),
+) -> PlannerAuthContext:
+    return PlannerAuthContext(
+        subject=subject,
+        permissions=permissions,
+        provider="google",
+        expires_at=None,
+        auth_mode=PlannerAuthMode.BOOTSTRAP_TOKEN,
+    )
+
+
+def test_resolve_expense_linkage_hides_foreign_owned_review_from_peer_subject() -> None:
+    store = PlannerProposalStore()
+    portal_draft = store.save_portal_draft(
+        {"traveler_name": "Owned Traveler", "trip_id": "TRIP-OWNED"},
+        owner=PortalDraftOwner(
+            owner_mode="bootstrap-token",
+            owner_provider="google",
+            owner_subject="traveler-a",
+            owner_namespace="google",
+        ),
+    )
+    review_id = "REQ-OWNED-LINKAGE-GATE"
+    _seed_manager_review(
+        store,
+        review_id=review_id,
+        draft_id=portal_draft.draft_id,
+        traveler_name="Owned Traveler",
+        trip_id="TRIP-OWNED",
+    )
+
+    as_owner = resolve_expense_linkage(
+        store,
+        review_id,
+        auth_context=_bootstrap_auth_context("traveler-a"),
+    )
+    assert as_owner is not None
+    assert as_owner.traveler_name == "Owned Traveler"
+    assert as_owner.trip_id == "TRIP-OWNED"
+
+    assert (
+        resolve_expense_linkage(
+            store,
+            review_id,
+            auth_context=_bootstrap_auth_context("traveler-b"),
+        )
+        is None
+    )
+
+
+def test_validate_expense_linkage_masks_foreign_owned_linkage_without_disclosure() -> None:
+    store = PlannerProposalStore()
+    portal_draft = store.save_portal_draft(
+        {"traveler_name": "Owned Traveler", "trip_id": "TRIP-OWNED"},
+        owner=PortalDraftOwner(
+            owner_mode="bootstrap-token",
+            owner_provider="google",
+            owner_subject="traveler-a",
+            owner_namespace="google",
+        ),
+    )
+    review_id = "REQ-OWNED-VALIDATION-GATE"
+    _seed_manager_review(
+        store,
+        review_id=review_id,
+        draft_id=portal_draft.draft_id,
+        traveler_name="Owned Traveler",
+        trip_id="TRIP-OWNED",
+    )
+    answers = {
+        "approved_request_id": review_id,
+        "traveler_name": "Wrong traveler",
+        "trip_id": "TRIP-WRONG",
+    }
+
+    validation = validate_expense_linkage(
+        store,
+        answers,
+        auth_context=_bootstrap_auth_context("traveler-b"),
+    )
+    assert validation.blocks_export is True
+    assert len(validation.errors) == 1
+    assert (
+        validation.errors[0] == f"Approved request id '{review_id}' was not found in the "
+        "manager-review or exception-request stores."
+    )
+    assert "Owned Traveler" not in validation.errors[0]
+    assert "TRIP-OWNED" not in validation.errors[0]

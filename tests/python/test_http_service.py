@@ -5687,7 +5687,13 @@ def test_expense_review_state_survives_restart(expense_auth_header, tmp_path) ->
 def test_expense_drafts_round_trip_serialize_and_load(tmp_path) -> None:
     state_path = tmp_path / "portal-runtime-state.sqlite3"
     first_store = PlannerProposalStore(state_path=state_path)
-    draft = first_store.save_expense_draft(_expense_form_payload())
+    verified_owner = http_service.PortalDraftOwner(
+        owner_mode="bootstrap-token",
+        owner_provider="google",
+        owner_subject="traveler-a",
+        owner_namespace="google",
+    )
+    draft = first_store.save_expense_draft(_expense_form_payload(), owner=verified_owner)
     first_store.cache_expense_artifacts(
         draft.draft_id,
         {
@@ -5704,6 +5710,9 @@ def test_expense_drafts_round_trip_serialize_and_load(tmp_path) -> None:
         restored_store._serialize_state()["expense_drafts_by_id"]
         == first_store._serialize_state()["expense_drafts_by_id"]
     )
+    reloaded = restored_store.lookup_expense_draft(draft.draft_id)
+    assert reloaded is not None
+    assert reloaded.owner == verified_owner
 
 
 @pytest.fixture(
