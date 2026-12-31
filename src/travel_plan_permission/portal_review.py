@@ -48,7 +48,7 @@ def _is_provided_portal_fare(value: object) -> bool:
     return not (isinstance(value, str) and not value.strip())
 
 
-def _portal_decimal_answer(value: object) -> Decimal | None:
+def _portal_unquantized_decimal(value: object) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
@@ -63,8 +63,18 @@ def _portal_decimal_answer(value: object) -> Decimal | None:
         amount = raw if raw is not None else Decimal(str(value).strip())
         if not amount.is_finite():
             return None
-        return amount.quantize(Decimal("0.01"))
+        return amount
     except (InvalidOperation, ValueError):
+        return None
+
+
+def _portal_decimal_answer(value: object) -> Decimal | None:
+    amount = _portal_unquantized_decimal(value)
+    if amount is None:
+        return None
+    try:
+        return amount.quantize(Decimal("0.01"))
+    except InvalidOperation:
         return None
 
 
@@ -105,6 +115,19 @@ def _align_portal_fare_answers(answers: dict[str, object]) -> dict[str, object]:
         ):
             aligned[itinerary_field] = aligned[policy_field]
     return aligned
+
+
+def _normalize_portal_fare_answers(answers: dict[str, object]) -> dict[str, object]:
+    """Rewrite parsed portal fare fields to cent precision for downstream consumers."""
+
+    normalized = dict(answers)
+    for fare_field in (field for pair in _PORTAL_FARE_FIELD_PAIRS for field in pair):
+        fare_value = normalized.get(fare_field)
+        amount = _portal_decimal_answer(fare_value)
+        raw_amount = _portal_unquantized_decimal(fare_value)
+        if amount is not None and raw_amount is not None and raw_amount >= 0:
+            normalized[fare_field] = format(amount, "f")
+    return normalized
 
 
 def _portal_fare_field_conflicts(answers: dict[str, object]) -> list[str]:
@@ -272,7 +295,7 @@ def portal_validation_state(
     required_fields: tuple[str, ...],
     canonical_payload_builder: Callable[[dict[str, object]], dict[str, object]],
 ) -> PortalReviewState:
-    answers = _align_portal_fare_answers(answers)
+    answers = _normalize_portal_fare_answers(_align_portal_fare_answers(answers))
     missing_fields = required_field_gaps(answers, required_fields=required_fields)
     next_questions: list[dict[str, object]] = [
         {
