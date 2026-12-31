@@ -1569,9 +1569,8 @@ def test_snapshot_route_returns_bad_request_for_contract_mismatch(
     lookup_payload = lookup.json()
     assert lookup_payload["policy_status"] == baseline_payload["policy_status"]
     assert lookup_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
-    assert (
-        store.lookup_trip_plan(trip_id).model_dump(mode="json")
-        == baseline_plan.model_dump(mode="json")
+    assert store.lookup_trip_plan(trip_id).model_dump(mode="json") == baseline_plan.model_dump(
+        mode="json"
     )
 
     store.close()
@@ -1586,9 +1585,8 @@ def test_snapshot_route_returns_bad_request_for_contract_mismatch(
     reopened_payload = lookup_after_reopen.json()
     assert reopened_payload["policy_status"] == baseline_payload["policy_status"]
     assert reopened_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
-    assert (
-        reopened.lookup_trip_plan(trip_id).model_dump(mode="json")
-        == baseline_plan.model_dump(mode="json")
+    assert reopened.lookup_trip_plan(trip_id).model_dump(mode="json") == baseline_plan.model_dump(
+        mode="json"
     )
 
 
@@ -2826,7 +2824,9 @@ def test_expense_portal_cross_subject_blocks_foreign_owned_request_linkage(
         "traveler_name": "Owned Traveler",
         "trip_id": "TRIP-OWNED",
     }
-    owner_save = client_a.post("/portal/expenses/review", data=owner_payload, follow_redirects=False)
+    owner_save = client_a.post(
+        "/portal/expenses/review", data=owner_payload, follow_redirects=False
+    )
     assert owner_save.status_code == 303, owner_save.text
     expense_draft_id = owner_save.headers["location"].rstrip("/").split("/")[-1]
 
@@ -2883,7 +2883,9 @@ def test_expense_portal_finance_export_reads_foreign_owned_draft_without_create(
         "traveler_name": "Owned Traveler",
         "trip_id": "TRIP-OWNED",
     }
-    owner_save = client_a.post("/portal/expenses/review", data=owner_payload, follow_redirects=False)
+    owner_save = client_a.post(
+        "/portal/expenses/review", data=owner_payload, follow_redirects=False
+    )
     assert owner_save.status_code == 303, owner_save.text
     expense_draft_id = owner_save.headers["location"].rstrip("/").split("/")[-1]
 
@@ -6493,15 +6495,15 @@ def test_operator_docs_do_not_reference_legacy_portal_requests_paths() -> None:
         ("README.md", readme),
         ("docs/local-testing-plan.md", local_plan),
     ):
-        assert "/portal/requests" not in text, (
-            f"{label} still references removed /portal/requests paths"
-        )
-        assert "/portal/draft/new" in text, (
-            f"{label} must document /portal/draft/new for draft creation"
-        )
-        assert "/portal/review/{draft_id}" in text, (
-            f"{label} must document /portal/review/{{draft_id}} for review"
-        )
+        assert (
+            "/portal/requests" not in text
+        ), f"{label} still references removed /portal/requests paths"
+        assert (
+            "/portal/draft/new" in text
+        ), f"{label} must document /portal/draft/new for draft creation"
+        assert (
+            "/portal/review/{draft_id}" in text
+        ), f"{label} must document /portal/review/{{draft_id}} for review"
 
 
 def test_portal_artifacts_raise_runtime_error_without_bundle_mappings(
@@ -8451,9 +8453,7 @@ def test_manager_decision_http_process_restart(
         assert evaluation["outcome"] == (
             "exception_required"
             if with_exception
-            else "non_compliant"
-            if action == "reject"
-            else evaluation_before["outcome"]
+            else "non_compliant" if action == "reject" else evaluation_before["outcome"]
         )
         assert evaluation["exception_requirements"] == evaluation_before["exception_requirements"]
         assert evaluation["policy_result"] == evaluation_before["policy_result"]
@@ -8563,9 +8563,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
         and re.search(r"\.\[[^\]]*\borchestration\b[^\]]*\]", step["run"]) is not None
         for step in orchestration_steps
     )
-    assert installs_orchestration_extra, (
-        "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
-    )
+    assert (
+        installs_orchestration_extra
+    ), "Expected 'orchestration' job in .github/workflows/ci.yml to install .[orchestration]"
 
     lines = issues_txt_path.read_text(encoding="utf-8").splitlines()
     orchestration_task_window = "\n".join(lines[111:114])
@@ -8592,9 +8592,9 @@ def test_issues_txt_orchestration_ci_tasks_match_workflow() -> None:
     ]
     assert len(orchestration_checkbox_lines) >= 2
     for line in orchestration_checkbox_lines:
-        assert line.startswith("- [x] "), (
-            f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
-        )
+        assert line.startswith(
+            "- [x] "
+        ), f"Unchecked orchestration CI task in Issues.txt Issue 3: {line!r}"
         assert "(needs-human)" not in line
         assert ".github/workflows/ci.yml:62-88" in line
 
