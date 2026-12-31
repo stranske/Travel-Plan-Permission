@@ -8749,34 +8749,51 @@ def test_manager_decision_exception_history_fixture_verifiable_under_10kb_cap(
     assert snapshot_path.stat().st_size < 10_240
 
 
+@pytest.mark.parametrize(
+    ("action", "expected_status"),
+    [
+        (http_service.ReviewAction.APPROVE, http_service.ReviewStatus.APPROVED),
+        (http_service.ReviewAction.REJECT, http_service.ReviewStatus.REJECTED),
+        (
+            http_service.ReviewAction.REQUEST_CHANGES,
+            http_service.ReviewStatus.CHANGES_REQUESTED,
+        ),
+    ],
+)
 def test_manager_decision_skips_snapshot_files_when_snapshot_dir_unset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    action: http_service.ReviewAction,
+    expected_status: http_service.ReviewStatus,
 ) -> None:
     monkeypatch.delenv("SNAPSHOT_DIR", raising=False)
     state_path = tmp_path / "portal-state.sqlite3"
     store = PlannerProposalStore(state_path=state_path)
-    review = _seed_pending_manager_review_for_snapshots(store)
+    review = _seed_pending_manager_review_for_snapshots(
+        store,
+        review_id=f"snap-unset-{action.value}",
+        draft_id=f"snap-draft-unset-{action.value}",
+        trip_id=f"TRIP-SNAP-UNSET-{action.value.upper()}",
+    )
     store._persist_state()
 
     store.apply_manager_review_action(
         review.review_id,
-        action=http_service.ReviewAction.APPROVE,
+        action=action,
         actor_id="manager-17",
-        rationale="Approved without validation snapshot capture enabled.",
+        rationale="Manager decision without validation snapshot capture enabled.",
     )
 
     assert store.validation_snapshot_store is None
+    assert store.pending_validation_snapshots == []
     assert not any(tmp_path.rglob("*.json"))
-    assert (
-        store.lookup_manager_review(review.review_id).status == http_service.ReviewStatus.APPROVED
-    )
+    assert store.lookup_manager_review(review.review_id).status == expected_status
     decision_events = _manager_review_security_events(
         store.list_audit_events(),
         review_id=review.review_id,
     )
     assert len(decision_events) == 1
-    assert decision_events[0].outcome == http_service.ReviewAction.APPROVE.value
+    assert decision_events[0].outcome == action.value
 
 
 def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
