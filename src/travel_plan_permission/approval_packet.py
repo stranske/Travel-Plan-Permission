@@ -231,16 +231,23 @@ def build_approval_packet(
     costs = {
         str(getattr(category, "value", category)): amount for category, amount in raw_costs.items()
     }
-    if cost_breakdown is None and not costs and trip_plan.estimated_cost:
+    using_estimated_fallback = cost_breakdown is None and not costs and trip_plan.estimated_cost
+    if using_estimated_fallback:
         costs["estimated_total"] = trip_plan.estimated_cost
 
     history = tuple(approval_history or trip_plan.approval_history)
     total_cost = sum(costs.values(), Decimal("0"))
-    if cost_breakdown is not None and total_cost.quantize(
-        Decimal("0.01")
-    ) != trip_plan.estimated_cost.quantize(Decimal("0.01")):
+    if (
+        not using_estimated_fallback
+        and costs
+        and total_cost.quantize(Decimal("0.01"))
+        != trip_plan.estimated_cost.quantize(Decimal("0.01"))
+    ):
+        breakdown_source = (
+            "cost_breakdown override" if cost_breakdown is not None else "trip expense_breakdown"
+        )
         raise ValueError(
-            f"cost_breakdown total {total_cost} does not match "
+            f"{breakdown_source} total {total_cost} does not match "
             f"trip_plan.estimated_cost {trip_plan.estimated_cost} at currency precision"
         )
 

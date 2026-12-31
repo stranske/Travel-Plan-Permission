@@ -57,6 +57,7 @@ Approval packets package the trip summary, policy status, cost breakdown, and a 
 - Manager email template includes trip summary, total cost, compliance status, and approve/reject/override links.
 - Board email template mirrors the manager copy but highlights the audit-ready approval history.
 - The PDF generator creates a single-page packet for routine trips and introduces additional pages when cost or history entries exceed the configured threshold (default: 15 rows).
+- `build_approval_packet` reconciles any nonempty trip `expense_breakdown` or explicit `cost_breakdown` override against `trip_plan.estimated_cost` at cent precision (`Decimal("0.01")`) before rendering emails or the PDF. A mismatch raises `ValueError` and names whether the totals came from the trip breakdown or the override. When `expense_breakdown` is empty and no override is passed, the packet uses `estimated_cost` via an `estimated_total` line item.
 
 ### Data model
 

@@ -1,7 +1,9 @@
 """Tests for approval packet generation."""
 
+import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -15,9 +17,25 @@ from travel_plan_permission.approval_packet import (
 from travel_plan_permission.models import (
     ApprovalEvent,
     ApprovalOutcome,
+    ExpenseCategory,
     TripPlan,
     TripStatus,
 )
+
+_PLANNER_FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "planner_integration"
+
+
+def _load_planner_fixture(name: str) -> TripPlan:
+    payload = json.loads((_PLANNER_FIXTURE_ROOT / name).read_text(encoding="utf-8"))
+    return TripPlan.model_validate(payload)
+
+
+def _approval_links() -> ApprovalLinks:
+    return ApprovalLinks(
+        approve_url="https://example.com/approve",
+        reject_url="https://example.com/reject",
+        override_url="https://example.com/override",
+    )
 
 
 def _sample_trip_plan() -> TripPlan:
@@ -83,6 +101,53 @@ def test_build_packet_rejects_cost_breakdown_that_disagrees_with_trip_total() ->
             approval_links=links,
             cost_breakdown={"airfare": Decimal("1")},
         )
+
+
+def test_build_packet_rejects_partial_trip_expense_breakdown() -> None:
+    trip = _load_planner_fixture("proposal_submission.json")
+    partial_breakdown = {
+        category: amount
+        for category, amount in trip.expense_breakdown.items()
+        if category != ExpenseCategory.LODGING
+    }
+    trip = trip.model_copy(update={"expense_breakdown": partial_breakdown})
+
+    with pytest.raises(ValueError, match="trip expense_breakdown total.*does not match"):
+        build_approval_packet(
+            trip_plan=trip,
+            compliance_status="Compliant",
+            approval_links=_approval_links(),
+        )
+
+
+def test_build_packet_planner_fixture_shows_full_total_when_lodging_present() -> None:
+    trip = _load_planner_fixture("proposal_submission.json")
+
+    packet = build_approval_packet(
+        trip_plan=trip,
+        compliance_status="Compliant",
+        approval_links=_approval_links(),
+    )
+
+    assert packet.total_cost == Decimal("1190.50")
+    assert "Total cost: $1190.50" in packet.manager_email.body
+    assert "Total cost: $1190.50" in packet.board_email.body
+
+
+def test_build_packet_uses_estimated_cost_when_expense_breakdown_empty() -> None:
+    trip = _load_planner_fixture("proposal_submission.json").model_copy(
+        update={"expense_breakdown": {}}
+    )
+
+    packet = build_approval_packet(
+        trip_plan=trip,
+        compliance_status="Compliant",
+        approval_links=_approval_links(),
+    )
+
+    assert packet.total_cost == Decimal("1190.50")
+    assert "Total cost: $1190.50" in packet.manager_email.body
+    assert packet.cost_breakdown == {"estimated_total": Decimal("1190.50")}
 
 
 def test_build_packet_reconciles_override_at_currency_precision() -> None:
