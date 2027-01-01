@@ -8,7 +8,7 @@ from typing import Protocol
 from .http_contract_models import PortalDraft
 from .models import ExceptionRequest, ExceptionStatus
 from .planner_auth import PlannerAuthContext
-from .portal_receipts import portal_draft_visible, review_visible
+from .portal_receipts import expense_draft_visible, expense_review_visible
 from .review_workflow import ReviewRequest, ReviewStatus
 
 
@@ -58,27 +58,32 @@ def _expense_linkage_owner_gate(
 
     manager_review = proposal_store.lookup_manager_review(approved_request_id)
     if manager_review is not None:
-        return review_visible(proposal_store, manager_review, context)
+        return expense_review_visible(proposal_store, manager_review, context)
 
+    linked_draft_id, portal_draft = _lookup_linked_portal_draft(proposal_store, approved_request_id)
+    manager_review = proposal_store.lookup_manager_review_for_draft(linked_draft_id)
+    if manager_review is not None:
+        return expense_review_visible(proposal_store, manager_review, context)
+
+    if portal_draft is None and linked_draft_id != approved_request_id:
+        portal_draft = proposal_store.lookup_portal_draft(linked_draft_id)
+    return portal_draft is None or expense_draft_visible(portal_draft, context)
+
+
+def _lookup_linked_portal_draft(
+    proposal_store: ExpenseLinkageStore,
+    approved_request_id: str,
+) -> tuple[str, PortalDraft | None]:
     portal_draft = proposal_store.lookup_portal_draft(approved_request_id)
     if portal_draft is None:
         portal_draft = proposal_store.lookup_portal_draft_by_submission_request_id(
             approved_request_id
         )
     if portal_draft is not None:
-        return portal_draft_visible(portal_draft, context)
+        return portal_draft.draft_id, portal_draft
 
     evicted_draft_id = proposal_store.lookup_evicted_submission_draft_id(approved_request_id)
-    linked_draft_id = evicted_draft_id if evicted_draft_id is not None else approved_request_id
-    manager_review = proposal_store.lookup_manager_review_for_draft(linked_draft_id)
-    if manager_review is not None:
-        return review_visible(proposal_store, manager_review, context)
-
-    portal_draft = proposal_store.lookup_portal_draft(linked_draft_id)
-    if portal_draft is not None:
-        return portal_draft_visible(portal_draft, context)
-
-    return True
+    return evicted_draft_id if evicted_draft_id is not None else approved_request_id, None
 
 
 def _manager_review_linkage_resolution(
@@ -153,22 +158,7 @@ def resolve_expense_linkage(
     if manager_review is not None:
         return _manager_review_linkage_resolution(manager_review)
 
-    portal_draft = proposal_store.lookup_portal_draft(approved_request_id)
-    if portal_draft is None:
-        portal_draft = proposal_store.lookup_portal_draft_by_submission_request_id(
-            approved_request_id
-        )
-
-    evicted_draft_id = (
-        proposal_store.lookup_evicted_submission_draft_id(approved_request_id)
-        if portal_draft is None
-        else None
-    )
-    linked_draft_id = (
-        portal_draft.draft_id
-        if portal_draft is not None
-        else (evicted_draft_id if evicted_draft_id is not None else approved_request_id)
-    )
+    linked_draft_id, portal_draft = _lookup_linked_portal_draft(proposal_store, approved_request_id)
 
     exception_resolution = _exception_linkage_resolution(
         proposal_store, linked_draft_id, portal_draft

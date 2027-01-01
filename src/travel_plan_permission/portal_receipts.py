@@ -12,7 +12,12 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, st
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .http_contract_models import PortalDraft, PortalDraftOwner, PortalReceiptBinding
+from .http_contract_models import (
+    PortalDraft,
+    PortalDraftOwner,
+    PortalExecutionBinding,
+    PortalReceiptBinding,
+)
 from .planner_auth import (
     PlannerAuthConfig,
     PlannerAuthContext,
@@ -112,7 +117,7 @@ def _namespace_finance_export_visible(
     owner: PortalReceiptBinding | PortalDraftOwner | None,
     context: PlannerAuthContext,
 ) -> bool:
-    """Finance export retains cross-traveler reads; traveler CREATE does not."""
+    """Allow cross-traveler expense access for same-namespace finance exporters."""
 
     return (
         owner is not None
@@ -163,23 +168,44 @@ def authorize_draft_owner(draft: PortalDraft, context: PlannerAuthContext) -> No
         raise HTTPException(status_code=404, detail="Portal draft not found.")
 
 
-def review_visible(store: Any, review: ReviewRequest, context: PlannerAuthContext) -> bool:
-    """Bound and owned review pages must not become an alternate cross-owner read path."""
-
-    draft = store.lookup_portal_draft(review.draft_id)
-    owner_record: PortalReceiptBinding | PortalDraftOwner | None = None
+def _review_owner(
+    store: Any, review: ReviewRequest
+) -> PortalReceiptBinding | PortalDraftOwner | None:
+    draft: PortalDraft | None = store.lookup_portal_draft(review.draft_id)
     if draft is not None:
-        owner_record = draft.receipt_binding or draft.owner
-    elif hasattr(store, "lookup_portal_binding_for_draft"):
-        binding = store.lookup_portal_binding_for_draft(review.draft_id)
+        return draft.receipt_binding or draft.owner
+    if hasattr(store, "lookup_portal_binding_for_draft"):
+        binding: PortalExecutionBinding | None = store.lookup_portal_binding_for_draft(
+            review.draft_id
+        )
         if binding is not None:
-            owner_record = binding.owner
-    if owner_record is None:
-        return True  # Legacy, unbound/unowned review behavior is unchanged.
+            return binding.owner
+    return None
+
+
+def _owner_or_approver_visible(
+    owner: PortalReceiptBinding | PortalDraftOwner | None,
+    context: PlannerAuthContext,
+) -> bool:
     return (
-        owner_matches(owner_record, context)
-        or (_same_owner_namespace(owner_record, context) and context.can(Permission.APPROVE))
-        or _namespace_finance_export_visible(owner_record, context)
+        owner is None
+        or owner_matches(owner, context)
+        or (_same_owner_namespace(owner, context) and context.can(Permission.APPROVE))
+    )
+
+
+def review_visible(store: Any, review: ReviewRequest, context: PlannerAuthContext) -> bool:
+    """Apply the owner and approver rules to manager review pages."""
+
+    return _owner_or_approver_visible(_review_owner(store, review), context)
+
+
+def expense_review_visible(store: Any, review: ReviewRequest, context: PlannerAuthContext) -> bool:
+    """Apply expense visibility to the approval linked to an expense."""
+
+    owner = _review_owner(store, review)
+    return _owner_or_approver_visible(owner, context) or _namespace_finance_export_visible(
+        owner, context
     )
 
 
@@ -462,9 +488,12 @@ def portal_draft_visible(draft: PortalDraft, context: PlannerAuthContext) -> boo
         return owner_matches(draft.receipt_binding, context) and (
             draft.owner is None or owner_matches(draft.owner, context)
         )
-    return (
-        draft.owner is None
-        or owner_matches(draft.owner, context)
-        or (_same_owner_namespace(draft.owner, context) and context.can(Permission.APPROVE))
-        or _namespace_finance_export_visible(draft.owner, context)
+    return _owner_or_approver_visible(draft.owner, context)
+
+
+def expense_draft_visible(draft: PortalDraft, context: PlannerAuthContext) -> bool:
+    """Apply expense visibility to a saved draft."""
+
+    return portal_draft_visible(draft, context) or (
+        draft.receipt_binding is None and _namespace_finance_export_visible(draft.owner, context)
     )

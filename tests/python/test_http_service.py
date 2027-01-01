@@ -1569,8 +1569,9 @@ def test_snapshot_route_returns_bad_request_for_contract_mismatch(
     lookup_payload = lookup.json()
     assert lookup_payload["policy_status"] == baseline_payload["policy_status"]
     assert lookup_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
-    assert store.lookup_trip_plan(trip_id).model_dump(mode="json") == baseline_plan.model_dump(
-        mode="json"
+    assert (
+        store.lookup_trip_plan(trip_id).model_dump(mode="json")
+        == baseline_plan.model_dump(mode="json")
     )
 
     store.close()
@@ -1585,8 +1586,9 @@ def test_snapshot_route_returns_bad_request_for_contract_mismatch(
     reopened_payload = lookup_after_reopen.json()
     assert reopened_payload["policy_status"] == baseline_payload["policy_status"]
     assert reopened_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
-    assert reopened.lookup_trip_plan(trip_id).model_dump(mode="json") == baseline_plan.model_dump(
-        mode="json"
+    assert (
+        reopened.lookup_trip_plan(trip_id).model_dump(mode="json")
+        == baseline_plan.model_dump(mode="json")
     )
 
 
@@ -2841,7 +2843,7 @@ def test_expense_portal_cross_subject_blocks_foreign_owned_request_linkage(
     )
 
 
-def test_expense_portal_finance_export_reads_foreign_owned_draft_without_create(
+def test_finance_export_visibility_is_limited_to_expenses(
     monkeypatch,
     tmp_path,
 ) -> None:
@@ -2861,24 +2863,19 @@ def test_expense_portal_finance_export_reads_foreign_owned_draft_without_create(
         subject="finance-export",
         permissions=(Permission.VIEW, Permission.EXPORT),
     )
-    portal_draft = store.save_portal_draft(
-        {"traveler_name": "Owned Traveler", "trip_id": "TRIP-OWNED"},
-        owner=http_service.PortalDraftOwner(
-            owner_mode="bootstrap-token",
-            owner_provider="google",
-            owner_subject="traveler-a",
-            owner_namespace="google",
-        ),
+    client_a = TestClient(create_app(store), headers=owner_a)
+    portal_draft_id, _ = _create_portal_draft(
+        client_a,
+        payload={**_portal_form_payload(), "traveler_name": "Owned Traveler"},
     )
     review_id = "REQ-FINANCE-EXPORT"
     _seed_manager_review(
         store,
         review_id=review_id,
-        draft_id=portal_draft.draft_id,
+        draft_id=portal_draft_id,
         traveler_name="Owned Traveler",
         trip_id="TRIP-OWNED",
     )
-    client_a = TestClient(create_app(store), headers=owner_a)
     finance_client = TestClient(create_app(store), headers=finance_export)
 
     owner_payload = {
@@ -2899,6 +2896,21 @@ def test_expense_portal_finance_export_reads_foreign_owned_draft_without_create(
     )
     assert csv_export.status_code == 200
     assert csv_export.headers["content-type"].startswith("text/csv")
+
+    queue_url = "/portal/manager/reviews"
+    assert review_id in client_a.get(queue_url).text
+    queue = finance_client.get(queue_url)
+    assert queue.status_code == 200
+    assert review_id not in queue.text
+    assert "Owned Traveler" not in queue.text
+
+    for url in (
+        f"{queue_url}/{review_id}",
+        f"/portal/review/{portal_draft_id}",
+        f"/portal/review/{portal_draft_id}/artifacts/itinerary",
+    ):
+        assert client_a.get(url).status_code == 200, url
+        assert finance_client.get(url).status_code == 404, url
 
 
 def test_expense_portal_same_namespace_approver_reads_foreign_owned_draft(

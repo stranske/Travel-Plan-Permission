@@ -354,7 +354,19 @@ def test_decision_is_not_reset_by_submission_retry(app_client, decision):
     assert len(store.list_manager_reviews()) == 1
 
 
-def test_expense_portal_hides_receipt_bound_request_from_foreign_subject_after_reopen(
+@pytest.mark.parametrize(
+    ("linkage_key", "evict_before_reopen"),
+    [
+        ("review_id", False),
+        ("request_id", False),
+        ("draft_id", False),
+        ("request_id", True),
+    ],
+    ids=["manager-review", "submission-request", "portal-draft", "evicted-submission"],
+)
+def test_expense_portal_approval_access_survives_reopen(
+    linkage_key,
+    evict_before_reopen,
     tmp_path,
     monkeypatch,
 ) -> None:
@@ -368,11 +380,22 @@ def test_expense_portal_hides_receipt_bound_request_from_foreign_subject_after_r
 
     store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
     client = _receipt_client(store)
-    prepared = prepare(client)
-    draft_id = prepared["draft_id"]
+    if evict_before_reopen:
+        draft_id = _create_ordinary_draft(client)
+    else:
+        draft_id = prepare(client)["draft_id"]
     assert client.post(f"/portal/review/{draft_id}/submit", headers=auth()).status_code == 200
-    pending = lookup(client).json()
-    review_id = pending["review_id"]
+    manager_review = store.lookup_manager_review_for_draft(draft_id)
+    assert manager_review is not None
+    review_id = manager_review.review_id
+    submitted_draft = store.lookup_portal_draft(draft_id)
+    assert submitted_draft is not None and submitted_draft.submission_response is not None
+    linkage_id = {
+        "review_id": review_id,
+        "request_id": submitted_draft.submission_response.request_id,
+        "draft_id": draft_id,
+    }[linkage_key]
+    assert linkage_id
     assert (
         client.post(
             f"/portal/manager/reviews/{review_id}/decision",
@@ -386,7 +409,7 @@ def test_expense_portal_hides_receipt_bound_request_from_foreign_subject_after_r
     approved_review = store.manager_reviews.reviews_by_id[review_id]
     owner_payload = {
         **_expense_form_payload(),
-        "approved_request_id": review_id,
+        "approved_request_id": linkage_id,
         "traveler_name": approved_review.trip_plan.traveler_name,
         "trip_id": approved_review.trip_plan.trip_id,
     }
@@ -399,6 +422,12 @@ def test_expense_portal_hides_receipt_bound_request_from_foreign_subject_after_r
     assert owner_save.status_code == 303, html.unescape(owner_save.text)
     expense_draft_id = owner_save.headers["location"].rstrip("/").split("/")[-1]
 
+    if evict_before_reopen:
+        monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
+        store.save_portal_draft({"traveler_name": "Replacement traveler"})
+        assert store.lookup_portal_draft(draft_id) is None
+        assert store.lookup_evicted_submission_draft_id(linkage_id) == draft_id
+
     foreign = auth("traveler-b", (Permission.VIEW, Permission.CREATE, Permission.EXPORT))
     blocked = client.post(
         "/portal/expenses/review",
@@ -408,7 +437,7 @@ def test_expense_portal_hides_receipt_bound_request_from_foreign_subject_after_r
     assert blocked.status_code == 400
     blocked_body = html.unescape(blocked.text)
     assert (
-        f"Approved request id '{review_id}' was not found in the manager-review or "
+        f"Approved request id '{linkage_id}' was not found in the manager-review or "
         "exception-request stores." in blocked_body
     )
     assert client.get(f"/portal/expenses/{expense_draft_id}", headers=foreign).status_code == 404
@@ -430,6 +459,21 @@ def test_expense_portal_hides_receipt_bound_request_from_foreign_subject_after_r
     store.close()
     reloaded = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
     reloaded_client = _receipt_client(reloaded)
+    expense_url = f"/portal/expenses/{expense_draft_id}"
+    csv_url = f"{expense_url}/artifacts/expense-csv"
+    approver = auth("manager", (Permission.VIEW, Permission.APPROVE))
+    detail = reloaded_client.get(expense_url, headers=approver)
+    assert detail.status_code == 200
+    assert csv_url in detail.text
+
+    finance = auth("finance", (Permission.VIEW, Permission.EXPORT))
+    finance_detail = reloaded_client.get(expense_url, headers=finance)
+    assert finance_detail.status_code == 200
+    assert csv_url in finance_detail.text
+    csv_export = reloaded_client.get(csv_url, headers=finance)
+    assert csv_export.status_code == 200
+    assert csv_export.headers["content-type"].startswith("text/csv")
+
     assert (
         reloaded_client.get(f"/portal/expenses/{expense_draft_id}", headers=foreign).status_code
         == 404

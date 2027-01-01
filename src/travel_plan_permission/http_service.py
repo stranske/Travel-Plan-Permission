@@ -121,7 +121,7 @@ from .portal_receipts import (
     authorize_draft_owner,
     can_edit_portal_draft,
     draft_owner_for,
-    portal_draft_visible,
+    expense_draft_visible,
     register_portal_receipt_routes,
     register_portal_submission_route,
     review_visible,
@@ -1963,7 +1963,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"No expense portal draft found for '{draft_id}'.",
             )
-        if not portal_draft_visible(draft, auth_context):
+        if not expense_draft_visible(draft, auth_context):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"No expense portal draft found for '{draft_id}'.",
@@ -2338,7 +2338,7 @@ def register_artifact_routes(app: FastAPI, proposal_store: PlannerProposalStore)
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"No expense portal draft found for '{draft_id}'.",
             )
-        if not portal_draft_visible(draft, auth_context):
+        if not expense_draft_visible(draft, auth_context):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"No expense portal draft found for '{draft_id}'.",
