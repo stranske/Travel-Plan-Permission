@@ -441,13 +441,11 @@ def test_short_notice_unapproved_exception_matches_planner_and_snapshot(
 
 
 def test_short_notice_approved_advance_booking_exception_report_compliant(
-    renderer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+    renderer, tmp_path: Path
 ) -> None:
     """Regression: sole blocking ADV-001 waived offline shows COMPLIANT with waiver text."""
 
-    evaluation_date = date(2026, 1, 15)
-    _fixed_evaluation_date(monkeypatch, evaluation_date)
-    payload = _short_notice_proposal_payload(evaluation_date, ExceptionStatus.APPROVED)
+    payload = _short_notice_proposal_payload(date.today(), ExceptionStatus.APPROVED)
 
     plan = load_trip_plan_input(payload).plan
     validator = PolicyValidator.from_runtime_config()
@@ -466,11 +464,19 @@ def test_short_notice_approved_advance_booking_exception_report_compliant(
         for trigger in snapshot.approval_triggers
     )
 
-    markup, cli_line = _run_local_report(
-        renderer, payload, tmp_path, "short-notice-approved", capsys
+    source = tmp_path / "short-notice-approved.json"
+    output = tmp_path / "short-notice-approved.html"
+    source.write_text(json.dumps(payload), encoding="utf-8")
+    completed = subprocess.run(
+        [sys.executable, str(SCRIPT), str(source), str(output)],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
     )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.startswith("COMPLIANT — wrote"), completed.stdout
+    markup = output.read_text(encoding="utf-8")
     assert '<span class="verdict verdict-COMPLIANT">COMPLIANT</span>' in markup
-    assert cli_line.startswith("COMPLIANT — wrote")
 
     _, _, validation_results = renderer.evaluate_plan(payload)
     adv_results = [result for result in validation_results if result.code == "ADV-001"]
