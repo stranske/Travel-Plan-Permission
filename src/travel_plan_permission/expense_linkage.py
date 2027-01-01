@@ -5,10 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from .http_contract_models import PortalDraft
+from .http_contract_models import PortalDraft, PortalExecutionBinding
 from .models import ExceptionRequest, ExceptionStatus
 from .planner_auth import PlannerAuthContext
-from .portal_receipts import expense_draft_visible, expense_review_visible
+from .portal_receipts import (
+    expense_binding_visible,
+    expense_draft_visible,
+    expense_review_visible,
+)
 from .review_workflow import ReviewRequest, ReviewStatus
 
 
@@ -48,6 +52,8 @@ class ExpenseLinkageStore(Protocol):
 
     def lookup_expense_draft(self, draft_id: str) -> PortalDraft | None: ...
 
+    def lookup_portal_binding_for_draft(self, draft_id: str) -> PortalExecutionBinding | None: ...
+
 
 def _expense_linkage_owner_gate(
     proposal_store: ExpenseLinkageStore,
@@ -65,9 +71,18 @@ def _expense_linkage_owner_gate(
     if manager_review is not None:
         return expense_review_visible(proposal_store, manager_review, context)
 
-    if portal_draft is None and linked_draft_id != approved_request_id:
+    # Check the same draft records that exception linkage reads identity from.
+    if portal_draft is None:
         portal_draft = proposal_store.lookup_portal_draft(linked_draft_id)
-    return portal_draft is None or expense_draft_visible(portal_draft, context)
+    if portal_draft is None:
+        portal_draft = proposal_store.lookup_expense_draft(linked_draft_id)
+    if portal_draft is not None:
+        return expense_draft_visible(portal_draft, context)
+
+    # An evicted draft keeps its owner only in the execution binding. Records without
+    # a retained owner are legacy and stay shared.
+    binding = proposal_store.lookup_portal_binding_for_draft(linked_draft_id)
+    return binding is None or expense_binding_visible(binding, context)
 
 
 def _lookup_linked_portal_draft(

@@ -209,6 +209,14 @@ def expense_review_visible(store: Any, review: ReviewRequest, context: PlannerAu
     )
 
 
+def expense_binding_visible(binding: PortalExecutionBinding, context: PlannerAuthContext) -> bool:
+    """Apply expense visibility to the persisted owner of an evicted draft."""
+
+    return _owner_or_approver_visible(binding.owner, context) or _namespace_finance_export_visible(
+        binding.owner, context
+    )
+
+
 def receipt_for(draft: PortalDraft, review: ReviewRequest | None) -> PortalReceipt:
     """Read only actual persisted submission/review state; preparation is not sent."""
 

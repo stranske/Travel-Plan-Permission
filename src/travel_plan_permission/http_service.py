@@ -1506,6 +1506,14 @@ def _expense_export_artifacts(
     }
 
 
+def _expense_linkage_context(
+    draft: PortalDraft, auth_context: PlannerAuthContext
+) -> PlannerAuthContext | None:
+    """Keep the shared linkage lookup of saved expense drafts that have no owner."""
+
+    return auth_context if draft.owner is not None else None
+
+
 def _expense_review_state(
     draft_id: str,
     answers: dict[str, object],
@@ -1881,7 +1889,12 @@ def register_portal_routes(
             )
         draft = proposal_store.save_expense_draft(
             answers,
-            owner=draft_owner_for(auth_context),
+            # The shared service token has no individual identity to record as owner.
+            owner=(
+                draft_owner_for(auth_context)
+                if auth_context.auth_mode != PlannerAuthMode.STATIC_TOKEN
+                else None
+            ),
         )
         persisted_review = _expense_review_state(
             draft.draft_id,
@@ -1973,7 +1986,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
             draft.answers,
             proposal_store=proposal_store,
             export_service=request.app.state.expense_export_service,
-            auth_context=auth_context,
+            auth_context=_expense_linkage_context(draft, auth_context),
         )
         if review.artifacts and not draft.cached_artifacts:
             proposal_store.cache_expense_artifacts(draft.draft_id, review.artifacts)
@@ -2346,7 +2359,7 @@ def register_artifact_routes(app: FastAPI, proposal_store: PlannerProposalStore)
         linkage_validation = _validate_expense_linkage(
             proposal_store,
             draft.answers,
-            auth_context=auth_context,
+            auth_context=_expense_linkage_context(draft, auth_context),
         )
         if linkage_validation.blocks_export:
             raise HTTPException(
@@ -2358,7 +2371,7 @@ def register_artifact_routes(app: FastAPI, proposal_store: PlannerProposalStore)
             draft.answers,
             proposal_store=proposal_store,
             export_service=request.app.state.expense_export_service,
-            auth_context=auth_context,
+            auth_context=_expense_linkage_context(draft, auth_context),
         )
         if review.validation_errors:
             raise HTTPException(status_code=400, detail="; ".join(review.validation_errors))

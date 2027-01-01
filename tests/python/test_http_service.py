@@ -2993,6 +2993,65 @@ def test_expense_portal_legacy_unowned_draft_keeps_shared_lookup_and_export(
     assert csv_export.headers["content-type"].startswith("text/csv")
 
 
+def test_expense_portal_legacy_unowned_draft_linked_to_owned_review_keeps_export(
+    expense_auth_header,
+) -> None:
+    """Drafts saved before owner scoping can link to a review that already had an owner."""
+    store = PlannerProposalStore()
+    portal_draft = store.save_portal_draft(
+        {"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"},
+        owner=http_service.PortalDraftOwner(
+            owner_mode="bootstrap-token",
+            owner_provider="google",
+            owner_subject="traveler-a",
+            owner_namespace="google",
+        ),
+    )
+    _seed_manager_review(store, draft_id=portal_draft.draft_id)
+    legacy_draft = store.save_expense_draft(_expense_form_payload())
+    peer_client = TestClient(create_app(store), headers=expense_auth_header)
+    detail_url = f"/portal/expenses/{legacy_draft.draft_id}"
+    csv_url = f"{detail_url}/artifacts/expense-csv"
+
+    detail = peer_client.get(detail_url)
+    assert detail.status_code == 200
+    assert csv_url in detail.text
+    csv_export = peer_client.get(csv_url)
+    assert csv_export.status_code == 200, csv_export.text
+    assert csv_export.headers["content-type"].startswith("text/csv")
+
+    # The legacy read path does not let the same peer link a new expense to that review.
+    resubmitted = peer_client.post("/portal/expenses/review", data=_expense_form_payload())
+    assert resubmitted.status_code == 400
+    assert "was not found in the manager-review" in html.unescape(resubmitted.text)
+    assert list(store.expense_drafts_by_id) == [legacy_draft.draft_id]
+
+
+def test_expense_portal_static_token_submission_is_saved_without_an_owner(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """The shared service token has no individual identity to record, but may still submit."""
+    receipt = tmp_path / "receipts" / "hotel-folio.pdf"
+    receipt.parent.mkdir()
+    receipt.write_bytes(b"fixture receipt")
+    monkeypatch.setenv("TPP_RECEIPT_MODE", "local-reference")
+    monkeypatch.setenv("TPP_RECEIPT_ROOT", str(tmp_path))
+    _set_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=AUTH_HEADER)
+
+    saved = client.post(
+        "/portal/expenses/review", data=_expense_form_payload(), follow_redirects=False
+    )
+
+    assert saved.status_code == 303, saved.text
+    (draft,) = store.expense_drafts_by_id.values()
+    assert draft.owner is None
+    assert client.get(saved.headers["location"]).status_code == 200
+
+
 def test_expense_portal_blocks_export_when_traveler_name_mismatch(
     expense_auth_header,
 ) -> None:
