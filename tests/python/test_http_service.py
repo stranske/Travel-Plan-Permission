@@ -9192,3 +9192,68 @@ def test_pending_validation_snapshot_publishes_once_after_partial_write_and_reop
             again.close()
     finally:
         reloaded.close()
+
+
+def test_manager_snapshots_wait_for_earlier_pending_decision_for_same_trip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+    original_link = Path.hardlink_to
+    first_target: Path | None = None
+
+    def fail_first_publication(path: Path, target: Path) -> None:
+        nonlocal first_target
+        if first_target is None:
+            first_target = path
+        if path == first_target:
+            raise OSError("first snapshot cannot be published yet")
+        original_link(path, target)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(Path, "hardlink_to", fail_first_publication)
+        try:
+            for action in (
+                http_service.ReviewAction.REQUEST_CHANGES,
+                http_service.ReviewAction.APPROVE,
+            ):
+                store.apply_manager_review_action(
+                    review.review_id,
+                    action=action,
+                    actor_id="manager-17",
+                    rationale="Record a manager decision while the snapshot is pending.",
+                )
+            assert (
+                ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(review.trip_plan.trip_id)
+                == []
+            )
+            assert len(store.pending_validation_snapshots) == 2
+        finally:
+            store.close()
+
+    reopened = PlannerProposalStore(state_path=state_path)
+    try:
+        entries = ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(
+            review.trip_plan.trip_id
+        )
+        assert [
+            TripPlan.model_validate(entry.input_data).approval_history[-1].outcome
+            for entry in entries
+        ] == [
+            ApprovalOutcome.FLAGGED,
+            ApprovalOutcome.APPROVED,
+        ]
+        assert reopened.pending_validation_snapshots == []
+        events = _manager_review_security_events(
+            reopened.list_audit_events(), review_id=review.review_id
+        )
+        assert sorted(event.outcome for event in events) == ["approve", "request_changes"]
+    finally:
+        reopened.close()

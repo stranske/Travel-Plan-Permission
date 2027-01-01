@@ -1001,7 +1001,9 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             )
 
             decision_snapshot = (
-                validation_snapshot_for_manager_review(updated, self.validation_snapshot_store)
+                validation_snapshot_for_manager_review(
+                    updated, self.validation_snapshot_store, self.pending_validation_snapshots
+                )
                 if self.validation_snapshot_store is not None
                 else None
             )

@@ -342,6 +342,7 @@ def pending_snapshot_to_state(snapshot: ValidationSnapshot) -> dict[str, object]
 def validation_snapshot_for_manager_review(
     review: object,
     snapshot_store: ValidationSnapshotStore,
+    pending_snapshots: Sequence[ValidationSnapshot] = (),
 ) -> ValidationSnapshot:
     """Build the validation snapshot payload for a persisted manager review decision."""
 
@@ -359,11 +360,19 @@ def validation_snapshot_for_manager_review(
         validator.validate_plan(plan),
     )
     plan.validation_results = results
+    previous_pending = next(
+        (snapshot for snapshot in reversed(pending_snapshots) if snapshot.trip_id == plan.trip_id),
+        None,
+    )
     return snapshot_from_plan(
         plan,
         results=results,
         policy_version=policy_version_hash(validator),
-        previous_hash=snapshot_store.last_chain_hash(plan.trip_id),
+        previous_hash=(
+            previous_pending.chain_hash
+            if previous_pending is not None
+            else snapshot_store.last_chain_hash(plan.trip_id)
+        ),
         timestamp=review.updated_at,
     )
 
@@ -378,11 +387,15 @@ def flush_pending_validation_snapshots(
     if snapshot_store is None or not pending:
         return
     remaining: list[ValidationSnapshot] = []
+    blocked_trips: set[str] = set()
     for snapshot in pending:
-        try:
-            snapshot_store.append_idempotent(snapshot)
-        except Exception:
-            remaining.append(snapshot)
+        if snapshot.trip_id not in blocked_trips:
+            try:
+                snapshot_store.append_idempotent(snapshot)
+                continue
+            except Exception:
+                blocked_trips.add(snapshot.trip_id)
+        remaining.append(snapshot)
     if len(remaining) == len(pending):
         return
     pending[:] = remaining
