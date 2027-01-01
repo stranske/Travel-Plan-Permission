@@ -70,16 +70,16 @@ class PortalReceiptStoreMixin:
 
         Receipt-bound drafts always use ``portal-v1:{draft_id}``. New ordinary
         drafts use ``portal-draft-v1:{draft_id}`` so same-trip drafts keep
-        distinct execution identities. A pre-upgrade ordinary draft whose sole
-        existing submission used bare ``portal-v1`` for the same trip/proposal
-        keeps ``portal-v1`` on resubmission so its execution ID stays stable
-        and can backfill ``portal_binding``.
+        distinct execution identities. A pre-upgrade ordinary draft keeps its
+        bare ``portal-v1`` identity on resubmission only when the stored request
+        belongs to that draft and no other live draft shares the execution.
         """
 
         store = cast("PlannerProposalStore", self)
+        draft_version = f"portal-draft-v1:{draft_id}"
         draft = store.portal_drafts_by_id.get(draft_id)
         if draft is None:
-            return f"portal-draft-v1:{draft_id}"
+            return draft_version
         if draft.receipt_binding is not None:
             return f"portal-v1:{draft_id}"
         prior_execution_id = (
@@ -97,13 +97,21 @@ class PortalReceiptStoreMixin:
             ):
                 # A retry after a lost draft response must replay the execution
                 # already committed for this draft, not fall back to portal-v1.
-                draft_version = f"portal-draft-v1:{draft_id}"
                 if any(
                     stored.portal_binding is not None
                     and stored.portal_binding.draft_id == draft_id
                     and stored.request.proposal_version == draft_version
                     for stored in store.proposals_by_execution_id.values()
                 ):
+                    return draft_version
+                # The old portal wrote draft_id into the request. A cached
+                # response may outlive the sibling that actually submitted it.
+                prior_draft_id = (
+                    prior.portal_binding.draft_id
+                    if prior.portal_binding is not None
+                    else prior.request.payload.get("draft_id")
+                )
+                if prior_draft_id != draft_id:
                     return draft_version
                 shared_with_other_draft = any(
                     other.draft_id != draft_id
@@ -114,11 +122,11 @@ class PortalReceiptStoreMixin:
                 )
                 if not shared_with_other_draft:
                     return "portal-v1"
-        return f"portal-draft-v1:{draft_id}"
+        return draft_version
 
     @_serialized_store_operation
     def lookup_portal_binding_for_draft(self, draft_id: str) -> PortalExecutionBinding | None:
-        """Return the server-written owner binding for an ordinary draft after eviction."""
+        """Return the server-written execution binding for an ordinary draft after eviction."""
 
         store = cast("PlannerProposalStore", self)
         for stored in store.proposals_by_execution_id.values():
@@ -132,7 +140,7 @@ class PortalReceiptStoreMixin:
         trip_plan: TripPlan,
         request: PlannerProposalSubmissionRequest,
         *,
-        portal_resubmission: bool = False,
+        portal_binding: PortalExecutionBinding | None = None,
         auth_context: PlannerAuthContext | None = None,
     ) -> bool:
         """Keep bound snapshots immutable inside record_submission's lock."""
@@ -151,8 +159,12 @@ class PortalReceiptStoreMixin:
                         ),
                     )
                 authorize_draft_owner(draft, auth_context)
-            if portal_resubmission and draft.receipt_binding is None:
-                return False  # Only the legacy/ordinary portal can resubmit its mutable drafts.
+            if (
+                portal_binding is not None
+                and portal_binding.draft_id == draft.draft_id
+                and draft.receipt_binding is None
+            ):
+                return False
             prior = store.lookup_submission(execution_id)
             if (
                 prior is None
@@ -163,8 +175,15 @@ class PortalReceiptStoreMixin:
             return True
         prior = store.lookup_submission(execution_id)
         if prior is not None and prior.portal_binding is not None:
-            if auth_context is None or not owner_matches(prior.portal_binding.owner, auth_context):
+            binding = prior.portal_binding
+            if binding.owner is not None and (
+                auth_context is None or not owner_matches(binding.owner, auth_context)
+            ):
                 raise HTTPException(status_code=404, detail="Portal draft not found.")
+            # The portal loads and authorizes the live draft before supplying
+            # this binding, even if its latest response failed to persist.
+            if portal_binding == binding:
+                return False
             if prior.trip_plan != trip_plan or not planner_submission_content_matches(
                 prior.request, request
             ):
@@ -301,15 +320,15 @@ class PortalReceiptStoreMixin:
         """Read the manager outcome from durable review state once the draft cache is gone.
 
         Projection needs the server-written binding stored with the submission
-        (draft id and owner scope). Records without one, including every record
-        written before bindings existed, are returned unprojected. A bound record
-        is readable only by its owner, as on the live-draft path.
+        (draft id and optional owner scope). Records without a binding are
+        returned unprojected. A binding with an owner keeps the same owner
+        restriction as the live draft.
         """
 
         binding = stored.portal_binding
         if binding is None:
             return stored
-        if not owner_matches(binding.owner, auth_context):
+        if binding.owner is not None and not owner_matches(binding.owner, auth_context):
             raise HTTPException(status_code=404, detail="Portal draft not found.")
         projected = stored.trip_plan.model_copy(deep=True)
         self._apply_review_decision(stored, projected, binding.draft_id)
@@ -462,10 +481,9 @@ class PortalReceiptStoreMixin:
             response,
             portal_resubmission=True,
             auth_context=auth_context,
-            # Only a verified individual owner on an ordinary draft yields a binding.
             portal_binding=(
                 PortalExecutionBinding(draft_id=draft.draft_id, owner=draft.owner)
-                if draft.owner is not None and draft.receipt_binding is None
+                if draft.receipt_binding is None
                 else None
             ),
         )

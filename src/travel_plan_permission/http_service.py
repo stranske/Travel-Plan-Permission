@@ -623,7 +623,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             prior_execution_id,
             trip_plan,
             request,
-            portal_resubmission=portal_resubmission,
+            portal_binding=portal_binding,
             auth_context=auth_context,
         ):
             replayed = replay_stored_submission_response(

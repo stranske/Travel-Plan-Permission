@@ -191,7 +191,7 @@ class PortalExecutionBinding(BaseModel):
 
     model_config = {"frozen": True}
     draft_id: str
-    owner: PortalDraftOwner
+    owner: PortalDraftOwner | None
 
 
 @dataclass
