@@ -432,17 +432,6 @@ def test_expense_portal_approval_access_survives_reopen(
         assert store.lookup_evicted_submission_draft_id(linkage_id) == draft_id
 
     foreign = auth("traveler-b", (Permission.VIEW, Permission.CREATE, Permission.EXPORT))
-    blocked = client.post(
-        "/portal/expenses/review",
-        data={**owner_payload, "traveler_name": "Foreign traveler label"},
-        headers=foreign,
-    )
-    assert blocked.status_code == 400
-    blocked_body = html.unescape(blocked.text)
-    assert (
-        f"Approved request id '{linkage_id}' was not found in the manager-review or "
-        "exception-request stores." in blocked_body
-    )
     for url in (expense_url, csv_url, xlsx_url):
         response = client.get(url, headers=foreign)
         assert response.status_code == 404, url
@@ -450,6 +439,33 @@ def test_expense_portal_approval_access_survives_reopen(
     store.close()
     reloaded = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
     reloaded_client = _receipt_client(reloaded)
+    foreign_payload = {
+        **owner_payload,
+        "traveler_name": "Foreign traveler label",
+        "trip_id": "TRIP-FOREIGN",
+    }
+    blocked = reloaded_client.post(
+        "/portal/expenses/review",
+        data=foreign_payload,
+        headers=foreign,
+    )
+    unknown_id = "REQ-UNKNOWN"
+    unknown = reloaded_client.post(
+        "/portal/expenses/review",
+        data={**foreign_payload, "approved_request_id": unknown_id},
+        headers=foreign,
+    )
+    assert blocked.status_code == 404
+    assert unknown.status_code == 404
+    assert blocked.text.replace(linkage_id, unknown_id) == unknown.text
+    blocked_body = html.unescape(blocked.text)
+    assert (
+        f"Approved request id '{linkage_id}' was not found in the manager-review or "
+        "exception-request stores." in blocked_body
+    )
+    assert approved_review.trip_plan.traveler_name not in blocked_body
+    assert approved_review.trip_plan.trip_id not in blocked_body
+
     approver = auth("manager", (Permission.VIEW, Permission.APPROVE))
     detail = reloaded_client.get(expense_url, headers=approver)
     assert detail.status_code == 200

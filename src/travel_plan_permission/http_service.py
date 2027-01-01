@@ -1881,11 +1881,18 @@ def register_portal_routes(
             auth_context=auth_context,
         )
         if review.missing_fields or review.validation_errors:
+            response_status = status.HTTP_400_BAD_REQUEST
+            if not review.missing_fields:
+                linkage = _validate_expense_linkage(
+                    proposal_store, answers, auth_context=auth_context
+                )
+                if linkage.not_found:
+                    response_status = status.HTTP_404_NOT_FOUND
             return _TEMPLATES.TemplateResponse(
                 request=request,
                 name="portal_expense.html",
                 context=_expense_template_context(request, review),
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=response_status,
             )
         draft = proposal_store.save_expense_draft(
             answers,

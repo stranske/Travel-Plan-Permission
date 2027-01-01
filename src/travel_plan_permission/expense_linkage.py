@@ -33,6 +33,7 @@ class ExpenseLinkageValidation:
 
     errors: tuple[str, ...] = ()
     blocks_export: bool = False
+    not_found: bool = False
 
 
 class ExpenseLinkageStore(Protocol):
@@ -220,7 +221,9 @@ def validate_expense_linkage(
             f"Approved request id '{approved_request_id}' was not found in the "
             "manager-review or exception-request stores.",
         )
-        return ExpenseLinkageValidation(errors=missing_linkage_errors, blocks_export=True)
+        return ExpenseLinkageValidation(
+            errors=missing_linkage_errors, blocks_export=True, not_found=True
+        )
     errors: list[str] = []
     if not resolution.is_approved:
         errors.append(
