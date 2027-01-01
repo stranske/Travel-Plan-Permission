@@ -1010,13 +1010,13 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             if decision_snapshot is not None:
                 self.pending_validation_snapshots.append(decision_snapshot)
             self._persist_state_with_audit(review_event)
-            self._flush_pending_validation_snapshots()
         except Exception:
             self.manager_reviews.reviews_by_id[review_id] = prior_review
             del self.security.audit_log.events[prior_audit_event_count:]
             del self.pending_audit_events[prior_pending_audit_count:]
             del self.pending_validation_snapshots[prior_pending_snapshot_count:]
             raise
+        self._flush_pending_validation_snapshots()
         return updated
 
     @_serialized_store_operation

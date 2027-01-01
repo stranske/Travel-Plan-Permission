@@ -9194,6 +9194,86 @@ def test_pending_validation_snapshot_publishes_once_after_partial_write_and_reop
         reloaded.close()
 
 
+def test_published_manager_snapshot_retries_failed_queue_cleanup_after_reopen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    snapshot_dir = tmp_path / "snapshots"
+    audit_path = tmp_path / "audit.sqlite3"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+    snapshot_store = ValidationSnapshotStore(snapshot_dir)
+    assert store.store is not None
+    original_save = store.store.save_snapshot
+
+    def fail_queue_cleanup(snapshot: dict[str, object], *, replace: bool = False) -> None:
+        if not snapshot["pending_validation_snapshots"]:
+            raise OSError("could not clear the published snapshot from portal state")
+        original_save(snapshot, replace=replace)
+
+    try:
+        with (
+            closing(audit.SQLiteAuditEventStore(audit_path)) as audit_store,
+            monkeypatch.context() as failure,
+        ):
+            audit_store.initialize()
+            failure.setattr(audit, "get_default_store", lambda: audit_store)
+            failure.setattr(store.store, "save_snapshot", fail_queue_cleanup)
+            updated = store.apply_manager_review_action(
+                review.review_id,
+                action=http_service.ReviewAction.APPROVE,
+                actor_id="manager-17",
+                rationale="Approve while snapshot queue cleanup is unavailable.",
+            )
+        assert updated.status == http_service.ReviewStatus.APPROVED
+        entries = snapshot_store.load_trip_snapshots(review.trip_plan.trip_id)
+        assert len(entries) == 1
+        assert store.pending_validation_snapshots == entries
+        active = store.lookup_manager_review(review.review_id)
+        assert active is not None
+        assert active.status == updated.status
+    finally:
+        store.close()
+
+    reopened = PlannerProposalStore(state_path=state_path)
+    try:
+        restored = reopened.lookup_manager_review(review.review_id)
+        assert restored is not None
+        assert restored.status == updated.status
+        assert restored.trip_plan.approval_history == updated.trip_plan.approval_history
+        assert len(restored.trip_plan.approval_history) == 1
+        assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == entries
+        assert reopened.pending_validation_snapshots == []
+        assert reopened.store is not None
+        persisted = reopened.store.load_snapshot()
+        assert persisted is not None
+        assert persisted["pending_validation_snapshots"] == []
+        assert (
+            len(
+                _manager_review_security_events(
+                    reopened.list_audit_events(), review_id=review.review_id
+                )
+            )
+            == 1
+        )
+    finally:
+        reopened.close()
+
+    with closing(audit.SQLiteAuditEventStore(audit_path)) as audit_store:
+        audit_store.initialize()
+        decisions = [
+            event.metadata["action"]
+            for event in audit_store.query(event_type=audit.EVENT_PROPOSAL_STATUS_CHANGE)
+            if event.target_id == review.review_id
+        ]
+    assert decisions == ["approve"]
+
+
 def test_manager_snapshots_wait_for_earlier_pending_decision_for_same_trip(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -8,6 +8,7 @@ regression checks.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime
@@ -22,6 +23,8 @@ from .validation import PolicyValidator, ValidationResult
 
 if TYPE_CHECKING:
     from .models import TripPlan
+
+logger = logging.getLogger(__name__)
 
 
 def _hash_payload(payload: Mapping[str, object]) -> str:
@@ -398,6 +401,12 @@ def flush_pending_validation_snapshots(
         remaining.append(snapshot)
     if len(remaining) == len(pending):
         return
+    original_pending = pending.copy()
     pending[:] = remaining
     if persist_snapshot is not None:
-        persist_snapshot()
+        try:
+            persist_snapshot()
+        except Exception:
+            # Portal state still has the committed queue. Retrying a published entry is safe.
+            pending[:] = original_pending
+            logger.warning("Could not clear published validation snapshots from portal state")
