@@ -1964,7 +1964,7 @@ def test_expense_routes_enforce_permissions(monkeypatch, permissions) -> None:
         before = store._serialize_state()
         invalid = {**_expense_form_payload(), "approved_request_id": "unknown-request"}
         response = client.post("/portal/expenses/review", data=invalid, headers=headers)
-        assert response.status_code == 400
+        assert response.status_code == 404
         assert "was not found" in response.text
         assert store._serialize_state() == before
     if permissions is not None and Permission.EXPORT in permissions:
@@ -1996,15 +1996,21 @@ def test_expense_portal_form_renders() -> None:
     assert "req-" in response.text
 
 
+@pytest.mark.parametrize("approved_request_id", ["REQ-410", "REQ-UNKNOWN"])
 def test_expense_portal_400_rerender_preserves_submitted_currency(
     expense_auth_header,
+    approved_request_id: str,
 ) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store)
     client = TestClient(create_app(store), headers=expense_auth_header)
 
     for submitted, expected in (("eur", "EUR"), ("jpy", "JPY")):
-        payload = {**_expense_form_payload(), "expense_currency": submitted}
+        payload = {
+            **_expense_form_payload(),
+            "expense_currency": submitted,
+            "approved_request_id": approved_request_id,
+        }
         del payload["traveler_name"]
 
         response = client.post("/portal/expenses/review", data=payload)
@@ -2568,7 +2574,7 @@ def test_expense_portal_blocks_export_when_approved_request_id_unknown(
 
     response = client.post("/portal/expenses/review", data=payload)
 
-    assert response.status_code == 400
+    assert response.status_code == 404
     assert (
         "Approved request id 'REQ-410' was not found in the manager-review or "
         "exception-request stores." in html.unescape(response.text)
@@ -2651,7 +2657,7 @@ def test_expense_linkage_accepts_submission_request_id_and_displays_review_id(
         assert "Download CSV" in response.text
 
     unknown = expense_client.post("/portal/expenses/review", data=expense_payload("REQ-999"))
-    assert unknown.status_code == 400
+    assert unknown.status_code == 404
     assert (
         "Approved request id 'REQ-999' was not found in the manager-review or "
         "exception-request stores." in html.unescape(unknown.text)
@@ -2792,30 +2798,29 @@ def test_expense_portal_cross_subject_blocks_foreign_owned_request_linkage(
     client_b = TestClient(create_app(store), headers=subject_b)
     client_a = TestClient(create_app(store), headers=owner_a)
 
+    peer_payload = {
+        **_expense_form_payload(),
+        "traveler_name": "Wrong traveler",
+        "trip_id": "TRIP-WRONG",
+    }
+    unknown_id = "REQ-NOT-REAL"
     unknown = client_b.post(
         "/portal/expenses/review",
-        data={**_expense_form_payload(), "approved_request_id": "REQ-NOT-REAL"},
+        data={**peer_payload, "approved_request_id": unknown_id},
     )
     foreign = client_b.post(
         "/portal/expenses/review",
-        data={
-            **_expense_form_payload(),
-            "approved_request_id": review_id,
-            "traveler_name": "Wrong traveler",
-            "trip_id": "TRIP-WRONG",
-        },
+        data={**peer_payload, "approved_request_id": review_id},
     )
 
-    assert unknown.status_code == 400
-    assert foreign.status_code == 400
-    unknown_body = html.unescape(unknown.text)
+    assert unknown.status_code == 404
+    assert foreign.status_code == 404
+    assert foreign.text.replace(review_id, unknown_id) == unknown.text
     foreign_body = html.unescape(foreign.text)
-    not_found = (
-        "Approved request id '{request_id}' was not found in the manager-review or "
-        "exception-request stores."
+    assert (
+        f"Approved request id '{review_id}' was not found in the manager-review or "
+        "exception-request stores." in foreign_body
     )
-    assert not_found.format(request_id="REQ-NOT-REAL") in unknown_body
-    assert not_found.format(request_id=review_id) in foreign_body
     assert "Owned Traveler" not in foreign_body
     assert "TRIP-OWNED" not in foreign_body
     assert not store.expense_drafts_by_id
@@ -3022,7 +3027,7 @@ def test_expense_portal_legacy_unowned_draft_linked_to_owned_review_keeps_export
 
     # The legacy read path does not let the same peer link a new expense to that review.
     resubmitted = peer_client.post("/portal/expenses/review", data=_expense_form_payload())
-    assert resubmitted.status_code == 400
+    assert resubmitted.status_code == 404
     assert "was not found in the manager-review" in html.unescape(resubmitted.text)
     assert list(store.expense_drafts_by_id) == [legacy_draft.draft_id]
 
@@ -3073,7 +3078,16 @@ def test_expense_portal_blocks_export_when_trip_id_mismatch(
     expense_auth_header,
 ) -> None:
     store = PlannerProposalStore()
-    _seed_manager_review(store, trip_id="TRIP-OTHER")
+    portal_draft = store.save_portal_draft(
+        {"traveler_name": "Alex Rivera", "trip_id": "TRIP-OTHER"},
+        owner=http_service.PortalDraftOwner(
+            owner_mode="bootstrap-token",
+            owner_provider="google",
+            owner_subject="expense-operator",
+            owner_namespace="google",
+        ),
+    )
+    _seed_manager_review(store, draft_id=portal_draft.draft_id, trip_id="TRIP-OTHER")
     client = TestClient(create_app(store), headers=expense_auth_header)
 
     response = client.post("/portal/expenses/review", data=_expense_form_payload())

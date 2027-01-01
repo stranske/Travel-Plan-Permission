@@ -279,6 +279,7 @@ def test_validate_expense_linkage_enforces_trip_mismatch_when_exception_wins_via
         "lists trip 'TRIP-UNRELATED'."
     )
     assert by_review.blocks_export is True
+    assert by_review.not_found is False
     assert by_review.errors == (expected_error,)
 
     submission_error = (
@@ -286,6 +287,7 @@ def test_validate_expense_linkage_enforces_trip_mismatch_when_exception_wins_via
         "trip 'TRIP-UNRELATED'."
     )
     assert by_submission.blocks_export is True
+    assert by_submission.not_found is False
     assert by_submission.errors == (submission_error,)
 
 
@@ -511,6 +513,7 @@ def test_validate_expense_linkage_marks_unknown_request_id_as_export_blocking(
     validation = validate_expense_linkage(store, {"approved_request_id": unknown_id})
 
     assert validation.blocks_export is True
+    assert validation.not_found is True
     assert validation.errors == (
         f"Approved request id '{unknown_id}' was not found in the manager-review or "
         "exception-request stores.",
@@ -829,6 +832,7 @@ def test_validate_expense_linkage_masks_foreign_owned_linkage_without_disclosure
         auth_context=_bootstrap_auth_context("traveler-b"),
     )
     assert validation.blocks_export is True
+    assert validation.not_found is True
     assert len(validation.errors) == 1
     assert (
         validation.errors[0] == f"Approved request id '{review_id}' was not found in the "
