@@ -18,6 +18,7 @@ from travel_plan_permission.models import (
     TripPlan,
 )
 from travel_plan_permission.snapshots import (
+    SNAPSHOT_DIR_ENV_VAR,
     ValidationSnapshot,
     ValidationSnapshotStore,
     compare_results,
@@ -87,6 +88,34 @@ def test_snapshot_chain_and_recheck(tmp_path) -> None:
     )
     store.append(second_snapshot)
     assert second_snapshot.previous_hash == first_snapshot.chain_hash
+
+
+def test_append_reuses_published_snapshot_and_rejects_timestamp_collision(tmp_path) -> None:
+    store = ValidationSnapshotStore(base_path=tmp_path)
+    plan = _plan()
+    snapshot = snapshot_from_plan(plan, results=[], policy_version="original")
+    path = store.append(snapshot)
+    reopened = ValidationSnapshotStore(base_path=tmp_path)
+
+    assert reopened.append(snapshot) == path
+    collision = snapshot_from_plan(
+        plan, results=[], policy_version="different", timestamp=snapshot.timestamp
+    )
+    with pytest.raises(FileExistsError):
+        reopened.append(collision)
+    assert reopened.load_trip_snapshots(plan.trip_id) == [snapshot]
+
+
+def test_snapshot_store_requires_configured_directory(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(SNAPSHOT_DIR_ENV_VAR, raising=False)
+
+    with pytest.raises(ValueError, match="SNAPSHOT_DIR is not configured"):
+        ValidationSnapshotStore()
+    assert list(tmp_path.iterdir()) == []
+
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, "configured-snapshots")
+    assert ValidationSnapshotStore().base_path == tmp_path / "configured-snapshots"
 
 
 def test_compare_results_flags_differences() -> None:
@@ -165,7 +194,7 @@ def test_flagged_decision_captures_snapshot_and_stays_small(tmp_path) -> None:
     stored_paths = list(stored)
     assert len(stored_paths) == 1
     stored_path = stored_paths[0]
-    assert stored_path.stat().st_size < 10_240
+    assert stored_path.stat().st_size <= 10_240
 
     snapshots = store.load_trip_snapshots(plan.trip_id)
     assert len(snapshots) == 1

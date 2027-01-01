@@ -23,6 +23,7 @@ from .validation import PolicyValidator, ValidationResult
 
 if TYPE_CHECKING:
     from .models import TripPlan
+    from .review_workflow import ReviewRequest
 
 logger = logging.getLogger(__name__)
 
@@ -230,33 +231,31 @@ class ValidationSnapshotStore:
         return self._confined_path(trip_path / filename)
 
     def append(self, snapshot: ValidationSnapshot) -> Path:
-        trip_path = self._trip_path(snapshot.trip_id)
-        trip_path.mkdir(parents=True, exist_ok=True)
-        target = self._snapshot_target_path(snapshot)
-        serialized = snapshot.model_dump(mode="json")
-        payload = json.dumps(serialized, separators=(",", ":"), sort_keys=True)
-        if len(payload.encode("utf-8")) > 10_240:
-            msg = "Snapshot exceeds 10KB; reduce payload size or adjust snapshot fields"
-            raise ValueError(msg)
-        # Publish only after the write closes successfully, with exclusive creation.
-        with TemporaryDirectory(dir=trip_path, prefix=".snapshot-") as staging_dir:
-            staged = Path(staging_dir) / "snapshot.tmp"
-            with staged.open("x", encoding="utf-8") as handle:
-                handle.write(payload)
-            target.hardlink_to(staged)
-        return target
-
-    def append_idempotent(self, snapshot: ValidationSnapshot) -> Path:
-        """Persist a snapshot once; a matching on-disk entry is treated as success."""
+        """Publish a snapshot once and verify any entry at the same timestamp."""
 
         target = self._snapshot_target_path(snapshot)
-        if target.exists():
-            existing = self.load_snapshot(target)
-            if existing.snapshot_hash != snapshot.snapshot_hash:
-                msg = f"Snapshot file exists with different content: {target}"
+        if not target.exists():
+            trip_path = self._trip_path(snapshot.trip_id)
+            trip_path.mkdir(parents=True, exist_ok=True)
+            serialized = snapshot.model_dump(mode="json")
+            payload = json.dumps(serialized, separators=(",", ":"), sort_keys=True)
+            if len(payload.encode("utf-8")) > 10_240:
+                msg = "Snapshot exceeds 10KB; reduce payload size or adjust snapshot fields"
                 raise ValueError(msg)
-            return target
-        return self.append(snapshot)
+            # Publish only after the write closes, with exclusive creation.
+            with TemporaryDirectory(dir=trip_path, prefix=".snapshot-") as staging_dir:
+                staged = Path(staging_dir) / "snapshot.tmp"
+                with staged.open("x", encoding="utf-8") as handle:
+                    handle.write(payload)
+                try:
+                    target.hardlink_to(staged)
+                except FileExistsError:
+                    pass  # Another writer published first. Verify its entry below.
+                else:
+                    return target
+        if self.load_snapshot(target).snapshot_hash != snapshot.snapshot_hash:
+            raise FileExistsError(f"Snapshot file exists with different content: {target}")
+        return target
 
     def recheck(
         self,
@@ -343,18 +342,14 @@ def pending_snapshot_to_state(snapshot: ValidationSnapshot) -> dict[str, object]
 
 
 def validation_snapshot_for_manager_review(
-    review: object,
+    review: ReviewRequest,
     snapshot_store: ValidationSnapshotStore,
     pending_snapshots: Sequence[ValidationSnapshot] = (),
 ) -> ValidationSnapshot:
     """Build the validation snapshot payload for a persisted manager review decision."""
 
     from .exception_waivers import apply_exception_waivers
-    from .review_workflow import ReviewRequest
-    from .validation import PolicyValidator
 
-    if not isinstance(review, ReviewRequest):
-        raise TypeError("review must be a ReviewRequest")
     validator = PolicyValidator.from_runtime_config()
     plan = review.trip_plan
     results = apply_exception_waivers(
@@ -362,13 +357,12 @@ def validation_snapshot_for_manager_review(
         validator,
         validator.validate_plan(plan),
     )
-    plan.validation_results = results
     previous_pending = next(
         (snapshot for snapshot in reversed(pending_snapshots) if snapshot.trip_id == plan.trip_id),
         None,
     )
     return snapshot_from_plan(
-        plan,
+        plan.model_copy(update={"validation_results": results}),
         results=results,
         policy_version=policy_version_hash(validator),
         previous_hash=(
@@ -394,7 +388,7 @@ def flush_pending_validation_snapshots(
     for snapshot in pending:
         if snapshot.trip_id not in blocked_trips:
             try:
-                snapshot_store.append_idempotent(snapshot)
+                snapshot_store.append(snapshot)
                 continue
             except Exception:
                 blocked_trips.add(snapshot.trip_id)

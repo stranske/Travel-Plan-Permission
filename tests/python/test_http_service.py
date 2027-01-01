@@ -8753,6 +8753,7 @@ def _assert_verifiable_manager_snapshot_entry(
     trip_id: str,
     *,
     expected_outcome: ApprovalOutcome,
+    expected_plan: TripPlan | None = None,
     reference_date: date | None = None,
 ) -> None:
     from travel_plan_permission.exception_waivers import apply_exception_waivers
@@ -8769,6 +8770,10 @@ def _assert_verifiable_manager_snapshot_entry(
     validator = PolicyValidator.from_runtime_config()
     assert entry.policy_version == policy_version_hash(validator)
     plan_at_capture = TripPlan.model_validate(entry.input_data)
+    if expected_plan is not None:
+        assert plan_at_capture == expected_plan.model_copy(
+            update={"validation_results": entry.results}
+        )
     expected_results = apply_exception_waivers(
         plan_at_capture,
         validator,
@@ -8793,7 +8798,9 @@ def _assert_verifiable_manager_snapshot_entry(
         (http_service.ReviewAction.REQUEST_CHANGES, ApprovalOutcome.FLAGGED),
     ],
 )
-def test_manager_decision_captures_validation_snapshot(
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.anyio
+async def test_manager_decision_captures_validation_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     action: http_service.ReviewAction,
@@ -8801,6 +8808,7 @@ def test_manager_decision_captures_validation_snapshot(
 ) -> None:
     from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
 
+    _set_bootstrap_runtime_env(monkeypatch)
     snapshot_dir = tmp_path / "snapshots"
     state_path = tmp_path / "portal-state.sqlite3"
     monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
@@ -8808,18 +8816,31 @@ def test_manager_decision_captures_validation_snapshot(
     review = _seed_pending_manager_review_for_snapshots(store)
     store._persist_state()
 
-    store.apply_manager_review_action(
-        review.review_id,
-        action=action,
-        actor_id="manager-17",
-        rationale="Manager decision captured for validation snapshot test.",
-    )
+    rationale = "Manager decision captured for validation snapshot test."
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(store)), base_url="http://testserver"
+    ) as client:
+        response = await client.post(
+            f"/portal/manager/reviews/{review.review_id}/decision",
+            headers=_bootstrap_auth_header(
+                subject="manager-17", permissions=(Permission.VIEW, Permission.APPROVE)
+            ),
+            data={"action": action.value, "rationale": rationale},
+            follow_redirects=False,
+        )
+    assert response.status_code == 303
+    committed = store.lookup_manager_review(review.review_id)
+    assert committed is not None
+    assert committed.history[-1].event_type == action.value
+    assert committed.trip_plan.approval_history[-1].approver_id == "manager-17"
+    assert committed.trip_plan.approval_history[-1].justification == rationale
 
     snapshot_store = ValidationSnapshotStore(snapshot_dir)
     _assert_verifiable_manager_snapshot_entry(
         snapshot_store,
         review.trip_plan.trip_id,
         expected_outcome=expected_outcome,
+        expected_plan=committed.trip_plan,
     )
 
 
@@ -8869,7 +8890,7 @@ def test_manager_decision_exception_history_fixture_verifiable_under_10kb_cap(
         reference_date=evaluation_date,
     )
     snapshot_path = next(snapshot_store._trip_path(review.trip_plan.trip_id).glob("*.json"))
-    assert snapshot_path.stat().st_size < 10_240
+    assert snapshot_path.stat().st_size <= 10_240
 
 
 def _advance_booking_trip_for_manager_snapshot(
@@ -9028,6 +9049,7 @@ def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
     store.store.save_snapshot = fail_save_snapshot  # type: ignore[method-assign]
     before_security_events = list(store.security.audit_log.events)
     before_pending_audit = list(store.pending_audit_events)
+    before_results = list(review.trip_plan.validation_results)
 
     with pytest.raises(RuntimeError, match="forced portal-state persistence failure"):
         store.apply_manager_review_action(
@@ -9046,17 +9068,21 @@ def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
         )
         == []
     )
-    assert store.lookup_manager_review(review.review_id).status == (
-        http_service.ReviewStatus.PENDING_MANAGER_REVIEW
-    )
+    active = store.lookup_manager_review(review.review_id)
+    assert active is not None
+    assert active.status == http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+    assert active.trip_plan.validation_results == before_results
+    assert store.pending_validation_snapshots == []
 
     snapshot_store = ValidationSnapshotStore(snapshot_dir)
     assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == []
     rolled_back = PlannerProposalStore(state_path=state_path)
     try:
-        assert rolled_back.lookup_manager_review(review.review_id).status == (
-            http_service.ReviewStatus.PENDING_MANAGER_REVIEW
-        )
+        restored_review = rolled_back.lookup_manager_review(review.review_id)
+        assert restored_review is not None
+        assert restored_review.status == http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+        assert restored_review.trip_plan.validation_results == before_results
+        assert rolled_back.pending_validation_snapshots == []
         assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == []
         assert (
             _manager_review_security_events(
@@ -9075,8 +9101,10 @@ def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
         rationale="Retry manager approval after rolled-back persistence failure.",
     )
     assert recovered.status == http_service.ReviewStatus.APPROVED
+    assert recovered.trip_plan.validation_results == before_results
     entries = snapshot_store.load_trip_snapshots(review.trip_plan.trip_id)
     assert len(entries) == 1
+    assert entries[0].results != before_results
     decision_events = _manager_review_security_events(
         store.list_audit_events(),
         review_id=review.review_id,
