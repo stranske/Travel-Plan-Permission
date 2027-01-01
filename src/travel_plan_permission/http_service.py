@@ -121,6 +121,7 @@ from .portal_receipts import (
     authorize_draft_owner,
     can_edit_portal_draft,
     draft_owner_for,
+    expense_draft_visible,
     register_portal_receipt_routes,
     register_portal_submission_route,
     review_visible,
@@ -826,7 +827,12 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         return self.evicted_submission_draft_ids_by_request_id.get(request_id)
 
     @_serialized_store_operation
-    def save_expense_draft(self, answers: dict[str, object]) -> PortalDraft:
+    def save_expense_draft(
+        self,
+        answers: dict[str, object],
+        *,
+        owner: PortalDraftOwner | None = None,
+    ) -> PortalDraft:
         """Persist expense portal answers so review and export can be revisited."""
 
         if len(self.expense_drafts_by_id) >= _PORTAL_MAX_DRAFTS:
@@ -839,6 +845,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             draft_id=uuid4().hex[:12],
             answers=dict(answers),
             updated_at=datetime.now(UTC),
+            owner=owner,
         )
         self.expense_drafts_by_id[draft.draft_id] = draft
         self.security.audit_log.record(
@@ -880,6 +887,8 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             return None
         return PortalDraft(
             draft_id=draft.draft_id,
+            receipt_binding=draft.receipt_binding,
+            owner=draft.owner,
             answers=dict(draft.answers),
             updated_at=draft.updated_at,
             cached_artifacts=dict(draft.cached_artifacts),
@@ -1497,14 +1506,26 @@ def _expense_export_artifacts(
     }
 
 
+def _expense_linkage_context(
+    draft: PortalDraft, auth_context: PlannerAuthContext
+) -> PlannerAuthContext | None:
+    """Keep the shared linkage lookup of saved expense drafts that have no owner."""
+
+    return auth_context if draft.owner is not None else None
+
+
 def _expense_review_state(
     draft_id: str,
     answers: dict[str, object],
     *,
     proposal_store: PlannerProposalStore | None = None,
     export_service: ExportService | None = None,
+    auth_context: PlannerAuthContext | None = None,
 ) -> ExpensePortalReviewState:
     """Build submission and detail state through the same expense evaluator."""
+    linkage_validator = _validate_expense_linkage
+    if auth_context is not None:
+        linkage_validator = partial(_validate_expense_linkage, auth_context=auth_context)
     return cast(
         ExpensePortalReviewState,
         build_expense_review_state(
@@ -1512,7 +1533,7 @@ def _expense_review_state(
             answers,
             proposal_store=proposal_store,
             required_fields=_EXPENSE_REQUIRED_FIELDS,
-            linkage_validator=_validate_expense_linkage,
+            linkage_validator=linkage_validator,
             artifact_builder=partial(_expense_export_artifacts, service=export_service),
             state_factory=ExpensePortalReviewState,
         ),
@@ -1846,7 +1867,7 @@ def register_portal_routes(
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> Response:
-        _authorize_request(
+        auth_context = _authorize_request(
             authorization,
             required_permission=Permission.CREATE,
             route=_route_identifier(request),
@@ -1857,6 +1878,7 @@ def register_portal_routes(
             answers,
             proposal_store=proposal_store,
             export_service=request.app.state.expense_export_service,
+            auth_context=auth_context,
         )
         if review.missing_fields or review.validation_errors:
             return _TEMPLATES.TemplateResponse(
@@ -1865,12 +1887,21 @@ def register_portal_routes(
                 context=_expense_template_context(request, review),
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        draft = proposal_store.save_expense_draft(answers)
+        draft = proposal_store.save_expense_draft(
+            answers,
+            # The shared service token has no individual identity to record as owner.
+            owner=(
+                draft_owner_for(auth_context)
+                if auth_context.auth_mode != PlannerAuthMode.STATIC_TOKEN
+                else None
+            ),
+        )
         persisted_review = _expense_review_state(
             draft.draft_id,
             answers,
             proposal_store=proposal_store,
             export_service=request.app.state.expense_export_service,
+            auth_context=auth_context,
         )
         if persisted_review.artifacts:
             proposal_store.cache_expense_artifacts(draft.draft_id, persisted_review.artifacts)
@@ -1934,7 +1965,7 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
         draft_id: str,
         authorization: str | None = Header(default=None),
     ) -> HTMLResponse:
-        _authorize_request(
+        auth_context = _authorize_request(
             authorization,
             required_permission=Permission.VIEW,
             route=_route_identifier(request),
@@ -1945,11 +1976,17 @@ def register_review_routes(app: FastAPI, proposal_store: PlannerProposalStore) -
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"No expense portal draft found for '{draft_id}'.",
             )
+        if not expense_draft_visible(draft, auth_context):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No expense portal draft found for '{draft_id}'.",
+            )
         review = _expense_review_state(
             draft.draft_id,
             draft.answers,
             proposal_store=proposal_store,
             export_service=request.app.state.expense_export_service,
+            auth_context=_expense_linkage_context(draft, auth_context),
         )
         if review.artifacts and not draft.cached_artifacts:
             proposal_store.cache_expense_artifacts(draft.draft_id, review.artifacts)
@@ -2314,7 +2351,16 @@ def register_artifact_routes(app: FastAPI, proposal_store: PlannerProposalStore)
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"No expense portal draft found for '{draft_id}'.",
             )
-        linkage_validation = _validate_expense_linkage(proposal_store, draft.answers)
+        if not expense_draft_visible(draft, auth_context):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No expense portal draft found for '{draft_id}'.",
+            )
+        linkage_validation = _validate_expense_linkage(
+            proposal_store,
+            draft.answers,
+            auth_context=_expense_linkage_context(draft, auth_context),
+        )
         if linkage_validation.blocks_export:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -2325,6 +2371,7 @@ def register_artifact_routes(app: FastAPI, proposal_store: PlannerProposalStore)
             draft.answers,
             proposal_store=proposal_store,
             export_service=request.app.state.expense_export_service,
+            auth_context=_expense_linkage_context(draft, auth_context),
         )
         if review.validation_errors:
             raise HTTPException(status_code=400, detail="; ".join(review.validation_errors))
