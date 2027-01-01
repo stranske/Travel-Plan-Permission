@@ -2236,7 +2236,10 @@ def test_shared_legacy_draft_retry_replays_committed_execution_after_sibling_evi
     assert bound == [committed_execution]
 
 
-def test_changed_resubmission_recovers_after_draft_response_write_fails(app_client, monkeypatch):
+@pytest.mark.parametrize("restart", [False, True], ids=["same-store", "reopened-store"])
+def test_changed_resubmission_recovers_after_draft_response_write_fails(
+    app_client, monkeypatch, tmp_path, restart
+):
     client, store = app_client
     draft, _, legacy_execution = _shared_legacy_drafts(client, store)
     draft_id = draft.draft_id
@@ -2267,24 +2270,38 @@ def test_changed_resubmission_recovers_after_draft_response_write_fails(app_clie
         if execution_id != legacy_execution
     )
 
-    edited = client.post(
-        f"/portal/draft/{draft_id}/edit",
-        headers=auth(),
-        data={**_portal_form_payload(), "traveler_name": "Alex Rivera-Smith"},
-        follow_redirects=False,
-    )
-    assert edited.status_code == 303, edited.text
-    retry = client.post(submit_url, headers=auth())
-    assert retry.status_code == 200, retry.text
-    current = store.lookup_portal_draft(draft_id)
-    assert current.submission_response.result_payload["execution_id"] == committed_execution
-    assert (
-        store.lookup_submission(committed_execution).trip_plan.traveler_name == "Alex Rivera-Smith"
-    )
-    refreshed = store.lookup_manager_review_for_draft(draft_id)
-    assert refreshed.review_id == review.review_id
-    assert refreshed.status.value == "pending_manager_review"
-    assert refreshed.trip_plan.traveler_name == "Alex Rivera-Smith"
+    if restart:
+        store.close()
+        store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+        client = _receipt_client(store)
+    try:
+        pending = store.lookup_manager_review_for_draft(draft_id)
+        assert pending.status.value == "changes_requested"
+        assert (
+            store.lookup_portal_draft(draft_id).submission_response.result_payload["execution_id"]
+            == legacy_execution
+        )
+
+        edited = client.post(
+            f"/portal/draft/{draft_id}/edit",
+            headers=auth(),
+            data={**_portal_form_payload(), "traveler_name": "Alex Rivera-Smith"},
+            follow_redirects=False,
+        )
+        assert edited.status_code == 303, edited.text
+        retry = client.post(submit_url, headers=auth())
+        assert retry.status_code == 200, retry.text
+        current = store.lookup_portal_draft(draft_id)
+        assert current.submission_response.result_payload["execution_id"] == committed_execution
+        stored = store.lookup_submission(committed_execution)
+        assert stored.trip_plan.traveler_name == "Alex Rivera-Smith"
+        refreshed = store.lookup_manager_review_for_draft(draft_id)
+        assert refreshed.review_id == review.review_id
+        assert refreshed.status.value == "pending_manager_review"
+        assert refreshed.trip_plan.traveler_name == "Alex Rivera-Smith"
+    finally:
+        if restart:
+            store.close()
 
 
 @pytest.mark.parametrize("include_legacy_draft_id", [True, False], ids=["attributed", "ambiguous"])
