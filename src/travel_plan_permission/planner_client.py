@@ -254,7 +254,11 @@ class TravelPlanPermissionClient:
             execution_status = last_response.execution_status
             if execution_status is not None and execution_status.terminal:
                 return last_response
-            if last_response.submission_status in {"succeeded", "failed", "unavailable"}:
+            if last_response.submission_status in {
+                "succeeded",
+                "failed",
+                "unavailable",
+            }:
                 return last_response
             if attempt < max_attempts - 1 and execution_status is not None:
                 poll_after_seconds = execution_status.poll_after_seconds
