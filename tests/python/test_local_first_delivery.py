@@ -443,14 +443,37 @@ def test_short_notice_unapproved_exception_matches_planner_and_snapshot(
 def test_short_notice_approved_advance_booking_exception_report_compliant(
     renderer, tmp_path: Path
 ) -> None:
-    """Regression: sole blocking ADV-001 waived offline shows COMPLIANT with waiver text."""
+    """Approving the request changes the same trip's offline verdict and ADV-001 row."""
 
-    payload = _short_notice_proposal_payload(date.today(), ExceptionStatus.APPROVED)
+    payload = _short_notice_proposal_payload(date.today(), ExceptionStatus.PENDING)
 
     plan = load_trip_plan_input(payload).plan
     validator = PolicyValidator.from_runtime_config()
     raw_results = validator.validate_plan(plan)
     assert [result.code for result in raw_results if result.is_blocking] == ["ADV-001"]
+
+    source = tmp_path / "short-notice.json"
+    pending_output = tmp_path / "short-notice-pending.html"
+    source.write_text(json.dumps(payload), encoding="utf-8")
+    pending = subprocess.run(
+        [sys.executable, str(SCRIPT), str(source), str(pending_output)],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+    )
+    assert pending.returncode == 0, pending.stderr
+    assert pending.stdout.startswith("BLOCKED — wrote"), pending.stdout
+    pending_markup = pending_output.read_text(encoding="utf-8")
+    assert '<span class="verdict verdict-BLOCKED">BLOCKED</span>' in pending_markup
+    assert 'class="outcome outcome-failed">FAILED</td>' in _html_row_for_rule_code(
+        pending_markup, "ADV-001"
+    )
+
+    (exception,) = plan.exception_requests
+    exception.approve(
+        approver_id="ops.manager", timestamp=exception.requested_at + timedelta(hours=1)
+    )
+    payload["exception_requests"] = [exception.model_dump(mode="json")]
 
     check_result = check_trip_plan(plan)
     snapshot = get_policy_snapshot(plan)
@@ -464,7 +487,6 @@ def test_short_notice_approved_advance_booking_exception_report_compliant(
         for trigger in snapshot.approval_triggers
     )
 
-    source = tmp_path / "short-notice-approved.json"
     output = tmp_path / "short-notice-approved.html"
     source.write_text(json.dumps(payload), encoding="utf-8")
     completed = subprocess.run(
