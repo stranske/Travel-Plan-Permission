@@ -421,6 +421,9 @@ def test_expense_portal_approval_access_survives_reopen(
     )
     assert owner_save.status_code == 303, html.unescape(owner_save.text)
     expense_draft_id = owner_save.headers["location"].rstrip("/").split("/")[-1]
+    expense_url = f"/portal/expenses/{expense_draft_id}"
+    csv_url = f"{expense_url}/artifacts/expense-csv"
+    xlsx_url = f"{expense_url}/artifacts/expense-xlsx"
 
     if evict_before_reopen:
         monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
@@ -440,27 +443,13 @@ def test_expense_portal_approval_access_survives_reopen(
         f"Approved request id '{linkage_id}' was not found in the manager-review or "
         "exception-request stores." in blocked_body
     )
-    assert client.get(f"/portal/expenses/{expense_draft_id}", headers=foreign).status_code == 404
-    assert (
-        client.get(
-            f"/portal/expenses/{expense_draft_id}/artifacts/expense-csv",
-            headers=foreign,
-        ).status_code
-        == 404
-    )
-    assert (
-        client.get(
-            f"/portal/expenses/{expense_draft_id}/artifacts/expense-xlsx",
-            headers=foreign,
-        ).status_code
-        == 404
-    )
+    for url in (expense_url, csv_url, xlsx_url):
+        response = client.get(url, headers=foreign)
+        assert response.status_code == 404, url
 
     store.close()
     reloaded = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
     reloaded_client = _receipt_client(reloaded)
-    expense_url = f"/portal/expenses/{expense_draft_id}"
-    csv_url = f"{expense_url}/artifacts/expense-csv"
     approver = auth("manager", (Permission.VIEW, Permission.APPROVE))
     detail = reloaded_client.get(expense_url, headers=approver)
     assert detail.status_code == 200
@@ -474,24 +463,19 @@ def test_expense_portal_approval_access_survives_reopen(
     assert csv_export.status_code == 200
     assert csv_export.headers["content-type"].startswith("text/csv")
 
-    assert (
-        reloaded_client.get(f"/portal/expenses/{expense_draft_id}", headers=foreign).status_code
-        == 404
-    )
-    assert (
-        reloaded_client.get(
-            f"/portal/expenses/{expense_draft_id}/artifacts/expense-csv",
-            headers=foreign,
-        ).status_code
-        == 404
-    )
-    assert (
-        reloaded_client.get(
-            f"/portal/expenses/{expense_draft_id}/artifacts/expense-xlsx",
-            headers=foreign,
-        ).status_code
-        == 404
-    )
+    for url in (expense_url, csv_url, xlsx_url):
+        response = reloaded_client.get(url, headers=foreign)
+        assert response.status_code == 404, url
+
+    _set_bootstrap_runtime_env(monkeypatch, provider="okta")
+    # A matching subject in another provider does not confer ownership or delegated access.
+    foreign_approver = auth("traveler-a", (Permission.VIEW, Permission.APPROVE), provider="okta")
+    foreign_finance = auth("traveler-a", (Permission.VIEW, Permission.EXPORT), provider="okta")
+    response = reloaded_client.get(expense_url, headers=foreign_approver)
+    assert response.status_code == 404
+    for url in (expense_url, csv_url, xlsx_url):
+        response = reloaded_client.get(url, headers=foreign_finance)
+        assert response.status_code == 404, url
     reloaded.close()
 
 
