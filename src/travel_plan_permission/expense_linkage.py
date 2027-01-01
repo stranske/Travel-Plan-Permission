@@ -5,8 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from .http_contract_models import PortalDraft
+from .http_contract_models import PortalDraft, PortalExecutionBinding
 from .models import ExceptionRequest, ExceptionStatus
+from .planner_auth import PlannerAuthContext
+from .portal_receipts import (
+    expense_binding_visible,
+    expense_draft_visible,
+    expense_review_visible,
+)
 from .review_workflow import ReviewRequest, ReviewStatus
 
 
@@ -45,6 +51,54 @@ class ExpenseLinkageStore(Protocol):
     def lookup_manager_review_for_draft(self, draft_id: str) -> ReviewRequest | None: ...
 
     def lookup_expense_draft(self, draft_id: str) -> PortalDraft | None: ...
+
+    def lookup_portal_binding_for_draft(self, draft_id: str) -> PortalExecutionBinding | None: ...
+
+
+def _expense_linkage_owner_gate(
+    proposal_store: ExpenseLinkageStore,
+    approved_request_id: str,
+    context: PlannerAuthContext,
+) -> bool:
+    """Hide foreign owned requests the same way as unknown IDs for expense linkage."""
+
+    manager_review = proposal_store.lookup_manager_review(approved_request_id)
+    if manager_review is not None:
+        return expense_review_visible(proposal_store, manager_review, context)
+
+    linked_draft_id, portal_draft = _lookup_linked_portal_draft(proposal_store, approved_request_id)
+    manager_review = proposal_store.lookup_manager_review_for_draft(linked_draft_id)
+    if manager_review is not None:
+        return expense_review_visible(proposal_store, manager_review, context)
+
+    # Check the same draft records that exception linkage reads identity from.
+    if portal_draft is None:
+        portal_draft = proposal_store.lookup_portal_draft(linked_draft_id)
+    if portal_draft is None:
+        portal_draft = proposal_store.lookup_expense_draft(linked_draft_id)
+    if portal_draft is not None:
+        return expense_draft_visible(portal_draft, context)
+
+    # An evicted draft keeps its owner only in the execution binding. Records without
+    # a retained owner are legacy and stay shared.
+    binding = proposal_store.lookup_portal_binding_for_draft(linked_draft_id)
+    return binding is None or expense_binding_visible(binding, context)
+
+
+def _lookup_linked_portal_draft(
+    proposal_store: ExpenseLinkageStore,
+    approved_request_id: str,
+) -> tuple[str, PortalDraft | None]:
+    portal_draft = proposal_store.lookup_portal_draft(approved_request_id)
+    if portal_draft is None:
+        portal_draft = proposal_store.lookup_portal_draft_by_submission_request_id(
+            approved_request_id
+        )
+    if portal_draft is not None:
+        return portal_draft.draft_id, portal_draft
+
+    evicted_draft_id = proposal_store.lookup_evicted_submission_draft_id(approved_request_id)
+    return evicted_draft_id if evicted_draft_id is not None else approved_request_id, None
 
 
 def _manager_review_linkage_resolution(
@@ -106,29 +160,20 @@ def _exception_linkage_resolution(
 def resolve_expense_linkage(
     proposal_store: ExpenseLinkageStore | None,
     approved_request_id: str,
+    *,
+    auth_context: PlannerAuthContext | None = None,
 ) -> ExpenseLinkageResolution | None:
     if proposal_store is None:
+        return None
+    if auth_context is not None and not _expense_linkage_owner_gate(
+        proposal_store, approved_request_id, auth_context
+    ):
         return None
     manager_review = proposal_store.lookup_manager_review(approved_request_id)
     if manager_review is not None:
         return _manager_review_linkage_resolution(manager_review)
 
-    portal_draft = proposal_store.lookup_portal_draft(approved_request_id)
-    if portal_draft is None:
-        portal_draft = proposal_store.lookup_portal_draft_by_submission_request_id(
-            approved_request_id
-        )
-
-    evicted_draft_id = (
-        proposal_store.lookup_evicted_submission_draft_id(approved_request_id)
-        if portal_draft is None
-        else None
-    )
-    linked_draft_id = (
-        portal_draft.draft_id
-        if portal_draft is not None
-        else (evicted_draft_id if evicted_draft_id is not None else approved_request_id)
-    )
+    linked_draft_id, portal_draft = _lookup_linked_portal_draft(proposal_store, approved_request_id)
 
     exception_resolution = _exception_linkage_resolution(
         proposal_store, linked_draft_id, portal_draft
@@ -156,6 +201,8 @@ def resolve_expense_linkage(
 def validate_expense_linkage(
     proposal_store: ExpenseLinkageStore | None,
     answers: dict[str, object],
+    *,
+    auth_context: PlannerAuthContext | None = None,
 ) -> ExpenseLinkageValidation:
     raw = answers.get("approved_request_id")
     if not isinstance(raw, str) or not raw.strip():
@@ -163,7 +210,11 @@ def validate_expense_linkage(
     if proposal_store is None:
         return ExpenseLinkageValidation()
     approved_request_id = raw.strip()
-    resolution = resolve_expense_linkage(proposal_store, approved_request_id)
+    resolution = resolve_expense_linkage(
+        proposal_store,
+        approved_request_id,
+        auth_context=auth_context,
+    )
     if resolution is None:
         missing_linkage_errors = (
             f"Approved request id '{approved_request_id}' was not found in the "

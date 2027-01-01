@@ -1,5 +1,6 @@
 """Real ASGI/auth/persistence contract for owner-scoped portal receipts."""
 
+import html
 import re
 import threading
 import time
@@ -32,7 +33,11 @@ from travel_plan_permission.policy_api import (
 from travel_plan_permission.security import AuditEventType, Permission
 
 from .portal_postgres_fixtures import configure_resolved_portal_backend
-from .test_http_service import _portal_form_payload, _set_bootstrap_runtime_env
+from .test_http_service import (
+    _expense_form_payload,
+    _portal_form_payload,
+    _set_bootstrap_runtime_env,
+)
 
 BASE = "/api/planner/portal-handoffs"
 RECEIPT_SQLITE_FILENAME = "receipts.sqlite3"
@@ -347,6 +352,131 @@ def test_decision_is_not_reset_by_submission_retry(app_client, decision):
     assert after["decision"] == before["decision"], "retry must preserve the recorded decision"
     assert after["decision_at"] == before["decision_at"]
     assert len(store.list_manager_reviews()) == 1
+
+
+@pytest.mark.parametrize(
+    ("linkage_key", "evict_before_reopen"),
+    [
+        ("review_id", False),
+        ("request_id", False),
+        ("draft_id", False),
+        ("request_id", True),
+    ],
+    ids=["manager-review", "submission-request", "portal-draft", "evicted-submission"],
+)
+def test_expense_portal_approval_access_survives_reopen(
+    linkage_key,
+    evict_before_reopen,
+    tmp_path,
+    monkeypatch,
+) -> None:
+    _set_bootstrap_runtime_env(monkeypatch)
+    configure_resolved_portal_backend(monkeypatch, None)
+    receipt = tmp_path / "receipts" / "hotel-folio.pdf"
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_bytes(b"fixture receipt")
+    monkeypatch.setenv("TPP_RECEIPT_MODE", "local-reference")
+    monkeypatch.setenv("TPP_RECEIPT_ROOT", str(tmp_path))
+
+    store = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+    client = _receipt_client(store)
+    if evict_before_reopen:
+        draft_id = _create_ordinary_draft(client)
+    else:
+        draft_id = prepare(client)["draft_id"]
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=auth()).status_code == 200
+    manager_review = store.lookup_manager_review_for_draft(draft_id)
+    assert manager_review is not None
+    review_id = manager_review.review_id
+    submitted_draft = store.lookup_portal_draft(draft_id)
+    assert submitted_draft is not None and submitted_draft.submission_response is not None
+    linkage_id = {
+        "review_id": review_id,
+        "request_id": submitted_draft.submission_response.request_id,
+        "draft_id": draft_id,
+    }[linkage_key]
+    assert linkage_id
+    assert (
+        client.post(
+            f"/portal/manager/reviews/{review_id}/decision",
+            headers=auth("manager", (Permission.APPROVE,)),
+            data={"action": "approve", "rationale": "Approved for expense linkage test."},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+    approved_review = store.manager_reviews.reviews_by_id[review_id]
+    owner_payload = {
+        **_expense_form_payload(),
+        "approved_request_id": linkage_id,
+        "traveler_name": approved_review.trip_plan.traveler_name,
+        "trip_id": approved_review.trip_plan.trip_id,
+    }
+    owner_save = client.post(
+        "/portal/expenses/review",
+        data=owner_payload,
+        headers=auth(),
+        follow_redirects=False,
+    )
+    assert owner_save.status_code == 303, html.unescape(owner_save.text)
+    expense_draft_id = owner_save.headers["location"].rstrip("/").split("/")[-1]
+    expense_url = f"/portal/expenses/{expense_draft_id}"
+    csv_url = f"{expense_url}/artifacts/expense-csv"
+    xlsx_url = f"{expense_url}/artifacts/expense-xlsx"
+
+    if evict_before_reopen:
+        monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
+        store.save_portal_draft({"traveler_name": "Replacement traveler"})
+        assert store.lookup_portal_draft(draft_id) is None
+        assert store.lookup_evicted_submission_draft_id(linkage_id) == draft_id
+
+    foreign = auth("traveler-b", (Permission.VIEW, Permission.CREATE, Permission.EXPORT))
+    blocked = client.post(
+        "/portal/expenses/review",
+        data={**owner_payload, "traveler_name": "Foreign traveler label"},
+        headers=foreign,
+    )
+    assert blocked.status_code == 400
+    blocked_body = html.unescape(blocked.text)
+    assert (
+        f"Approved request id '{linkage_id}' was not found in the manager-review or "
+        "exception-request stores." in blocked_body
+    )
+    for url in (expense_url, csv_url, xlsx_url):
+        response = client.get(url, headers=foreign)
+        assert response.status_code == 404, url
+
+    store.close()
+    reloaded = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
+    reloaded_client = _receipt_client(reloaded)
+    approver = auth("manager", (Permission.VIEW, Permission.APPROVE))
+    detail = reloaded_client.get(expense_url, headers=approver)
+    assert detail.status_code == 200
+    assert csv_url in detail.text
+
+    finance = auth("finance", (Permission.VIEW, Permission.EXPORT))
+    finance_detail = reloaded_client.get(expense_url, headers=finance)
+    assert finance_detail.status_code == 200
+    assert csv_url in finance_detail.text
+    csv_export = reloaded_client.get(csv_url, headers=finance)
+    assert csv_export.status_code == 200
+    assert csv_export.headers["content-type"].startswith("text/csv")
+
+    for url in (expense_url, csv_url, xlsx_url):
+        response = reloaded_client.get(url, headers=foreign)
+        assert response.status_code == 404, url
+
+    _set_bootstrap_runtime_env(monkeypatch, provider="okta")
+    # A matching subject in another provider does not confer ownership or delegated access.
+    foreign_approver = auth("traveler-a", (Permission.VIEW, Permission.APPROVE), provider="okta")
+    foreign_finance = auth("traveler-a", (Permission.VIEW, Permission.EXPORT), provider="okta")
+    response = reloaded_client.get(expense_url, headers=foreign_approver)
+    assert response.status_code == 404
+    for url in (expense_url, csv_url, xlsx_url):
+        response = reloaded_client.get(url, headers=foreign_finance)
+        assert response.status_code == 404, url
+    reloaded.close()
 
 
 def test_owner_is_identity_not_traveler_name_or_id(app_client):
