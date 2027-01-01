@@ -5,7 +5,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
@@ -2142,7 +2142,9 @@ def test_pre_upgrade_bare_portal_v1_resubmission_preserves_execution_id_and_deci
         reloaded.close()
 
 
-def _shared_legacy_drafts(client, store, subjects=("traveler-a", "traveler-a")):
+def _shared_legacy_drafts(
+    client, store, subjects=("traveler-a", "traveler-a"), *, include_legacy_draft_id=True
+):
     shared_answers = _portal_form_payload()
     draft_ids = [
         _create_ordinary_draft(client, subject=subject, answers=shared_answers)
@@ -2157,11 +2159,14 @@ def _shared_legacy_drafts(client, store, subjects=("traveler-a", "traveler-a")):
     stored_a = store.lookup_submission(draft_a.submission_response.result_payload["execution_id"])
 
     # Rewrite persisted state so both drafts share one pre-upgrade bare "portal-v1" execution.
+    legacy_payload = dict(stored_a.request.payload)
+    if not include_legacy_draft_id:
+        del legacy_payload["draft_id"]
     legacy_request = PlannerProposalSubmissionRequest(
         trip_id=stored_a.request.trip_id,
         proposal_id=stored_a.request.proposal_id,
         proposal_version="portal-v1",
-        payload=dict(stored_a.request.payload),
+        payload=legacy_payload,
     )
     legacy_response = submit_proposal(stored_a.trip_plan, legacy_request)
     legacy_execution = legacy_response.result_payload["execution_id"]
@@ -2282,13 +2287,21 @@ def test_changed_resubmission_recovers_after_draft_response_write_fails(app_clie
     assert refreshed.trip_plan.traveler_name == "Alex Rivera-Smith"
 
 
-def test_surviving_legacy_draft_keeps_evicted_siblings_execution_intact(app_client, monkeypatch):
+@pytest.mark.parametrize("include_legacy_draft_id", [True, False], ids=["attributed", "ambiguous"])
+def test_surviving_legacy_draft_keeps_evicted_siblings_execution_intact(
+    app_client, monkeypatch, tmp_path, include_legacy_draft_id
+):
     client, store = app_client
     evicted, survivor, legacy_execution = _shared_legacy_drafts(
-        client, store, subjects=("traveler-a", "traveler-b")
+        client,
+        store,
+        subjects=("traveler-a", "traveler-b"),
+        include_legacy_draft_id=include_legacy_draft_id,
     )
     original = store.lookup_submission(legacy_execution)
-    assert original.request.payload["draft_id"] == evicted.draft_id
+    assert original.request.payload.get("draft_id") == (
+        evicted.draft_id if include_legacy_draft_id else None
+    )
     monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 2)
     store.save_portal_draft({"traveler_name": "Next traveler"})
     assert store.lookup_portal_draft(evicted.draft_id) is None
@@ -2304,16 +2317,18 @@ def test_surviving_legacy_draft_keeps_evicted_siblings_execution_intact(app_clie
     )
     resubmit = client.post(f"/portal/review/{survivor.draft_id}/submit", headers=auth("traveler-b"))
     assert resubmit.status_code == 200, resubmit.text
-    _planner(client, "traveler-a").poll_status(
-        proposal_id=original.request.proposal_id, execution_id=legacy_execution
-    )
-    assert store.lookup_submission(legacy_execution) == original
-    updated = store.lookup_portal_draft(survivor.draft_id)
-    new_execution = updated.submission_response.result_payload["execution_id"]
-    assert new_execution != legacy_execution
-    rebound = store.lookup_submission(new_execution)
-    assert rebound.portal_binding.draft_id == survivor.draft_id
-    assert rebound.portal_binding.owner == survivor.owner
+
+    with closing(PlannerProposalStore(state_path=_receipt_store_path(tmp_path))) as reopened:
+        _planner(_receipt_client(reopened), "traveler-a").poll_status(
+            proposal_id=original.request.proposal_id, execution_id=legacy_execution
+        )
+        assert reopened.lookup_submission(legacy_execution) == original
+        updated = reopened.lookup_portal_draft(survivor.draft_id)
+        new_execution = updated.submission_response.result_payload["execution_id"]
+        assert new_execution != legacy_execution
+        rebound = reopened.lookup_submission(new_execution)
+        assert rebound.portal_binding.draft_id == survivor.draft_id
+        assert rebound.portal_binding.owner == survivor.owner
 
 
 def test_bound_submission_retry_with_new_timestamp_succeeds_after_lost_draft_response(
