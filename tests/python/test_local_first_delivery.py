@@ -478,12 +478,14 @@ def test_short_notice_approved_advance_booking_exception_report_compliant(
     markup = output.read_text(encoding="utf-8")
     assert '<span class="verdict verdict-COMPLIANT">COMPLIANT</span>' in markup
 
-    _, _, validation_results = renderer.evaluate_plan(payload)
+    _, policy_results, validation_results = renderer.evaluate_plan(payload)
+    assert renderer.verdict_for(policy_results, []) == "COMPLIANT"
+    assert renderer.verdict_for(policy_results, raw_results) == "BLOCKED"
+    assert renderer.verdict_for(policy_results, validation_results) == "COMPLIANT"
     adv_results = [result for result in validation_results if result.code == "ADV-001"]
     assert len(adv_results) == 1
     assert not adv_results[0].is_blocking
     assert "Waived by approved advance_booking exception." in adv_results[0].message
-    assert renderer.verdict_for([], validation_results) == "COMPLIANT"
 
     adv_row = _html_row_for_rule_code(markup, "ADV-001")
     assert 'class="outcome outcome-error">error</td>' in adv_row
