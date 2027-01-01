@@ -12,7 +12,7 @@ import json
 import re
 import subprocess
 import sys
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -136,7 +136,7 @@ def _fixed_evaluation_date(monkeypatch: pytest.MonkeyPatch, today: date) -> None
 
 def _short_notice_proposal_payload(
     evaluation_date: date,
-    exception_status: ExceptionStatus = ExceptionStatus.PENDING,
+    exception_status: ExceptionStatus,
 ) -> dict[str, object]:
     """Internal plan from proposal_submission with three-day notice and an exception request."""
 
@@ -144,23 +144,18 @@ def _short_notice_proposal_payload(
     departure = evaluation_date + timedelta(days=3)
     payload["departure_date"] = departure.isoformat()
     payload["return_date"] = (departure + timedelta(days=2)).isoformat()
+    requested_at = datetime.combine(evaluation_date, time.min, tzinfo=UTC)
     exception = ExceptionRequest(
         type=ExceptionType.ADVANCE_BOOKING,
-        justification=("Urgent invitation received three days prior to the workshop start date."),
+        justification="Urgent invitation received three days prior to the workshop start date.",
         requestor="jordan.lee",
-    ).model_copy(update={"status": exception_status})
-    payload["exception_requests"] = [exception.model_dump(mode="json")]
-    return payload
-
-
-def _approved_advance_booking_payload(evaluation_date: date) -> dict[str, object]:
-    """Short-notice proposal with an approved advance-booking exception on ADV-001 only."""
-
-    payload = _short_notice_proposal_payload(
-        evaluation_date, exception_status=ExceptionStatus.PENDING
+        requested_at=requested_at,
     )
-    exception = ExceptionRequest.model_validate(payload["exception_requests"][0])
-    exception.approve(approver_id="ops.manager")
+    if exception_status == ExceptionStatus.APPROVED:
+        exception.approve(approver_id="ops.manager", timestamp=requested_at + timedelta(hours=1))
+    elif exception_status == ExceptionStatus.REJECTED:
+        exception.reject()
+    assert exception.status == exception_status
     payload["exception_requests"] = [exception.model_dump(mode="json")]
     return payload
 
@@ -172,7 +167,7 @@ def _run_local_report(
     stem: str,
     capsys,
 ) -> tuple[str, str]:
-    """Write payload to disk, render HTML, and return the markup."""
+    """Write payload to disk and return the HTML markup and CLI output."""
 
     source = tmp_path / f"{stem}.json"
     output = tmp_path / f"{stem}.html"
@@ -428,9 +423,12 @@ def test_short_notice_unapproved_exception_matches_planner_and_snapshot(
     assert check_result.status == "fail"
     assert snapshot.policy_status == "fail"
     assert {issue.code for issue in check_result.issues if issue.is_blocking} == {"ADV-001"}
-    assert any(
-        trigger.code == "ADV-001" and trigger.blocking for trigger in snapshot.approval_triggers
-    )
+    assert {
+        (trigger.source, trigger.code) for trigger in snapshot.approval_triggers if trigger.blocking
+    } == {
+        ("validation_rule", "ADV-001"),
+        ("exception_request", ExceptionType.ADVANCE_BOOKING.value),
+    }
 
     markup, cli_line = _run_local_report(
         renderer, payload, tmp_path, f"short-notice-{exception_status.value}", capsys
@@ -449,7 +447,7 @@ def test_short_notice_approved_advance_booking_exception_report_compliant(
 
     evaluation_date = date(2026, 1, 15)
     _fixed_evaluation_date(monkeypatch, evaluation_date)
-    payload = _approved_advance_booking_payload(evaluation_date)
+    payload = _short_notice_proposal_payload(evaluation_date, ExceptionStatus.APPROVED)
 
     plan = load_trip_plan_input(payload).plan
     validator = PolicyValidator.from_runtime_config()
@@ -460,6 +458,13 @@ def test_short_notice_approved_advance_booking_exception_report_compliant(
     snapshot = get_policy_snapshot(plan)
     assert check_result.status == "pass"
     assert snapshot.policy_status == "pass"
+    assert not any(trigger.blocking for trigger in snapshot.approval_triggers)
+    assert any(
+        trigger.source == "validation_rule"
+        and trigger.code == "ADV-001"
+        and "Waived by approved advance_booking exception." in trigger.summary
+        for trigger in snapshot.approval_triggers
+    )
 
     markup, cli_line = _run_local_report(
         renderer, payload, tmp_path, "short-notice-approved", capsys
@@ -487,7 +492,7 @@ def test_short_notice_approved_without_fare_evidence_stays_blocked(
 
     evaluation_date = date(2026, 1, 15)
     _fixed_evaluation_date(monkeypatch, evaluation_date)
-    payload = _approved_advance_booking_payload(evaluation_date)
+    payload = _short_notice_proposal_payload(evaluation_date, ExceptionStatus.APPROVED)
     del payload["fare_evidence_attached"]
 
     plan = load_trip_plan_input(payload).plan
@@ -517,7 +522,7 @@ def test_render_policy_report_evaluate_plan_uses_apply_exception_waivers(
 
     evaluation_date = date(2026, 1, 15)
     _fixed_evaluation_date(monkeypatch, evaluation_date)
-    payload = _approved_advance_booking_payload(evaluation_date)
+    payload = _short_notice_proposal_payload(evaluation_date, ExceptionStatus.APPROVED)
     waiver_helper = Mock(wraps=exception_waivers.apply_exception_waivers)
     monkeypatch.setattr(exception_waivers, "apply_exception_waivers", waiver_helper)
     renderer = _load_module()
