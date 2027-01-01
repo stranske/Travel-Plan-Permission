@@ -106,6 +106,38 @@ def test_append_reuses_published_snapshot_and_rejects_timestamp_collision(tmp_pa
     assert reopened.load_trip_snapshots(plan.trip_id) == [snapshot]
 
 
+@pytest.mark.parametrize("matching_content", [True, False])
+def test_append_verifies_snapshot_published_by_concurrent_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matching_content: bool
+) -> None:
+    store = ValidationSnapshotStore(base_path=tmp_path / "snapshots")
+    plan = _plan()
+    snapshot = snapshot_from_plan(plan, results=[], policy_version="original")
+    competing_snapshot = snapshot_from_plan(
+        plan,
+        results=[],
+        policy_version=snapshot.policy_version if matching_content else "different",
+        timestamp=snapshot.timestamp,
+    )
+    staged_by_competitor = ValidationSnapshotStore(tmp_path / "competing").append(
+        competing_snapshot
+    )
+    hardlink_to = Path.hardlink_to
+
+    def publish_competing_snapshot(target: Path, staged: Path) -> None:
+        hardlink_to(target, staged_by_competitor)
+        hardlink_to(target, staged)
+
+    monkeypatch.setattr(Path, "hardlink_to", publish_competing_snapshot)
+
+    if matching_content:
+        assert store.load_snapshot(store.append(snapshot)) == snapshot
+    else:
+        with pytest.raises(FileExistsError, match="Snapshot file exists with different content"):
+            store.append(snapshot)
+    assert store.load_trip_snapshots(plan.trip_id) == [competing_snapshot]
+
+
 def test_snapshot_store_requires_configured_directory(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv(SNAPSHOT_DIR_ENV_VAR, raising=False)
