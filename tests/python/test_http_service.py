@@ -1569,9 +1569,8 @@ def test_snapshot_route_returns_bad_request_for_contract_mismatch(
     lookup_payload = lookup.json()
     assert lookup_payload["policy_status"] == baseline_payload["policy_status"]
     assert lookup_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
-    assert (
-        store.lookup_trip_plan(trip_id).model_dump(mode="json")
-        == baseline_plan.model_dump(mode="json")
+    assert store.lookup_trip_plan(trip_id).model_dump(mode="json") == baseline_plan.model_dump(
+        mode="json"
     )
 
     store.close()
@@ -1586,9 +1585,8 @@ def test_snapshot_route_returns_bad_request_for_contract_mismatch(
     reopened_payload = lookup_after_reopen.json()
     assert reopened_payload["policy_status"] == baseline_payload["policy_status"]
     assert reopened_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
-    assert (
-        reopened.lookup_trip_plan(trip_id).model_dump(mode="json")
-        == baseline_plan.model_dump(mode="json")
+    assert reopened.lookup_trip_plan(trip_id).model_dump(mode="json") == baseline_plan.model_dump(
+        mode="json"
     )
 
 

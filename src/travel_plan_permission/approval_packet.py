@@ -237,11 +237,9 @@ def build_approval_packet(
 
     history = tuple(approval_history or trip_plan.approval_history)
     total_cost = sum(costs.values(), Decimal("0"))
-    if (
-        not using_estimated_fallback
-        and total_cost.quantize(Decimal("0.01"))
-        != trip_plan.estimated_cost.quantize(Decimal("0.01"))
-    ):
+    if not using_estimated_fallback and total_cost.quantize(
+        Decimal("0.01")
+    ) != trip_plan.estimated_cost.quantize(Decimal("0.01")):
         breakdown_source = (
             "cost_breakdown override" if cost_breakdown is not None else "trip expense_breakdown"
         )
