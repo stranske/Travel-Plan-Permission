@@ -1964,7 +1964,7 @@ def test_expense_routes_enforce_permissions(monkeypatch, permissions) -> None:
         before = store._serialize_state()
         invalid = {**_expense_form_payload(), "approved_request_id": "unknown-request"}
         response = client.post("/portal/expenses/review", data=invalid, headers=headers)
-        assert response.status_code == 400
+        assert response.status_code == 404
         assert "was not found" in response.text
         assert store._serialize_state() == before
     if permissions is not None and Permission.EXPORT in permissions:
@@ -1996,15 +1996,21 @@ def test_expense_portal_form_renders() -> None:
     assert "req-" in response.text
 
 
+@pytest.mark.parametrize("approved_request_id", ["REQ-410", "REQ-UNKNOWN"])
 def test_expense_portal_400_rerender_preserves_submitted_currency(
     expense_auth_header,
+    approved_request_id: str,
 ) -> None:
     store = PlannerProposalStore()
     _seed_manager_review(store)
     client = TestClient(create_app(store), headers=expense_auth_header)
 
     for submitted, expected in (("eur", "EUR"), ("jpy", "JPY")):
-        payload = {**_expense_form_payload(), "expense_currency": submitted}
+        payload = {
+            **_expense_form_payload(),
+            "expense_currency": submitted,
+            "approved_request_id": approved_request_id,
+        }
         del payload["traveler_name"]
 
         response = client.post("/portal/expenses/review", data=payload)
@@ -2568,7 +2574,7 @@ def test_expense_portal_blocks_export_when_approved_request_id_unknown(
 
     response = client.post("/portal/expenses/review", data=payload)
 
-    assert response.status_code == 400
+    assert response.status_code == 404
     assert (
         "Approved request id 'REQ-410' was not found in the manager-review or "
         "exception-request stores." in html.unescape(response.text)
@@ -2578,16 +2584,21 @@ def test_expense_portal_blocks_export_when_approved_request_id_unknown(
 
 def test_expense_linkage_accepts_submission_request_id_and_displays_review_id(
     monkeypatch,
-    expense_auth_header,
+    tmp_path,
 ) -> None:
+    receipt = tmp_path / "receipts" / "hotel-folio.pdf"
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_bytes(b"fixture receipt")
+    monkeypatch.setenv("TPP_RECEIPT_MODE", "local-reference")
+    monkeypatch.setenv("TPP_RECEIPT_ROOT", str(tmp_path))
     _set_bootstrap_runtime_env(monkeypatch)
     store = PlannerProposalStore()
     traveler_header = _bootstrap_auth_header(
         subject="traveler",
-        permissions=(Permission.CREATE,),
+        permissions=(Permission.VIEW, Permission.CREATE, Permission.EXPORT),
     )
     portal_client = TestClient(create_app(store))
-    expense_client = TestClient(create_app(store), headers=expense_auth_header)
+    expense_client = TestClient(create_app(store), headers=traveler_header)
 
     draft_id, _location = _create_portal_draft(portal_client, headers=traveler_header)
     submit = portal_client.post(
@@ -2646,7 +2657,7 @@ def test_expense_linkage_accepts_submission_request_id_and_displays_review_id(
         assert "Download CSV" in response.text
 
     unknown = expense_client.post("/portal/expenses/review", data=expense_payload("REQ-999"))
-    assert unknown.status_code == 400
+    assert unknown.status_code == 404
     assert (
         "Approved request id 'REQ-999' was not found in the manager-review or "
         "exception-request stores." in html.unescape(unknown.text)
@@ -2747,6 +2758,305 @@ def test_expense_portal_blocks_export_when_manager_denies_despite_approved_excep
     )
 
 
+def test_expense_portal_cross_subject_blocks_foreign_owned_request_linkage(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    receipt = tmp_path / "receipts" / "hotel-folio.pdf"
+    receipt.parent.mkdir()
+    receipt.write_bytes(b"fixture receipt")
+    monkeypatch.setenv("TPP_RECEIPT_MODE", "local-reference")
+    monkeypatch.setenv("TPP_RECEIPT_ROOT", str(tmp_path))
+    _set_bootstrap_runtime_env(monkeypatch)
+
+    store = PlannerProposalStore()
+    owner_a = _bootstrap_auth_header(
+        subject="traveler-a",
+        permissions=(Permission.VIEW, Permission.CREATE, Permission.EXPORT),
+    )
+    subject_b = _bootstrap_auth_header(
+        subject="traveler-b",
+        permissions=(Permission.VIEW, Permission.CREATE, Permission.EXPORT),
+    )
+    portal_draft = store.save_portal_draft(
+        {"traveler_name": "Owned Traveler", "trip_id": "TRIP-OWNED"},
+        owner=http_service.PortalDraftOwner(
+            owner_mode="bootstrap-token",
+            owner_provider="google",
+            owner_subject="traveler-a",
+            owner_namespace="google",
+        ),
+    )
+    review_id = "REQ-OWNED-SECRET"
+    _seed_manager_review(
+        store,
+        review_id=review_id,
+        draft_id=portal_draft.draft_id,
+        traveler_name="Owned Traveler",
+        trip_id="TRIP-OWNED",
+    )
+    client_b = TestClient(create_app(store), headers=subject_b)
+    client_a = TestClient(create_app(store), headers=owner_a)
+
+    peer_payload = {
+        **_expense_form_payload(),
+        "traveler_name": "Wrong traveler",
+        "trip_id": "TRIP-WRONG",
+    }
+    unknown_id = "REQ-NOT-REAL"
+    unknown = client_b.post(
+        "/portal/expenses/review",
+        data={**peer_payload, "approved_request_id": unknown_id},
+    )
+    foreign = client_b.post(
+        "/portal/expenses/review",
+        data={**peer_payload, "approved_request_id": review_id},
+    )
+
+    assert unknown.status_code == 404
+    assert foreign.status_code == 404
+    assert foreign.text.replace(review_id, unknown_id) == unknown.text
+    foreign_body = html.unescape(foreign.text)
+    assert (
+        f"Approved request id '{review_id}' was not found in the manager-review or "
+        "exception-request stores." in foreign_body
+    )
+    assert "Owned Traveler" not in foreign_body
+    assert "TRIP-OWNED" not in foreign_body
+    assert not store.expense_drafts_by_id
+
+    owner_payload = {
+        **_expense_form_payload(),
+        "approved_request_id": review_id,
+        "traveler_name": "Owned Traveler",
+        "trip_id": "TRIP-OWNED",
+    }
+    owner_save = client_a.post(
+        "/portal/expenses/review", data=owner_payload, follow_redirects=False
+    )
+    assert owner_save.status_code == 303, owner_save.text
+    expense_draft_id = owner_save.headers["location"].rstrip("/").split("/")[-1]
+
+    assert client_b.get(f"/portal/expenses/{expense_draft_id}").status_code == 404
+    assert (
+        client_b.get(f"/portal/expenses/{expense_draft_id}/artifacts/expense-csv").status_code
+        == 404
+    )
+    assert (
+        client_b.get(f"/portal/expenses/{expense_draft_id}/artifacts/expense-xlsx").status_code
+        == 404
+    )
+
+
+def test_finance_export_visibility_is_limited_to_expenses(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    receipt = tmp_path / "receipts" / "hotel-folio.pdf"
+    receipt.parent.mkdir()
+    receipt.write_bytes(b"fixture receipt")
+    monkeypatch.setenv("TPP_RECEIPT_MODE", "local-reference")
+    monkeypatch.setenv("TPP_RECEIPT_ROOT", str(tmp_path))
+    _set_bootstrap_runtime_env(monkeypatch)
+
+    store = PlannerProposalStore()
+    owner_a = _bootstrap_auth_header(
+        subject="traveler-a",
+        permissions=(Permission.VIEW, Permission.CREATE, Permission.EXPORT),
+    )
+    finance_export = _bootstrap_auth_header(
+        subject="finance-export",
+        permissions=(Permission.VIEW, Permission.EXPORT),
+    )
+    client_a = TestClient(create_app(store), headers=owner_a)
+    portal_draft_id, _ = _create_portal_draft(
+        client_a,
+        payload={**_portal_form_payload(), "traveler_name": "Owned Traveler"},
+    )
+    review_id = "REQ-FINANCE-EXPORT"
+    _seed_manager_review(
+        store,
+        review_id=review_id,
+        draft_id=portal_draft_id,
+        traveler_name="Owned Traveler",
+        trip_id="TRIP-OWNED",
+    )
+    finance_client = TestClient(create_app(store), headers=finance_export)
+
+    owner_payload = {
+        **_expense_form_payload(),
+        "approved_request_id": review_id,
+        "traveler_name": "Owned Traveler",
+        "trip_id": "TRIP-OWNED",
+    }
+    owner_save = client_a.post(
+        "/portal/expenses/review", data=owner_payload, follow_redirects=False
+    )
+    assert owner_save.status_code == 303, owner_save.text
+    expense_draft_id = owner_save.headers["location"].rstrip("/").split("/")[-1]
+
+    assert finance_client.get(f"/portal/expenses/{expense_draft_id}").status_code == 200
+    csv_export = finance_client.get(
+        f"/portal/expenses/{expense_draft_id}/artifacts/expense-csv",
+    )
+    assert csv_export.status_code == 200
+    assert csv_export.headers["content-type"].startswith("text/csv")
+
+    queue_url = "/portal/manager/reviews"
+    assert review_id in client_a.get(queue_url).text
+    queue = finance_client.get(queue_url)
+    assert queue.status_code == 200
+    assert review_id not in queue.text
+    assert "Owned Traveler" not in queue.text
+
+    for url in (
+        f"{queue_url}/{review_id}",
+        f"/portal/review/{portal_draft_id}",
+        f"/portal/review/{portal_draft_id}/artifacts/itinerary",
+    ):
+        assert client_a.get(url).status_code == 200, url
+        assert finance_client.get(url).status_code == 404, url
+
+
+def test_expense_portal_same_namespace_approver_reads_foreign_owned_draft(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    receipt = tmp_path / "receipts" / "hotel-folio.pdf"
+    receipt.parent.mkdir()
+    receipt.write_bytes(b"fixture receipt")
+    monkeypatch.setenv("TPP_RECEIPT_MODE", "local-reference")
+    monkeypatch.setenv("TPP_RECEIPT_ROOT", str(tmp_path))
+    _set_bootstrap_runtime_env(monkeypatch)
+
+    store = PlannerProposalStore()
+    owner_a = _bootstrap_auth_header(
+        subject="traveler-a",
+        permissions=(Permission.VIEW, Permission.CREATE, Permission.EXPORT),
+    )
+    namespace_approver = _bootstrap_auth_header(
+        subject="manager-approver",
+        permissions=(Permission.VIEW, Permission.APPROVE),
+    )
+    portal_draft = store.save_portal_draft(
+        {"traveler_name": "Owned Traveler", "trip_id": "TRIP-OWNED"},
+        owner=http_service.PortalDraftOwner(
+            owner_mode="bootstrap-token",
+            owner_provider="google",
+            owner_subject="traveler-a",
+            owner_namespace="google",
+        ),
+    )
+    review_id = "REQ-NAMESPACE-APPROVER"
+    _seed_manager_review(
+        store,
+        review_id=review_id,
+        draft_id=portal_draft.draft_id,
+        traveler_name="Owned Traveler",
+        trip_id="TRIP-OWNED",
+    )
+    client_a = TestClient(create_app(store), headers=owner_a)
+    approver_client = TestClient(create_app(store), headers=namespace_approver)
+
+    owner_payload = {
+        **_expense_form_payload(),
+        "approved_request_id": review_id,
+        "traveler_name": "Owned Traveler",
+        "trip_id": "TRIP-OWNED",
+    }
+    owner_save = client_a.post(
+        "/portal/expenses/review", data=owner_payload, follow_redirects=False
+    )
+    assert owner_save.status_code == 303, owner_save.text
+    expense_draft_id = owner_save.headers["location"].rstrip("/").split("/")[-1]
+
+    assert approver_client.get(f"/portal/expenses/{expense_draft_id}").status_code == 200
+
+
+def test_expense_portal_legacy_unowned_draft_keeps_shared_lookup_and_export(
+    expense_auth_header,
+) -> None:
+    """Unowned expense drafts predate owner scoping and must stay readable across callers."""
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    legacy_draft = store.save_expense_draft(_expense_form_payload())
+    assert legacy_draft.owner is None
+
+    owner_client = TestClient(create_app(store), headers=expense_auth_header)
+    peer_header = _bootstrap_auth_header(
+        subject="peer-expense-accountant",
+        permissions=(Permission.VIEW, Permission.EXPORT),
+    )
+    peer_client = TestClient(create_app(store), headers=peer_header)
+
+    assert owner_client.get(f"/portal/expenses/{legacy_draft.draft_id}").status_code == 200
+    assert peer_client.get(f"/portal/expenses/{legacy_draft.draft_id}").status_code == 200
+    csv_export = peer_client.get(
+        f"/portal/expenses/{legacy_draft.draft_id}/artifacts/expense-csv",
+    )
+    assert csv_export.status_code == 200
+    assert csv_export.headers["content-type"].startswith("text/csv")
+
+
+def test_expense_portal_legacy_unowned_draft_linked_to_owned_review_keeps_export(
+    expense_auth_header,
+) -> None:
+    """Drafts saved before owner scoping can link to a review that already had an owner."""
+    store = PlannerProposalStore()
+    portal_draft = store.save_portal_draft(
+        {"traveler_name": "Alex Rivera", "trip_id": "TRIP-410"},
+        owner=http_service.PortalDraftOwner(
+            owner_mode="bootstrap-token",
+            owner_provider="google",
+            owner_subject="traveler-a",
+            owner_namespace="google",
+        ),
+    )
+    _seed_manager_review(store, draft_id=portal_draft.draft_id)
+    legacy_draft = store.save_expense_draft(_expense_form_payload())
+    peer_client = TestClient(create_app(store), headers=expense_auth_header)
+    detail_url = f"/portal/expenses/{legacy_draft.draft_id}"
+    csv_url = f"{detail_url}/artifacts/expense-csv"
+
+    detail = peer_client.get(detail_url)
+    assert detail.status_code == 200
+    assert csv_url in detail.text
+    csv_export = peer_client.get(csv_url)
+    assert csv_export.status_code == 200, csv_export.text
+    assert csv_export.headers["content-type"].startswith("text/csv")
+
+    # The legacy read path does not let the same peer link a new expense to that review.
+    resubmitted = peer_client.post("/portal/expenses/review", data=_expense_form_payload())
+    assert resubmitted.status_code == 404
+    assert "was not found in the manager-review" in html.unescape(resubmitted.text)
+    assert list(store.expense_drafts_by_id) == [legacy_draft.draft_id]
+
+
+def test_expense_portal_static_token_submission_is_saved_without_an_owner(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """The shared service token has no individual identity to record, but may still submit."""
+    receipt = tmp_path / "receipts" / "hotel-folio.pdf"
+    receipt.parent.mkdir()
+    receipt.write_bytes(b"fixture receipt")
+    monkeypatch.setenv("TPP_RECEIPT_MODE", "local-reference")
+    monkeypatch.setenv("TPP_RECEIPT_ROOT", str(tmp_path))
+    _set_runtime_env(monkeypatch)
+    store = PlannerProposalStore()
+    _seed_manager_review(store)
+    client = TestClient(create_app(store), headers=AUTH_HEADER)
+
+    saved = client.post(
+        "/portal/expenses/review", data=_expense_form_payload(), follow_redirects=False
+    )
+
+    assert saved.status_code == 303, saved.text
+    (draft,) = store.expense_drafts_by_id.values()
+    assert draft.owner is None
+    assert client.get(saved.headers["location"]).status_code == 200
+
+
 def test_expense_portal_blocks_export_when_traveler_name_mismatch(
     expense_auth_header,
 ) -> None:
@@ -2768,7 +3078,16 @@ def test_expense_portal_blocks_export_when_trip_id_mismatch(
     expense_auth_header,
 ) -> None:
     store = PlannerProposalStore()
-    _seed_manager_review(store, trip_id="TRIP-OTHER")
+    portal_draft = store.save_portal_draft(
+        {"traveler_name": "Alex Rivera", "trip_id": "TRIP-OTHER"},
+        owner=http_service.PortalDraftOwner(
+            owner_mode="bootstrap-token",
+            owner_provider="google",
+            owner_subject="expense-operator",
+            owner_namespace="google",
+        ),
+    )
+    _seed_manager_review(store, draft_id=portal_draft.draft_id, trip_id="TRIP-OTHER")
     client = TestClient(create_app(store), headers=expense_auth_header)
 
     response = client.post("/portal/expenses/review", data=_expense_form_payload())
@@ -5457,7 +5776,13 @@ def test_expense_review_state_survives_restart(expense_auth_header, tmp_path) ->
 def test_expense_drafts_round_trip_serialize_and_load(tmp_path) -> None:
     state_path = tmp_path / "portal-runtime-state.sqlite3"
     first_store = PlannerProposalStore(state_path=state_path)
-    draft = first_store.save_expense_draft(_expense_form_payload())
+    verified_owner = http_service.PortalDraftOwner(
+        owner_mode="bootstrap-token",
+        owner_provider="google",
+        owner_subject="traveler-a",
+        owner_namespace="google",
+    )
+    draft = first_store.save_expense_draft(_expense_form_payload(), owner=verified_owner)
     first_store.cache_expense_artifacts(
         draft.draft_id,
         {
@@ -5474,6 +5799,9 @@ def test_expense_drafts_round_trip_serialize_and_load(tmp_path) -> None:
         restored_store._serialize_state()["expense_drafts_by_id"]
         == first_store._serialize_state()["expense_drafts_by_id"]
     )
+    reloaded = restored_store.lookup_expense_draft(draft.draft_id)
+    assert reloaded is not None
+    assert reloaded.owner == verified_owner
 
 
 @pytest.fixture(
