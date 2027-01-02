@@ -4757,6 +4757,14 @@ def test_oidc_finance_exception_queue_and_decision_redirect(monkeypatch, tmp_pat
         ExceptionStatus.PENDING
     )
 
+    with monkeypatch.context() as invalid_config:
+        invalid_config.setenv(EXCEPTION_TIER_ENTITLEMENT_ENV_VAR, "not JSON")
+        unavailable = client.get(queue_path, headers=finance)
+        assert unavailable.status_code == 200
+        assert "Exception approval tiers are misconfigured." in unavailable.text
+        assert "/portal/admin/exceptions/" not in unavailable.text
+        assert store.list_audit_events() == audit_before
+
     for path in (
         f"{queue_path}/{review.review_id}",
         f"/portal/review/{draft_id}",

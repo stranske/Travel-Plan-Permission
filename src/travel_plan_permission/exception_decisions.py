@@ -167,8 +167,8 @@ def authorize_exception_namespace(
 def pending_finance_exceptions(
     proposal_store: PlannerProposalStore,
     auth_context: PlannerAuthContext,
-) -> list[dict[str, object]]:
-    """Project actionable finance exceptions without changing routing or auditing denials."""
+) -> list[dict[str, object]] | None:
+    """Project actionable finance exceptions, or return None for invalid entitlements."""
 
     if not (
         auth_context.auth_mode is PlannerAuthMode.OIDC
@@ -179,7 +179,7 @@ def pending_finance_exceptions(
     try:
         entitlements = ExceptionTierEntitlements.from_env()
     except ExceptionTierEntitlementError:
-        return []
+        return None
 
     entries: list[dict[str, object]] = []
     now = datetime.now(UTC)

@@ -88,7 +88,12 @@
           </div>
         {% endif %}
       </section>
-      {% if finance_exceptions %}
+      {% if finance_exceptions is none %}
+        <section class="panel list" aria-labelledby="finance-exceptions-heading">
+          <h2 id="finance-exceptions-heading">Pending exception decisions</h2>
+          <p role="alert">Exception approval tiers are misconfigured. Contact your portal administrator.</p>
+        </section>
+      {% elif finance_exceptions %}
         <section class="panel list" aria-labelledby="finance-exceptions-heading">
           <h2 id="finance-exceptions-heading">Pending exception decisions</h2>
           {% for entry in finance_exceptions %}

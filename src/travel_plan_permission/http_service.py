@@ -1619,7 +1619,7 @@ def _expense_template_context(
 def _manager_review_queue_context(
     request: Request,
     reviews: list[ReviewRequest],
-    finance_exceptions: list[dict[str, object]],
+    finance_exceptions: list[dict[str, object]] | None,
 ) -> dict[str, object]:
     return {
         "request": request,
