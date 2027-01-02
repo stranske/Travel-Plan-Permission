@@ -412,6 +412,31 @@ class PortalReceiptStoreMixin:
         return store.cache_portal_artifacts(source.draft_id, artifacts)
 
     @_serialized_store_operation
+    def record_portal_submission(
+        self,
+        draft_id: str,
+        response: PlannerProposalOperationResponse,
+    ) -> PortalDraft | None:
+        """Persist the latest submission result for a saved portal draft."""
+
+        store = cast("PlannerProposalStore", self)
+        draft = store.portal_drafts_by_id.get(draft_id)
+        if draft is None:
+            return None
+        updated = replace(
+            draft,
+            updated_at=datetime.now(UTC),
+            submission_response=response.model_copy(deep=True),
+        )
+        store.portal_drafts_by_id[draft_id] = updated
+        try:
+            store._persist_state(refresh=False)
+        except Exception:
+            store.portal_drafts_by_id[draft_id] = draft
+            raise
+        return updated
+
+    @_serialized_store_operation
     def complete_portal_submission(
         self,
         review: PortalReviewState,

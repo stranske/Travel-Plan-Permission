@@ -770,30 +770,6 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         return updated
 
     @_serialized_store_operation
-    def record_portal_submission(
-        self,
-        draft_id: str,
-        response: PlannerProposalOperationResponse,
-    ) -> PortalDraft | None:
-        """Persist the latest submission result for a saved portal draft."""
-
-        draft = self.portal_drafts_by_id.get(draft_id)
-        if draft is None:
-            return None
-        updated = replace(
-            draft,
-            updated_at=datetime.now(UTC),
-            submission_response=response.model_copy(deep=True),
-        )
-        self.portal_drafts_by_id[draft_id] = updated
-        try:
-            self._persist_state(refresh=False)
-        except Exception:
-            self.portal_drafts_by_id[draft_id] = draft
-            raise
-        return updated
-
-    @_serialized_store_operation
     def lookup_portal_draft(self, draft_id: str) -> PortalDraft | None:
         """Return a previously stored portal draft by identifier."""
 

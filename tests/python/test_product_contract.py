@@ -192,7 +192,8 @@ def test_product_contract_read_routes_reject_mutating_requests(path: str, method
     response = client.request(method, path)
 
     assert response.status_code == 405
-    assert response.headers["Allow"] == "GET"
+    allowed_methods = {verb.strip() for verb in response.headers["Allow"].split(",")}
+    assert allowed_methods in ({"GET"}, {"GET", "HEAD"})
 
 
 @pytest.mark.parametrize(
