@@ -337,11 +337,7 @@ class TravelPlanPermissionClient:
         if proposal_status is not None:
             status_trip_id = proposal_status.trip_id
             status_proposal_version = proposal_status.proposal_version
-            if (
-                trip_id is not None
-                and status_trip_id is not None
-                and trip_id != status_trip_id
-            ):
+            if trip_id is not None and status_trip_id is not None and trip_id != status_trip_id:
                 _raise_linkage_error("proposal status", payload)
             if (
                 proposal_version is not None

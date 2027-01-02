@@ -497,6 +497,67 @@ def test_expense_portal_approval_access_survives_reopen(
     reloaded.close()
 
 
+def test_evicted_pre_binding_approval_keeps_its_draft_owner(app_client, monkeypatch, tmp_path):
+    """Approvals submitted before execution bindings existed stay owned after eviction."""
+    client, store = app_client
+    draft_id = _create_ordinary_draft(client)
+    assert client.post(f"/portal/review/{draft_id}/submit", headers=auth()).status_code == 200
+    review = store.lookup_manager_review_for_draft(draft_id)
+    submission = store.lookup_portal_draft(draft_id).submission_response
+    execution = submission.result_payload["execution_id"]
+    store.proposals_by_execution_id[execution] = replace(
+        store.lookup_submission(execution), portal_binding=None
+    )
+    store._persist_state()
+    manager = auth("manager", (Permission.VIEW, Permission.APPROVE))
+    review_url = f"/portal/manager/reviews/{review.review_id}"
+    decision = client.post(
+        f"{review_url}/decision",
+        headers=manager,
+        data={"action": "approve", "rationale": "Approved before eviction."},
+        follow_redirects=False,
+    )
+    assert decision.status_code == 303, decision.text
+
+    monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
+    store.save_portal_draft({"traveler_name": "Replacement traveler"})
+    assert store.lookup_portal_draft(draft_id) is None
+    assert store.lookup_portal_binding_for_draft(draft_id) is None
+
+    foreign = auth("traveler-b", (Permission.VIEW, Permission.CREATE, Permission.EXPORT))
+    mismatched = {
+        **_expense_form_payload(),
+        "traveler_name": "Foreign traveler label",
+        "trip_id": "TRIP-FOREIGN",
+    }
+    with closing(PlannerProposalStore(state_path=_receipt_store_path(tmp_path))) as reopened:
+        reopened_client = _receipt_client(reopened)
+
+        def link(linkage_id, headers):
+            return reopened_client.post(
+                "/portal/expenses/review",
+                data={**mismatched, "approved_request_id": linkage_id},
+                headers=headers,
+            )
+
+        unknown = link("REQ-UNKNOWN", foreign)
+        assert unknown.status_code == 404
+        for linkage_id in (submission.request_id, draft_id, review.review_id):
+            blocked = link(linkage_id, foreign)
+            assert blocked.status_code == 404, linkage_id
+            assert blocked.text.replace(linkage_id, "REQ-UNKNOWN") == unknown.text
+            # The owner still resolves the approval and sees the mismatch details.
+            owned = link(linkage_id, auth())
+            assert owned.status_code == 400, linkage_id
+            assert review.trip_plan.trip_id in html.unescape(owned.text)
+
+        assert reopened_client.get(review_url, headers=foreign).status_code == 404
+        queue = reopened_client.get("/portal/manager/reviews", headers=foreign)
+        assert review.review_id not in queue.text
+        for headers in (auth(), manager):
+            assert reopened_client.get(review_url, headers=headers).status_code == 200
+
+
 def test_owner_is_identity_not_traveler_name_or_id(app_client):
     client, _ = app_client
     prepared = prepare(client)

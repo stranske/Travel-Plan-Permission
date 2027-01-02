@@ -28,6 +28,7 @@ from .security import (
 
 __all__ = [
     "authorize_exception_tier",
+    "entitled_exception_level",
     "routed_exception_level",
 ]
 
@@ -58,6 +59,19 @@ def _load_entitlements() -> ExceptionTierEntitlements:
         ) from exc
 
 
+def entitled_exception_level(
+    auth_context: PlannerAuthContext,
+    exception: ExceptionRequest,
+    entitlements: ExceptionTierEntitlements,
+) -> ExceptionApprovalLevel | None:
+    """Return the routed level if the authenticated subject may decide it."""
+
+    required_level = routed_exception_level(exception)
+    if entitlements.permits(auth_context.subject, required_level):
+        return required_level
+    return None
+
+
 def authorize_exception_tier(
     auth_context: PlannerAuthContext,
     exception: ExceptionRequest,
@@ -75,11 +89,12 @@ def authorize_exception_tier(
     as ``actor_role`` or a posted ``actor_id`` are never consulted.
     """
 
-    required_level = routed_exception_level(exception)
     entitlements = _load_entitlements()
-    if entitlements.permits(auth_context.subject, required_level):
-        return required_level
+    entitled_level = entitled_exception_level(auth_context, exception, entitlements)
+    if entitled_level is not None:
+        return entitled_level
 
+    required_level = routed_exception_level(exception)
     granted = entitlements.highest_tier(auth_context.subject)
     security.audit_log.record(
         event_type=AuditEventType.EXCEPTION,

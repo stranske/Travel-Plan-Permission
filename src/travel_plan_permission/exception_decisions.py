@@ -7,10 +7,22 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, Request, status
 
-from .models import ExceptionRequest, InvalidExceptionTransition
-from .planner_auth import PlannerAuthContext
-from .portal_receipts import identity_namespace, portal_draft_visible
-from .security import AuditEventType, Permission
+from .exception_authority import entitled_exception_level
+from .models import ExceptionRequest, ExceptionStatus, InvalidExceptionTransition
+from .persistence.operations import serialized_store_operation
+from .planner_auth import PlannerAuthContext, PlannerAuthMode
+from .portal_receipts import (
+    _is_finance_exporter,
+    _same_owner_namespace,
+    portal_draft_visible,
+    review_visible,
+)
+from .security import (
+    AuditEventType,
+    ExceptionTierEntitlementError,
+    ExceptionTierEntitlements,
+    Permission,
+)
 
 if TYPE_CHECKING:
     from .http_service import PlannerProposalStore
@@ -144,19 +156,57 @@ def authorize_exception_namespace(
 
     draft = proposal_store.lookup_portal_draft(draft_id)
     owner_record = (draft.receipt_binding or draft.owner) if draft is not None else None
-    if owner_record is not None and (
-        owner_record.owner_mode,
-        owner_record.owner_provider,
-        owner_record.owner_namespace,
-    ) != (
-        auth_context.auth_mode.value,
-        auth_context.provider,
-        identity_namespace(auth_context),
-    ):
+    if owner_record is not None and not _same_owner_namespace(owner_record, auth_context):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Exception request not found.",
         )
+
+
+@serialized_store_operation
+def pending_finance_exceptions(
+    proposal_store: PlannerProposalStore,
+    auth_context: PlannerAuthContext,
+) -> list[dict[str, object]] | None:
+    """Project actionable finance exceptions, or return None for invalid entitlements."""
+
+    if not (
+        auth_context.auth_mode is PlannerAuthMode.OIDC
+        and _is_finance_exporter(auth_context)
+        and auth_context.can(Permission.APPROVE)
+    ):
+        return []
+    try:
+        entitlements = ExceptionTierEntitlements.from_env()
+    except ExceptionTierEntitlementError:
+        return None
+
+    entries: list[dict[str, object]] = []
+    now = datetime.now(UTC)
+    for draft_id, requests in proposal_store.exception_requests_by_draft_id.items():
+        draft = proposal_store.portal_drafts_by_id.get(draft_id)
+        owner = (draft.receipt_binding or draft.owner) if draft is not None else None
+        if owner is None or not _same_owner_namespace(owner, auth_context):
+            continue
+        for index, exception in enumerate(requests):
+            if exception.status not in (ExceptionStatus.PENDING, ExceptionStatus.ESCALATED):
+                continue
+            # The POST will apply any due escalation again under its operation lock.
+            routed = exception.model_copy()
+            routed.escalate_if_overdue(reference_time=now)
+            level = entitled_exception_level(auth_context, routed, entitlements)
+            if level is not None:
+                entries.append(
+                    {
+                        "draft_id": draft_id,
+                        "index": index,
+                        "type": exception.type.value,
+                        "level": level.value,
+                        "amount": exception.amount,
+                        "justification": exception.justification,
+                    }
+                )
+    return entries
 
 
 def decide_portal_exception(
@@ -204,11 +254,12 @@ def exception_decision_redirect_url(
     """Send the decider to a page their own permissions can open after the decision.
 
     Before submission there is no manager review, and the admin console needs
-    ``CONFIGURE``, which approvers and finance admins do not hold.
+    ``CONFIGURE``, which approvers and finance admins do not hold. Finance admins
+    may decide exceptions but cannot open another traveler's review or draft.
     """
 
     review = proposal_store.lookup_manager_review_for_draft(draft_id)
-    if review is not None:
+    if review is not None and review_visible(proposal_store, review, auth_context):
         url = request.url_for("portal_manager_review_detail", review_id=review.review_id)
         return f"{url}?actor_role={actor_role}"
     if auth_context.can(Permission.CONFIGURE):

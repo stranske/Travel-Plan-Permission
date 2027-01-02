@@ -88,6 +88,32 @@
           </div>
         {% endif %}
       </section>
+      {% if finance_exceptions is none %}
+        <section class="panel list" aria-labelledby="finance-exceptions-heading">
+          <h2 id="finance-exceptions-heading">Pending exception decisions</h2>
+          <p role="alert">Exception approval tiers are misconfigured. Contact your portal administrator.</p>
+        </section>
+      {% elif finance_exceptions %}
+        <section class="panel list" aria-labelledby="finance-exceptions-heading">
+          <h2 id="finance-exceptions-heading">Pending exception decisions</h2>
+          {% for entry in finance_exceptions %}
+            <article class="card">
+              <h3>{{ entry.type | replace('_', ' ') }}</h3>
+              <p>{{ entry.justification }}</p>
+              <div class="meta">
+                <span>Draft {{ entry.draft_id }}, exception {{ entry.index + 1 }}</span>
+                <span>Approval tier {{ entry.level }}</span>
+                {% if entry.amount is not none %}<span>Amount {{ entry.amount }}</span>{% endif %}
+              </div>
+              <form method="post" action="{{ request.url_for('portal_exception_decision', draft_id=entry.draft_id, exception_index=entry.index).path }}" style="margin-top: 14px;">
+                <label>Notes <input type="text" name="notes" /></label>
+                <button type="submit" name="decision" value="approve">Approve</button>
+                <button type="submit" name="decision" value="reject">Reject</button>
+              </form>
+            </article>
+          {% endfor %}
+        </section>
+      {% endif %}
     </main>
   </body>
 </html>

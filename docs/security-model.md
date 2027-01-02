@@ -59,6 +59,14 @@ verified ownership required by `GET`/`POST /portal/draft/{draft_id}/edit`.
 `unauthenticated` rows do not require a bearer token. `handoff` rows require
 the signed handoff cookie or token instead of a role permission.
 
+Endpoint permission alone does not open another traveler's owned records.
+Approvers in the owner's identity namespace can read and decide that traveler's
+manager reviews and read ordinary travel drafts. Callers with `export` but not
+`create`, including `finance_admin`, can read and export that traveler's expenses
+but receive 404 for the manager review, its decision route, the travel draft and
+its artifacts, even though the role holds `approve`. `finance_admin` keeps
+`approve` for exception decisions.
+
 ## Planned / not implemented
 
 These paths are not registered by `create_app()`. They are omitted from

@@ -77,6 +77,10 @@ def serialize_planner_state(
         "evicted_submission_draft_ids_by_request_id": dict(
             store.evicted_submission_draft_ids_by_request_id
         ),
+        "evicted_draft_owners_by_draft_id": {
+            draft_id: owner.model_dump(mode="json")
+            for draft_id, owner in store.evicted_draft_owners_by_draft_id.items()
+        },
         "exception_requests_by_draft_id": {
             draft_id: [request.model_dump(mode="json") for request in requests]
             for draft_id, requests in store.exception_requests_by_draft_id.items()
