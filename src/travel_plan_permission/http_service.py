@@ -623,7 +623,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             prior_execution_id,
             trip_plan,
             request,
-            portal_resubmission=portal_resubmission,
+            portal_binding=portal_binding,
             auth_context=auth_context,
         ):
             replayed = replay_stored_submission_response(
@@ -764,26 +764,6 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             draft,
             updated_at=datetime.now(UTC),
             cached_artifacts=dict(artifacts),
-        )
-        self.portal_drafts_by_id[draft_id] = updated
-        self._persist_state()
-        return updated
-
-    @_serialized_store_operation
-    def record_portal_submission(
-        self,
-        draft_id: str,
-        response: PlannerProposalOperationResponse,
-    ) -> PortalDraft | None:
-        """Persist the latest submission result for a saved portal draft."""
-
-        draft = self.portal_drafts_by_id.get(draft_id)
-        if draft is None:
-            return None
-        updated = replace(
-            draft,
-            updated_at=datetime.now(UTC),
-            submission_response=response.model_copy(deep=True),
         )
         self.portal_drafts_by_id[draft_id] = updated
         self._persist_state()
