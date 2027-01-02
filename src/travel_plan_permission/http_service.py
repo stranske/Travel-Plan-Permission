@@ -43,6 +43,7 @@ from .exception_decisions import (
     escalate_all_draft_exceptions,
     escalate_draft_exceptions,
     exception_decision_redirect_url,
+    pending_finance_exceptions,
     validated_portal_exception_decision,
 )
 from .expense_review import build_expense_review_state
@@ -1618,10 +1619,12 @@ def _expense_template_context(
 def _manager_review_queue_context(
     request: Request,
     reviews: list[ReviewRequest],
+    finance_exceptions: list[dict[str, object]],
 ) -> dict[str, object]:
     return {
         "request": request,
         "reviews": reviews,
+        "finance_exceptions": finance_exceptions,
     }
 
 
@@ -2102,6 +2105,7 @@ def register_manager_routes(app: FastAPI, proposal_store: PlannerProposalStore) 
                     for review in proposal_store.list_manager_reviews()
                     if review_visible(proposal_store, review, auth_context)
                 ],
+                pending_finance_exceptions(proposal_store, auth_context),
             ),
         )
 

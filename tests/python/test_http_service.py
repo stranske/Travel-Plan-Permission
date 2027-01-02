@@ -4696,6 +4696,97 @@ def test_manager_decision_redirects_stay_open_to_approver_without_configure(
     assert review_decision.url.path == review_path
 
 
+def test_oidc_finance_exception_queue_and_decision_redirect(monkeypatch, tmp_path) -> None:
+    headers = _oidc_role_auth_headers(
+        monkeypatch,
+        {
+            "traveler-1": RoleName.TRAVELER,
+            "manager-1": RoleName.APPROVER,
+            "finance-1": RoleName.FINANCE_ADMIN,
+            "finance-2": RoleName.FINANCE_ADMIN,
+        },
+    )
+    _set_tier_entitlements(monkeypatch, {"finance-1": "director"})
+    state_path = tmp_path / "finance-queue.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    client = TestClient(create_app(store))
+    traveler = headers["traveler-1"]
+    finance = headers["finance-1"]
+    draft_id, _ = _create_portal_draft(
+        client, payload=_short_notice_portal_payload("Denver, CO", 3), headers=traveler
+    )
+    for amount in ("450", "6000", "25000", "7000"):
+        _seed_tiered_exception(
+            client, draft_id, traveler, exception_type="advance_booking", amount=amount
+        )
+    assert _decide_exception(client, draft_id, 0, headers["manager-1"]).status_code == 303
+    submission = client.post(f"/portal/review/{draft_id}/submit", headers=traveler)
+    assert submission.status_code == 200, submission.text
+    review = store.lookup_manager_review_for_draft(draft_id)
+    assert review is not None
+
+    draft = store.lookup_portal_draft(draft_id)
+    assert draft is not None and draft.owner is not None
+    foreign = store.save_portal_draft(
+        {"city_state": "Foreign destination"},
+        owner=draft.owner.model_copy(update={"owner_namespace": "foreign-audience"}),
+    )
+    store.create_exception_request(
+        foreign.draft_id, store.lookup_exception_request(draft_id, exception_index=1)
+    )
+    overdue = store.exception_requests_by_draft_id[draft_id][3]
+    overdue.requested_at -= timedelta(hours=49)
+    store._persist_state()
+
+    queue_path = "/portal/manager/reviews"
+    audit_before = store.list_audit_events()
+    queue = client.get(queue_path, headers=finance)
+    assert queue.status_code == 200, queue.text
+    actions = re.findall(r'<form method="post" action="([^"]+)"', queue.text)
+    assert actions == [f"/portal/admin/exceptions/{draft_id}/1/decision"]
+    assert "6000" in queue.text
+    assert "25000" not in queue.text and "7000" not in queue.text
+    assert foreign.draft_id not in queue.text
+    assert review.review_id not in queue.text and "Denver, CO" not in queue.text
+    assert not re.search(
+        r'<form method="post" action="([^"]+)"',
+        client.get(queue_path, headers=headers["finance-2"]).text,
+    )
+    assert store.list_audit_events() == audit_before
+    assert store.lookup_exception_request(draft_id, exception_index=3).status == (
+        ExceptionStatus.PENDING
+    )
+
+    for path in (
+        f"{queue_path}/{review.review_id}",
+        f"/portal/review/{draft_id}",
+        f"/portal/review/{draft_id}/artifacts/itinerary",
+    ):
+        assert client.get(path, headers=traveler).status_code == 200, path
+        assert client.get(path, headers=finance).status_code == 404, path
+    assert _decide_exception(client, draft_id, 1, headers["finance-2"]).status_code == 403
+    assert _decide_exception(client, draft_id, 2, finance).status_code == 403
+    assert _decide_exception(client, draft_id, 3, finance).status_code == 403
+    assert _decide_exception(client, foreign.draft_id, 0, finance).status_code == 404
+
+    decision = client.post(
+        actions[0],
+        headers=finance,
+        data={"decision": "approve", "notes": "Approved from the queue."},
+        follow_redirects=True,
+    )
+    assert [hop.status_code for hop in decision.history] == [303]
+    assert decision.status_code == 200, decision.text
+    assert decision.url.path == queue_path
+    assert actions[0] not in decision.text
+    reopened = PlannerProposalStore(state_path=state_path)
+    approved = reopened.lookup_exception_request(draft_id, exception_index=1)
+    assert approved.status is ExceptionStatus.APPROVED
+    assert approved.approval is not None
+    assert approved.approval.approver_id == "finance-1"
+    assert approved.approval.level is ExceptionApprovalLevel.DIRECTOR
+
+
 def test_exception_approval_enforces_tier(monkeypatch, tmp_path: Path) -> None:
     """Routed exception levels must be backed by authenticated tier entitlement."""
 
