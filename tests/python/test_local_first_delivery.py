@@ -12,14 +12,18 @@ import json
 import re
 import subprocess
 import sys
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
+import travel_plan_permission.validation as validation_module  # noqa: E402
+from travel_plan_permission import ExceptionRequest, exception_waivers  # noqa: E402
 from travel_plan_permission.canonical import load_trip_plan_input  # noqa: E402
+from travel_plan_permission.models import ExceptionStatus, ExceptionType  # noqa: E402
 from travel_plan_permission.policy import (  # noqa: E402
     PolicyEngine,
     PolicyResult,
@@ -29,19 +33,14 @@ from travel_plan_permission.policy import (  # noqa: E402
 from travel_plan_permission.policy_api import (  # noqa: E402
     _context_from_plan,
     check_trip_plan,
+    get_policy_snapshot,
 )
+from travel_plan_permission.validation import PolicyValidator  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "render_policy_report.py"
 FIXTURE = ROOT / "tests" / "fixtures" / "sample_trip_plan_minimal.json"
-PROPOSAL_FIXTURE = (
-    ROOT
-    / "src"
-    / "travel_plan_permission"
-    / "fixtures"
-    / "planner_integration"
-    / "proposal_submission.json"
-)
+PROPOSAL_FIXTURE = ROOT / "tests" / "fixtures" / "planner_integration" / "proposal_submission.json"
 
 
 def _load_module():
@@ -122,6 +121,69 @@ def _proposal_submission_trip_plan(today: date | None = None) -> dict[str, objec
             for item in expenses
         ]
     return trip_plan
+
+
+def _fixed_evaluation_date(monkeypatch: pytest.MonkeyPatch, today: date) -> None:
+    """Pin ``date.today()`` inside validation so advance-booking notice is stable."""
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> date:
+            return cls(today.year, today.month, today.day)
+
+    monkeypatch.setattr(validation_module, "date", FixedDate)
+
+
+def _short_notice_proposal_payload(
+    evaluation_date: date,
+    exception_status: ExceptionStatus,
+) -> dict[str, object]:
+    """Internal plan from proposal_submission with three-day notice and an exception request."""
+
+    payload = _proposal_submission_trip_plan(today=evaluation_date)
+    departure = evaluation_date + timedelta(days=3)
+    payload["departure_date"] = departure.isoformat()
+    payload["return_date"] = (departure + timedelta(days=2)).isoformat()
+    requested_at = datetime.combine(evaluation_date, time.min, tzinfo=UTC)
+    exception = ExceptionRequest(
+        type=ExceptionType.ADVANCE_BOOKING,
+        justification="Urgent invitation received three days prior to the workshop start date.",
+        requestor="jordan.lee",
+        requested_at=requested_at,
+    )
+    if exception_status == ExceptionStatus.APPROVED:
+        exception.approve(approver_id="ops.manager", timestamp=requested_at + timedelta(hours=1))
+    elif exception_status == ExceptionStatus.REJECTED:
+        exception.reject()
+    assert exception.status == exception_status
+    payload["exception_requests"] = [exception.model_dump(mode="json")]
+    return payload
+
+
+def _run_local_report(
+    renderer,
+    payload: dict[str, object],
+    tmp_path: Path,
+    stem: str,
+    capsys,
+) -> tuple[str, str]:
+    """Write payload to disk and return the HTML markup and CLI output."""
+
+    source = tmp_path / f"{stem}.json"
+    output = tmp_path / f"{stem}.html"
+    source.write_text(json.dumps(payload), encoding="utf-8")
+    assert renderer.main([str(source), str(output)]) == 0
+    captured = capsys.readouterr()
+    return output.read_text(encoding="utf-8"), captured.out
+
+
+def _html_row_for_rule_code(markup: str, rule_code: str) -> str:
+    """Return the first results-table row that lists ``rule_code``."""
+
+    pattern = rf"<tr>\s*<td class=\"rule\">{re.escape(rule_code)}</td>.*?</tr>"
+    match = re.search(pattern, markup, flags=re.DOTALL)
+    assert match is not None, f"{rule_code} row missing from report"
+    return match.group(0)
 
 
 @pytest.fixture(scope="module")
@@ -339,6 +401,170 @@ def test_report_verdict_matches_check_trip_plan_within_budget(
     plan_out, policy_results, validation_results = renderer.evaluate_plan(payload)
     cli_verdict = renderer.verdict_for(policy_results, validation_results)
     assert cli_verdict == expected_verdict
+
+
+@pytest.mark.parametrize("exception_status", [ExceptionStatus.PENDING, ExceptionStatus.REJECTED])
+def test_short_notice_unapproved_exception_matches_planner_and_snapshot(
+    renderer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    exception_status: ExceptionStatus,
+) -> None:
+    """Pending and rejected advance-booking exceptions keep ADV-001 blocking."""
+
+    evaluation_date = date(2026, 1, 15)
+    _fixed_evaluation_date(monkeypatch, evaluation_date)
+    payload = _short_notice_proposal_payload(evaluation_date, exception_status=exception_status)
+
+    plan = load_trip_plan_input(payload).plan
+    check_result = check_trip_plan(plan)
+    snapshot = get_policy_snapshot(plan)
+    assert check_result.status == "fail"
+    assert snapshot.policy_status == "fail"
+    assert {issue.code for issue in check_result.issues if issue.is_blocking} == {"ADV-001"}
+    assert {
+        (trigger.source, trigger.code) for trigger in snapshot.approval_triggers if trigger.blocking
+    } == {
+        ("validation_rule", "ADV-001"),
+        ("exception_request", ExceptionType.ADVANCE_BOOKING.value),
+    }
+
+    markup, cli_line = _run_local_report(
+        renderer, payload, tmp_path, f"short-notice-{exception_status.value}", capsys
+    )
+    assert '<span class="verdict verdict-BLOCKED">BLOCKED</span>' in markup
+    assert cli_line.startswith("BLOCKED — wrote")
+    adv_row = _html_row_for_rule_code(markup, "ADV-001")
+    assert 'class="outcome outcome-failed">FAILED</td>' in adv_row
+    assert "Waived by approved advance_booking exception." not in adv_row
+
+
+def test_short_notice_approved_advance_booking_exception_report_compliant(
+    renderer, tmp_path: Path
+) -> None:
+    """Approving the request changes the same trip's offline verdict and ADV-001 row."""
+
+    payload = _short_notice_proposal_payload(date.today(), ExceptionStatus.PENDING)
+
+    plan = load_trip_plan_input(payload).plan
+    validator = PolicyValidator.from_runtime_config()
+    raw_results = validator.validate_plan(plan)
+    assert [result.code for result in raw_results if result.is_blocking] == ["ADV-001"]
+
+    source = tmp_path / "short-notice.json"
+    pending_output = tmp_path / "short-notice-pending.html"
+    source.write_text(json.dumps(payload), encoding="utf-8")
+    pending = subprocess.run(
+        [sys.executable, str(SCRIPT), str(source), str(pending_output)],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+    )
+    assert pending.returncode == 0, pending.stderr
+    assert pending.stdout.startswith("BLOCKED — wrote"), pending.stdout
+    pending_markup = pending_output.read_text(encoding="utf-8")
+    assert '<span class="verdict verdict-BLOCKED">BLOCKED</span>' in pending_markup
+    assert 'class="outcome outcome-failed">FAILED</td>' in _html_row_for_rule_code(
+        pending_markup, "ADV-001"
+    )
+
+    (exception,) = plan.exception_requests
+    exception.approve(
+        approver_id="ops.manager", timestamp=exception.requested_at + timedelta(hours=1)
+    )
+    payload["exception_requests"] = [exception.model_dump(mode="json")]
+
+    check_result = check_trip_plan(plan)
+    snapshot = get_policy_snapshot(plan)
+    assert check_result.status == "pass"
+    assert snapshot.policy_status == "pass"
+    assert not any(trigger.blocking for trigger in snapshot.approval_triggers)
+    assert any(
+        trigger.source == "validation_rule"
+        and trigger.code == "ADV-001"
+        and "Waived by approved advance_booking exception." in trigger.summary
+        for trigger in snapshot.approval_triggers
+    )
+
+    output = tmp_path / "short-notice-approved.html"
+    source.write_text(json.dumps(payload), encoding="utf-8")
+    completed = subprocess.run(
+        [sys.executable, str(SCRIPT), str(source), str(output)],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.startswith("COMPLIANT — wrote"), completed.stdout
+    markup = output.read_text(encoding="utf-8")
+    assert '<span class="verdict verdict-COMPLIANT">COMPLIANT</span>' in markup
+
+    _, policy_results, validation_results = renderer.evaluate_plan(payload)
+    assert renderer.verdict_for(policy_results, []) == "COMPLIANT"
+    assert renderer.verdict_for(policy_results, raw_results) == "BLOCKED"
+    assert renderer.verdict_for(policy_results, validation_results) == "COMPLIANT"
+    adv_results = [result for result in validation_results if result.code == "ADV-001"]
+    assert len(adv_results) == 1
+    assert not adv_results[0].is_blocking
+    assert "Waived by approved advance_booking exception." in adv_results[0].message
+
+    adv_row = _html_row_for_rule_code(markup, "ADV-001")
+    assert 'class="outcome outcome-error">error</td>' in adv_row
+    assert "outcome-failed" not in adv_row
+    assert "Waived by approved advance_booking exception." in adv_row
+
+
+def test_short_notice_approved_without_fare_evidence_stays_blocked(
+    renderer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """Waiving ADV-001 does not bypass missing fare comparison evidence."""
+
+    evaluation_date = date(2026, 1, 15)
+    _fixed_evaluation_date(monkeypatch, evaluation_date)
+    payload = _short_notice_proposal_payload(evaluation_date, ExceptionStatus.APPROVED)
+    del payload["fare_evidence_attached"]
+
+    plan = load_trip_plan_input(payload).plan
+    check_result = check_trip_plan(plan)
+    assert check_result.status == "fail"
+    assert {issue.code for issue in check_result.issues if issue.is_blocking} == {"fare_evidence"}
+    assert get_policy_snapshot(plan).policy_status == "fail"
+
+    markup, cli_line = _run_local_report(
+        renderer, payload, tmp_path, "short-notice-no-fare-evidence", capsys
+    )
+    assert '<span class="verdict verdict-BLOCKED">BLOCKED</span>' in markup
+    assert cli_line.startswith("BLOCKED — wrote")
+    fare_row = _html_row_for_rule_code(markup, "fare_evidence")
+    assert 'class="outcome outcome-failed">failed</td>' in fare_row
+    adv_row = _html_row_for_rule_code(markup, "ADV-001")
+    assert "outcome-failed" not in adv_row
+    assert "Waived by approved advance_booking exception." in adv_row
+    _, policy_results, validation_results = renderer.evaluate_plan(payload)
+    assert renderer.verdict_for(policy_results, validation_results) == "BLOCKED"
+
+
+def test_render_policy_report_evaluate_plan_uses_apply_exception_waivers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local report evaluation passes raw violations through the shared waiver helper."""
+
+    evaluation_date = date(2026, 1, 15)
+    _fixed_evaluation_date(monkeypatch, evaluation_date)
+    payload = _short_notice_proposal_payload(evaluation_date, ExceptionStatus.APPROVED)
+    waiver_helper = Mock(wraps=exception_waivers.apply_exception_waivers)
+    monkeypatch.setattr(exception_waivers, "apply_exception_waivers", waiver_helper)
+    renderer = _load_module()
+
+    plan, _, validation_results = renderer.evaluate_plan(payload)
+
+    waiver_helper.assert_called_once()
+    waiver_plan, _, raw_results = waiver_helper.call_args.args
+    assert waiver_plan is plan
+    assert [result.code for result in raw_results if result.is_blocking] == ["ADV-001"]
+    assert [result.code for result in validation_results] == [result.code for result in raw_results]
+    assert not any(result.is_blocking for result in validation_results)
 
 
 def test_report_verdict_with_advisory_validation(renderer, tmp_path: Path, capsys) -> None:
