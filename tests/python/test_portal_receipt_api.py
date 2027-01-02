@@ -2258,13 +2258,18 @@ def test_changed_resubmission_recovers_after_draft_response_write_fails(
         ).status_code
         == 303
     )
+    backend = store.store
+    save_snapshot = backend.save_snapshot
+
+    def fail_draft_response_write(snapshot, *, replace=False):
+        draft_response = snapshot["portal_drafts_by_id"][draft_id]["submission_response"]
+        if draft_response["result_payload"]["execution_id"] != legacy_execution:
+            raise OSError("draft response write failed")
+        return save_snapshot(snapshot, replace=replace)
+
     with monkeypatch.context() as failure:
-        failure.setattr(
-            store,
-            "record_portal_submission",
-            Mock(side_effect=RuntimeError("draft response write failed")),
-        )
-        with pytest.raises(RuntimeError, match="draft response write failed"):
+        failure.setattr(backend, "save_snapshot", fail_draft_response_write)
+        with pytest.raises(OSError, match="draft response write failed"):
             client.post(submit_url, headers=auth())
     saved = store.lookup_portal_draft(draft_id)
     assert saved.submission_response.result_payload["execution_id"] == legacy_execution

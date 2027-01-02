@@ -786,7 +786,11 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             submission_response=response.model_copy(deep=True),
         )
         self.portal_drafts_by_id[draft_id] = updated
-        self._persist_state()
+        try:
+            self._persist_state(refresh=False)
+        except Exception:
+            self.portal_drafts_by_id[draft_id] = draft
+            raise
         return updated
 
     @_serialized_store_operation
