@@ -113,6 +113,12 @@ def _same_owner_namespace(
     ) == (context.auth_mode.value, context.provider, identity_namespace(context))
 
 
+def _is_finance_exporter(context: PlannerAuthContext) -> bool:
+    """Identify finance callers, whose role also holds ``APPROVE`` in ``DEFAULT_ROLES``."""
+
+    return context.can(Permission.EXPORT) and not context.can(Permission.CREATE)
+
+
 def _namespace_finance_export_visible(
     owner: PortalReceiptBinding | PortalDraftOwner | None,
     context: PlannerAuthContext,
@@ -122,8 +128,7 @@ def _namespace_finance_export_visible(
     return (
         owner is not None
         and _same_owner_namespace(owner, context)
-        and context.can(Permission.EXPORT)
-        and not context.can(Permission.CREATE)
+        and _is_finance_exporter(context)
     )
 
 
@@ -174,6 +179,10 @@ def _review_owner(
     draft: PortalDraft | None = store.lookup_portal_draft(review.draft_id)
     if draft is not None:
         return draft.receipt_binding or draft.owner
+    if hasattr(store, "lookup_evicted_draft_owner"):
+        owner: PortalDraftOwner | None = store.lookup_evicted_draft_owner(review.draft_id)
+        if owner is not None:
+            return owner
     if hasattr(store, "lookup_portal_binding_for_draft"):
         binding: PortalExecutionBinding | None = store.lookup_portal_binding_for_draft(
             review.draft_id
@@ -187,10 +196,16 @@ def _owner_or_approver_visible(
     owner: PortalReceiptBinding | PortalDraftOwner | None,
     context: PlannerAuthContext,
 ) -> bool:
+    """Finance approval authority does not extend to another traveler's requests."""
+
     return (
         owner is None
         or owner_matches(owner, context)
-        or (_same_owner_namespace(owner, context) and context.can(Permission.APPROVE))
+        or (
+            _same_owner_namespace(owner, context)
+            and context.can(Permission.APPROVE)
+            and not _is_finance_exporter(context)
+        )
     )
 
 

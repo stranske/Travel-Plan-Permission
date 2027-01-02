@@ -17,6 +17,7 @@ RECORD_NAMESPACES: tuple[str, ...] = (
     "manager_reviews",
     "review_ids_by_draft_id",
     "evicted_submission_draft_ids_by_request_id",
+    "evicted_draft_owners_by_draft_id",
     "exception_requests_by_draft_id",
 )
 

@@ -9,7 +9,7 @@ from fastapi import HTTPException, Request, status
 
 from .models import ExceptionRequest, InvalidExceptionTransition
 from .planner_auth import PlannerAuthContext
-from .portal_receipts import identity_namespace, portal_draft_visible
+from .portal_receipts import identity_namespace, portal_draft_visible, review_visible
 from .security import AuditEventType, Permission
 
 if TYPE_CHECKING:
@@ -204,11 +204,12 @@ def exception_decision_redirect_url(
     """Send the decider to a page their own permissions can open after the decision.
 
     Before submission there is no manager review, and the admin console needs
-    ``CONFIGURE``, which approvers and finance admins do not hold.
+    ``CONFIGURE``, which approvers and finance admins do not hold. Finance admins
+    may decide exceptions but cannot open another traveler's review or draft.
     """
 
     review = proposal_store.lookup_manager_review_for_draft(draft_id)
-    if review is not None:
+    if review is not None and review_visible(proposal_store, review, auth_context):
         url = request.url_for("portal_manager_review_detail", review_id=review.review_id)
         return f"{url}?actor_role={actor_role}"
     if auth_context.can(Permission.CONFIGURE):

@@ -157,6 +157,42 @@ def _oidc_auth_header(monkeypatch, *, audience: str = "trip-planner") -> dict[st
     return {"Authorization": f"Bearer {token}"}
 
 
+def _oidc_role_auth_headers(
+    monkeypatch, subject_roles: dict[str, RoleName]
+) -> dict[str, dict[str, str]]:
+    """Sign one token per subject and map each subject to its deployed OIDC role."""
+
+    _set_oidc_runtime_env(monkeypatch)
+    monkeypatch.setenv(
+        "TPP_OIDC_ROLE_MAP",
+        json.dumps({subject: role.value for subject, role in subject_roles.items()}),
+    )
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk.update({"kid": "role-key", "alg": "RS256", "use": "sig"})
+    monkeypatch.setattr(planner_auth, "_JWKS_CACHE", {})
+    monkeypatch.setattr(planner_auth, "_fetch_jwks_document", lambda _url: {"keys": [jwk]})
+    now = datetime.now(UTC)
+    return {
+        subject: {
+            "Authorization": "Bearer "
+            + jwt.encode(
+                {
+                    "iss": "https://accounts.google.com",
+                    "aud": "trip-planner",
+                    "sub": subject,
+                    "exp": now + timedelta(minutes=10),
+                    "nbf": now - timedelta(seconds=5),
+                },
+                private_key,
+                algorithm="RS256",
+                headers={"kid": "role-key"},
+            )
+        }
+        for subject in subject_roles
+    }
+
+
 @contextmanager
 def _serve_jwks(document: dict[str, object]) -> Iterator[str]:
     payload = json.dumps(document).encode("utf-8")
@@ -2846,26 +2882,36 @@ def test_expense_portal_cross_subject_blocks_foreign_owned_request_linkage(
     )
 
 
+@pytest.mark.parametrize("identity", ["bootstrap-export-only", "oidc-finance-admin"])
 def test_finance_export_visibility_is_limited_to_expenses(
     monkeypatch,
     tmp_path,
+    identity: str,
 ) -> None:
     receipt = tmp_path / "receipts" / "hotel-folio.pdf"
     receipt.parent.mkdir()
     receipt.write_bytes(b"fixture receipt")
     monkeypatch.setenv("TPP_RECEIPT_MODE", "local-reference")
     monkeypatch.setenv("TPP_RECEIPT_ROOT", str(tmp_path))
-    _set_bootstrap_runtime_env(monkeypatch)
+    if identity == "oidc-finance-admin":
+        # The deployed finance role also holds APPROVE, unlike the export-only token.
+        headers = _oidc_role_auth_headers(
+            monkeypatch,
+            {"traveler-a": RoleName.TRAVELER, "finance-export": RoleName.FINANCE_ADMIN},
+        )
+        owner_a, finance_export = headers["traveler-a"], headers["finance-export"]
+    else:
+        _set_bootstrap_runtime_env(monkeypatch)
+        owner_a = _bootstrap_auth_header(
+            subject="traveler-a",
+            permissions=(Permission.VIEW, Permission.CREATE, Permission.EXPORT),
+        )
+        finance_export = _bootstrap_auth_header(
+            subject="finance-export",
+            permissions=(Permission.VIEW, Permission.EXPORT),
+        )
 
     store = PlannerProposalStore()
-    owner_a = _bootstrap_auth_header(
-        subject="traveler-a",
-        permissions=(Permission.VIEW, Permission.CREATE, Permission.EXPORT),
-    )
-    finance_export = _bootstrap_auth_header(
-        subject="finance-export",
-        permissions=(Permission.VIEW, Permission.EXPORT),
-    )
     client_a = TestClient(create_app(store), headers=owner_a)
     portal_draft_id, _ = _create_portal_draft(
         client_a,
@@ -2914,6 +2960,14 @@ def test_finance_export_visibility_is_limited_to_expenses(
     ):
         assert client_a.get(url).status_code == 200, url
         assert finance_client.get(url).status_code == 404, url
+
+    before = store.lookup_manager_review(review_id)
+    decision = finance_client.post(
+        f"{queue_url}/{review_id}/decision",
+        data={"action": "reject", "rationale": "Finance is not the travel approver."},
+    )
+    assert decision.status_code == (404 if identity == "oidc-finance-admin" else 403)
+    assert store.lookup_manager_review(review_id) == before
 
 
 def test_expense_portal_same_namespace_approver_reads_foreign_owned_draft(
@@ -4554,13 +4608,9 @@ def test_exception_decision_redirect_succeeds_for_approver_without_configure(
     traveler = _role_auth_header("traveler-1", RoleName.TRAVELER)
     cases = [
         ("approver-1", RoleName.APPROVER, "approver", "/portal/review/{draft_id}"),
-        ("finance-1", RoleName.FINANCE_ADMIN, "approver", "/portal/review/{draft_id}"),
-        (
-            "finance-2",
-            RoleName.FINANCE_ADMIN,
-            "finance_admin",
-            "/portal/review/{draft_id}",
-        ),
+        # Finance admins may decide the exception but cannot open the traveler's draft.
+        ("finance-1", RoleName.FINANCE_ADMIN, "approver", "/portal/manager/reviews"),
+        ("finance-2", RoleName.FINANCE_ADMIN, "finance_admin", "/portal/manager/reviews"),
         ("system-1", RoleName.SYSTEM_ADMIN, "approver", "/portal/admin"),
     ]
     for subject, role, actor_role, expected_path in cases:
@@ -4605,9 +4655,10 @@ def test_manager_decision_redirects_stay_open_to_approver_without_configure(
     _seed_tiered_exception(
         client, draft_id, traveler, exception_type="advance_booking", amount="450"
     )
-    _seed_tiered_exception(
-        client, draft_id, traveler, exception_type="advance_booking", amount="300"
-    )
+    for amount in ("300", "200"):
+        _seed_tiered_exception(
+            client, draft_id, traveler, exception_type="advance_booking", amount=amount
+        )
     assert _decide_exception(client, draft_id, 0, approver).status_code == 303
     submit = client.post(f"/portal/review/{draft_id}/submit", headers=traveler)
     assert submit.status_code == 200, submit.text
@@ -4623,6 +4674,16 @@ def test_manager_decision_redirects_stay_open_to_approver_without_configure(
     )
     assert exception_decision.status_code == 200, exception_decision.text
     assert exception_decision.url.path == review_path
+
+    finance_decision = client.post(
+        f"/portal/admin/exceptions/{draft_id}/2/decision?actor_role=finance_admin",
+        headers=_role_auth_header("finance-1", RoleName.FINANCE_ADMIN),
+        data={"decision": "reject", "notes": "Third request not needed."},
+        follow_redirects=True,
+    )
+    assert finance_decision.status_code == 200, finance_decision.text
+    assert finance_decision.url.path == "/portal/manager/reviews"
+    assert review.review_id not in finance_decision.text
 
     review_decision = client.post(
         f"{review_path}/decision?actor_role=approver",
