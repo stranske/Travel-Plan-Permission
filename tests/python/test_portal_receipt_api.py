@@ -1850,12 +1850,16 @@ def test_ownerless_draft_keeps_manager_decision_after_eviction(
     assert expected["status"] == outcome
     assert [item["outcome"] for item in expected["approval_history"]] == [outcome]
 
-    monkeypatch.setattr("travel_plan_permission.http_service._PORTAL_MAX_DRAFTS", 1)
+    # Exercise the production cache boundary with the submitted draft as the oldest entry.
+    for index in range(63):
+        store.save_portal_draft({"traveler_name": f"Traveler {index}"})
+    assert store.lookup_portal_draft(draft_id) is not None
     store.save_portal_draft({"traveler_name": "Next traveler"})
     assert store.lookup_portal_draft(draft_id) is None
     store.close()
     reopened = PlannerProposalStore(state_path=_receipt_store_path(tmp_path))
     try:
+        assert reopened.lookup_portal_draft(draft_id) is None
         evicted = _receipt_client(reopened).get(status_url, headers=read_headers)
         assert evicted.status_code == 200, evicted.text
         assert evicted.json()["proposal_status"] == expected
