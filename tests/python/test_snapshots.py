@@ -5,11 +5,20 @@ from __future__ import annotations
 import json
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
-from travel_plan_permission.models import ApprovalOutcome, TripPlan
+import travel_plan_permission.validation as validation_module
+from travel_plan_permission.models import (
+    ApprovalOutcome,
+    ExceptionRequest,
+    ExceptionStatus,
+    ExceptionType,
+    TripPlan,
+)
 from travel_plan_permission.snapshots import (
+    SNAPSHOT_DIR_ENV_VAR,
     ValidationSnapshot,
     ValidationSnapshotStore,
     compare_results,
@@ -21,6 +30,13 @@ from travel_plan_permission.validation import (
     PolicyValidator,
     ValidationResult,
     ValidationSeverity,
+)
+
+EXCEPTION_HISTORY_FIXTURE = (
+    Path(__file__).resolve().parents[1]
+    / "fixtures"
+    / "validation_snapshots"
+    / "exception_history_trip_plan.json"
 )
 
 
@@ -72,6 +88,66 @@ def test_snapshot_chain_and_recheck(tmp_path) -> None:
     )
     store.append(second_snapshot)
     assert second_snapshot.previous_hash == first_snapshot.chain_hash
+
+
+def test_append_reuses_published_snapshot_and_rejects_timestamp_collision(tmp_path) -> None:
+    store = ValidationSnapshotStore(base_path=tmp_path)
+    plan = _plan()
+    snapshot = snapshot_from_plan(plan, results=[], policy_version="original")
+    path = store.append(snapshot)
+    reopened = ValidationSnapshotStore(base_path=tmp_path)
+
+    assert reopened.append(snapshot) == path
+    collision = snapshot_from_plan(
+        plan, results=[], policy_version="different", timestamp=snapshot.timestamp
+    )
+    with pytest.raises(FileExistsError):
+        reopened.append(collision)
+    assert reopened.load_trip_snapshots(plan.trip_id) == [snapshot]
+
+
+@pytest.mark.parametrize("matching_content", [True, False])
+def test_append_verifies_snapshot_published_by_concurrent_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matching_content: bool
+) -> None:
+    store = ValidationSnapshotStore(base_path=tmp_path / "snapshots")
+    plan = _plan()
+    snapshot = snapshot_from_plan(plan, results=[], policy_version="original")
+    competing_snapshot = snapshot_from_plan(
+        plan,
+        results=[],
+        policy_version=snapshot.policy_version if matching_content else "different",
+        timestamp=snapshot.timestamp,
+    )
+    staged_by_competitor = ValidationSnapshotStore(tmp_path / "competing").append(
+        competing_snapshot
+    )
+    hardlink_to = Path.hardlink_to
+
+    def publish_competing_snapshot(target: Path, staged: Path) -> None:
+        hardlink_to(target, staged_by_competitor)
+        hardlink_to(target, staged)
+
+    monkeypatch.setattr(Path, "hardlink_to", publish_competing_snapshot)
+
+    if matching_content:
+        assert store.load_snapshot(store.append(snapshot)) == snapshot
+    else:
+        with pytest.raises(FileExistsError, match="Snapshot file exists with different content"):
+            store.append(snapshot)
+    assert store.load_trip_snapshots(plan.trip_id) == [competing_snapshot]
+
+
+def test_snapshot_store_requires_configured_directory(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(SNAPSHOT_DIR_ENV_VAR, raising=False)
+
+    with pytest.raises(ValueError, match="SNAPSHOT_DIR is not configured"):
+        ValidationSnapshotStore()
+    assert list(tmp_path.iterdir()) == []
+
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, "configured-snapshots")
+    assert ValidationSnapshotStore().base_path == tmp_path / "configured-snapshots"
 
 
 def test_compare_results_flags_differences() -> None:
@@ -150,7 +226,7 @@ def test_flagged_decision_captures_snapshot_and_stays_small(tmp_path) -> None:
     stored_paths = list(stored)
     assert len(stored_paths) == 1
     stored_path = stored_paths[0]
-    assert stored_path.stat().st_size < 10_240
+    assert stored_path.stat().st_size <= 10_240
 
     snapshots = store.load_trip_snapshots(plan.trip_id)
     assert len(snapshots) == 1
@@ -370,3 +446,156 @@ def test_snapshot_hashes_round_trip_and_chain_reload(tmp_path) -> None:
     assert reopened.load_trip_snapshots(first.trip_id) == [first, second]
     assert reopened.last_chain_hash(first.trip_id) == second.chain_hash
     assert first_path.read_bytes() == original_bytes
+
+
+def _advance_booking_plan(
+    *,
+    evaluation_date: date,
+    exception_status: ExceptionStatus,
+) -> TripPlan:
+    justification = "Urgent invitation received three days prior to the workshop start date."
+    return TripPlan(
+        trip_id="TRIP-ADV-SNAPSHOT",
+        traveler_name="Dana Analyst",
+        destination="New York, NY",
+        departure_date=evaluation_date + timedelta(days=3),
+        return_date=evaluation_date + timedelta(days=5),
+        purpose="Workshop",
+        estimated_cost=Decimal("1200.00"),
+        exception_requests=[
+            ExceptionRequest(
+                type=ExceptionType.ADVANCE_BOOKING,
+                justification=justification,
+                requestor="dana.analyst",
+            ).model_copy(update={"status": exception_status})
+        ],
+    )
+
+
+@pytest.fixture()
+def evaluation_date(monkeypatch: pytest.MonkeyPatch) -> date:
+    fixed = date(2026, 1, 15)
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> FixedDate:
+            return cls(fixed.year, fixed.month, fixed.day)
+
+    monkeypatch.setattr(validation_module, "date", FixedDate)
+    return fixed
+
+
+@pytest.mark.parametrize(
+    ("exception_status", "waived"),
+    [(ExceptionStatus.APPROVED, True), (ExceptionStatus.PENDING, False)],
+)
+def test_capture_advance_booking_exception_waiver(
+    tmp_path,
+    evaluation_date: date,
+    exception_status: ExceptionStatus,
+    waived: bool,
+) -> None:
+    validator = PolicyValidator.from_runtime_config()
+    plan = _advance_booking_plan(
+        evaluation_date=evaluation_date,
+        exception_status=exception_status,
+    )
+    store = ValidationSnapshotStore(base_path=tmp_path)
+    plan.record_approval_decision(
+        approver_id="manager-17",
+        level="manager",
+        outcome=ApprovalOutcome.APPROVED,
+        snapshot_store=store,
+        validator=validator,
+        reference_date=evaluation_date,
+    )
+
+    snapshots = store.load_trip_snapshots(plan.trip_id)
+    assert len(snapshots) == 1
+    advance = [result for result in snapshots[0].results if result.code == "ADV-001"]
+    assert len(advance) == 1
+    assert advance[0].blocking is not waived
+
+    rechecked_results, comparison = store.recheck(
+        snapshots[0], validator, reference_date=evaluation_date
+    )
+    assert comparison.has_differences() is False
+    rechecked_adv = [result for result in rechecked_results if result.code == "ADV-001"]
+    assert len(rechecked_adv) == 1
+    assert rechecked_adv[0].blocking is not waived
+
+
+@pytest.mark.parametrize(
+    ("exception_status", "waived"),
+    [(ExceptionStatus.APPROVED, True), (ExceptionStatus.PENDING, False)],
+)
+def test_recheck_advance_booking_exception_waiver(
+    tmp_path,
+    evaluation_date: date,
+    exception_status: ExceptionStatus,
+    waived: bool,
+) -> None:
+    from travel_plan_permission.exception_waivers import apply_exception_waivers
+
+    validator = PolicyValidator.from_runtime_config()
+    plan = _advance_booking_plan(
+        evaluation_date=evaluation_date,
+        exception_status=exception_status,
+    )
+    results = apply_exception_waivers(
+        plan,
+        validator,
+        validator.validate_plan(plan, reference_date=evaluation_date),
+    )
+    store = ValidationSnapshotStore(base_path=tmp_path)
+    snapshot = snapshot_from_plan(
+        plan,
+        results=results,
+        policy_version=policy_version_hash(validator),
+        previous_hash=store.last_chain_hash(plan.trip_id),
+    )
+    store.append(snapshot)
+
+    rechecked_results, comparison = store.recheck(
+        snapshot, validator, reference_date=evaluation_date
+    )
+
+    advance = [result for result in rechecked_results if result.code == "ADV-001"]
+    assert len(advance) == 1
+    assert advance[0].blocking is not waived
+    assert comparison.has_differences() is False
+
+
+def test_exception_history_fixture_snapshot_fits_10kb_cap_and_rechecks(
+    tmp_path,
+    evaluation_date: date,
+) -> None:
+    from travel_plan_permission.exception_waivers import apply_exception_waivers
+
+    plan = TripPlan.model_validate(
+        json.loads(EXCEPTION_HISTORY_FIXTURE.read_text(encoding="utf-8"))
+    )
+    validator = PolicyValidator.from_runtime_config()
+    results = apply_exception_waivers(
+        plan,
+        validator,
+        validator.validate_plan(plan, reference_date=evaluation_date),
+    )
+    store = ValidationSnapshotStore(base_path=tmp_path)
+    snapshot = snapshot_from_plan(
+        plan,
+        results=results,
+        policy_version=policy_version_hash(validator),
+        previous_hash=store.last_chain_hash(plan.trip_id),
+    )
+    stored_path = store.append(snapshot)
+    assert stored_path.stat().st_size < 10_240
+
+    rechecked_results, comparison = store.recheck(
+        snapshot, validator, reference_date=evaluation_date
+    )
+    assert comparison.has_differences() is False
+    assert rechecked_results == results
+    advance = [result for result in rechecked_results if result.code == "ADV-001"]
+    assert len(advance) == 1
+    assert advance[0].blocking is False

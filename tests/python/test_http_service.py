@@ -48,9 +48,12 @@ from travel_plan_permission.http_service import (
     main,
 )
 from travel_plan_permission.models import (
+    ApprovalOutcome,
     ApprovalStatus,
     ExceptionApprovalLevel,
+    ExceptionRequest,
     ExceptionStatus,
+    ExceptionType,
     TripPlan,
 )
 from travel_plan_permission.persistence import SQLitePortalStateStore
@@ -75,6 +78,9 @@ from travel_plan_permission.security import (
 )
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "planner_integration"
+VALIDATION_SNAPSHOT_FIXTURE_ROOT = (
+    Path(__file__).resolve().parents[1] / "fixtures" / "validation_snapshots"
+)
 AUTH_HEADER = {"Authorization": "Bearer dev-token"}
 
 _REVIEW_SUMMARY_INTERNAL_JARGON = (
@@ -99,6 +105,10 @@ _REVIEW_SUMMARY_INTERNAL_JARGON = (
 
 def _load_fixture(name: str) -> dict[str, object]:
     return json.loads((FIXTURE_ROOT / name).read_text(encoding="utf-8"))
+
+
+def _load_validation_snapshot_fixture(name: str) -> dict[str, object]:
+    return json.loads((VALIDATION_SNAPSHOT_FIXTURE_ROOT / name).read_text(encoding="utf-8"))
 
 
 def _set_runtime_env(monkeypatch, *, provider: str = "google") -> None:
@@ -1569,9 +1579,8 @@ def test_snapshot_route_returns_bad_request_for_contract_mismatch(
     lookup_payload = lookup.json()
     assert lookup_payload["policy_status"] == baseline_payload["policy_status"]
     assert lookup_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
-    assert (
-        store.lookup_trip_plan(trip_id).model_dump(mode="json")
-        == baseline_plan.model_dump(mode="json")
+    assert store.lookup_trip_plan(trip_id).model_dump(mode="json") == baseline_plan.model_dump(
+        mode="json"
     )
 
     store.close()
@@ -1586,9 +1595,8 @@ def test_snapshot_route_returns_bad_request_for_contract_mismatch(
     reopened_payload = lookup_after_reopen.json()
     assert reopened_payload["policy_status"] == baseline_payload["policy_status"]
     assert reopened_payload["versioning"]["etag"] == baseline_payload["versioning"]["etag"]
-    assert (
-        reopened.lookup_trip_plan(trip_id).model_dump(mode="json")
-        == baseline_plan.model_dump(mode="json")
+    assert reopened.lookup_trip_plan(trip_id).model_dump(mode="json") == baseline_plan.model_dump(
+        mode="json"
     )
 
 
@@ -9019,3 +9027,669 @@ def test_ordinary_fare_values_still_save_draft(monkeypatch) -> None:
 
     assert response.status_code == 303
     assert len(store.portal_drafts_by_id) == 1
+
+
+def _manager_review_security_events(
+    events: list[http_service.AuditLogEvent],
+    *,
+    review_id: str,
+) -> list[http_service.AuditLogEvent]:
+    return [
+        event
+        for event in events
+        if event.subject == review_id and event.event_type == AuditEventType.REVIEW
+    ]
+
+
+def _seed_pending_manager_review_for_snapshots(
+    store: PlannerProposalStore,
+    *,
+    review_id: str = "snap-review",
+    draft_id: str = "snap-draft",
+    trip_id: str = "TRIP-SNAP",
+    trip_plan: TripPlan | None = None,
+) -> http_service.ReviewRequest:
+    if trip_plan is None:
+        return _seed_manager_review(
+            store,
+            review_id=review_id,
+            draft_id=draft_id,
+            trip_id=trip_id,
+            status=http_service.ReviewStatus.PENDING_MANAGER_REVIEW,
+        )
+    snapshot = http_service.get_policy_snapshot(trip_plan)
+    result = http_service.check_trip_plan(trip_plan)
+    timestamp = datetime.now(UTC)
+    review = http_service.ReviewRequest(
+        review_id=review_id,
+        draft_id=draft_id,
+        trip_plan=trip_plan,
+        policy_snapshot=snapshot,
+        policy_result=result,
+        status=http_service.ReviewStatus.PENDING_MANAGER_REVIEW,
+        submitted_at=timestamp,
+        updated_at=timestamp,
+        history=(),
+    )
+    store.manager_reviews.reviews_by_id[review_id] = review
+    store.manager_reviews.review_ids_by_draft_id[draft_id] = review_id
+    return review
+
+
+def _assert_verifiable_manager_snapshot_entry(
+    snapshot_store: object,
+    trip_id: str,
+    *,
+    expected_outcome: ApprovalOutcome,
+    expected_plan: TripPlan | None = None,
+    reference_date: date | None = None,
+) -> None:
+    from travel_plan_permission.exception_waivers import apply_exception_waivers
+    from travel_plan_permission.snapshots import ValidationSnapshotStore, policy_version_hash
+    from travel_plan_permission.validation import PolicyValidator
+
+    assert isinstance(snapshot_store, ValidationSnapshotStore)
+    entries = snapshot_store.load_trip_snapshots(trip_id)
+    assert len(entries) == 1
+    entry = entries[0]
+    history = entry.input_data.get("approval_history", [])
+    assert history[-1]["outcome"] == expected_outcome.value
+
+    validator = PolicyValidator.from_runtime_config()
+    assert entry.policy_version == policy_version_hash(validator)
+    plan_at_capture = TripPlan.model_validate(entry.input_data)
+    if expected_plan is not None:
+        assert plan_at_capture == expected_plan.model_copy(
+            update={"validation_results": entry.results}
+        )
+    expected_results = apply_exception_waivers(
+        plan_at_capture,
+        validator,
+        validator.validate_plan(plan_at_capture, reference_date=reference_date),
+    )
+    assert entry.results == expected_results
+
+    rechecked_results, comparison = snapshot_store.recheck(
+        entry, validator, reference_date=reference_date
+    )
+    assert comparison.has_differences() is False
+    assert rechecked_results == entry.results
+    assert entry.snapshot_hash is not None
+    assert entry.chain_hash is not None
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_outcome"),
+    [
+        (http_service.ReviewAction.APPROVE, ApprovalOutcome.APPROVED),
+        (http_service.ReviewAction.REJECT, ApprovalOutcome.REJECTED),
+        (http_service.ReviewAction.REQUEST_CHANGES, ApprovalOutcome.FLAGGED),
+    ],
+)
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.anyio
+async def test_manager_decision_captures_validation_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: http_service.ReviewAction,
+    expected_outcome: ApprovalOutcome,
+) -> None:
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    _set_bootstrap_runtime_env(monkeypatch)
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+
+    rationale = "Manager decision captured for validation snapshot test."
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(store)), base_url="http://testserver"
+    ) as client:
+        response = await client.post(
+            f"/portal/manager/reviews/{review.review_id}/decision",
+            headers=_bootstrap_auth_header(
+                subject="manager-17", permissions=(Permission.VIEW, Permission.APPROVE)
+            ),
+            data={"action": action.value, "rationale": rationale},
+            follow_redirects=False,
+        )
+    assert response.status_code == 303
+    committed = store.lookup_manager_review(review.review_id)
+    assert committed is not None
+    assert committed.history[-1].event_type == action.value
+    assert committed.trip_plan.approval_history[-1].approver_id == "manager-17"
+    assert committed.trip_plan.approval_history[-1].justification == rationale
+
+    snapshot_store = ValidationSnapshotStore(snapshot_dir)
+    _assert_verifiable_manager_snapshot_entry(
+        snapshot_store,
+        review.trip_plan.trip_id,
+        expected_outcome=expected_outcome,
+        expected_plan=committed.trip_plan,
+    )
+
+
+def test_manager_decision_exception_history_fixture_verifiable_under_10kb_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import travel_plan_permission.validation as validation_module
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    evaluation_date = date(2026, 1, 15)
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> FixedDate:
+            return cls(evaluation_date.year, evaluation_date.month, evaluation_date.day)
+
+    monkeypatch.setattr(validation_module, "date", FixedDate)
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    trip_plan = TripPlan.model_validate(
+        _load_validation_snapshot_fixture("exception_history_trip_plan.json")
+    )
+    review = _seed_pending_manager_review_for_snapshots(
+        store,
+        review_id="snap-exception-history",
+        draft_id="snap-draft-exception",
+        trip_plan=trip_plan,
+    )
+    store._persist_state()
+
+    store.apply_manager_review_action(
+        review.review_id,
+        action=http_service.ReviewAction.APPROVE,
+        actor_id="manager-17",
+        rationale="Approve trip with documented exception and approval history.",
+    )
+
+    snapshot_store = ValidationSnapshotStore(snapshot_dir)
+    _assert_verifiable_manager_snapshot_entry(
+        snapshot_store,
+        review.trip_plan.trip_id,
+        expected_outcome=ApprovalOutcome.APPROVED,
+        reference_date=evaluation_date,
+    )
+    snapshot_path = next(snapshot_store._trip_path(review.trip_plan.trip_id).glob("*.json"))
+    assert snapshot_path.stat().st_size <= 10_240
+
+
+def _advance_booking_trip_for_manager_snapshot(
+    evaluation_date: date,
+    exception_status: ExceptionStatus,
+) -> TripPlan:
+    justification = "Urgent invitation received three days prior to the workshop start date."
+    return TripPlan(
+        trip_id="TRIP-MGR-ADV-SNAPSHOT",
+        traveler_name="Dana Analyst",
+        destination="New York, NY",
+        departure_date=evaluation_date + timedelta(days=3),
+        return_date=evaluation_date + timedelta(days=5),
+        purpose="Workshop",
+        estimated_cost=Decimal("1200.00"),
+        exception_requests=[
+            ExceptionRequest(
+                type=ExceptionType.ADVANCE_BOOKING,
+                justification=justification,
+                requestor="dana.analyst",
+            ).model_copy(update={"status": exception_status})
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("exception_status", "adv_blocking"),
+    [
+        (ExceptionStatus.APPROVED, False),
+        (ExceptionStatus.PENDING, True),
+    ],
+)
+def test_manager_decision_snapshot_keeps_adv001_visible_with_exception_waiver(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exception_status: ExceptionStatus,
+    adv_blocking: bool,
+) -> None:
+    import travel_plan_permission.validation as validation_module
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    evaluation_date = date(2026, 1, 15)
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> FixedDate:
+            return cls(evaluation_date.year, evaluation_date.month, evaluation_date.day)
+
+    monkeypatch.setattr(validation_module, "date", FixedDate)
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    trip_plan = _advance_booking_trip_for_manager_snapshot(evaluation_date, exception_status)
+    review = _seed_pending_manager_review_for_snapshots(
+        store,
+        review_id=f"snap-adv-{exception_status.value}",
+        draft_id=f"snap-draft-adv-{exception_status.value}",
+        trip_plan=trip_plan,
+    )
+    store._persist_state()
+
+    store.apply_manager_review_action(
+        review.review_id,
+        action=http_service.ReviewAction.APPROVE,
+        actor_id="manager-17",
+        rationale="Manager approval with advance-booking exception on record.",
+    )
+
+    snapshot_store = ValidationSnapshotStore(snapshot_dir)
+    entries = snapshot_store.load_trip_snapshots(trip_plan.trip_id)
+    assert len(entries) == 1
+    advance = [result for result in entries[0].results if result.code == "ADV-001"]
+    assert len(advance) == 1
+    assert advance[0].blocking is adv_blocking
+
+    from travel_plan_permission.validation import PolicyValidator
+
+    validator = PolicyValidator.from_runtime_config()
+    rechecked_results, comparison = snapshot_store.recheck(
+        entries[0], validator, reference_date=evaluation_date
+    )
+    assert comparison.has_differences() is False
+    rechecked_adv = [result for result in rechecked_results if result.code == "ADV-001"]
+    assert len(rechecked_adv) == 1
+    assert rechecked_adv[0].blocking is adv_blocking
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_status"),
+    [
+        (http_service.ReviewAction.APPROVE, http_service.ReviewStatus.APPROVED),
+        (http_service.ReviewAction.REJECT, http_service.ReviewStatus.REJECTED),
+        (
+            http_service.ReviewAction.REQUEST_CHANGES,
+            http_service.ReviewStatus.CHANGES_REQUESTED,
+        ),
+    ],
+)
+def test_manager_decision_skips_snapshot_files_when_snapshot_dir_unset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: http_service.ReviewAction,
+    expected_status: http_service.ReviewStatus,
+) -> None:
+    monkeypatch.delenv("SNAPSHOT_DIR", raising=False)
+    state_path = tmp_path / "portal-state.sqlite3"
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(
+        store,
+        review_id=f"snap-unset-{action.value}",
+        draft_id=f"snap-draft-unset-{action.value}",
+        trip_id=f"TRIP-SNAP-UNSET-{action.value.upper()}",
+    )
+    store._persist_state()
+
+    store.apply_manager_review_action(
+        review.review_id,
+        action=action,
+        actor_id="manager-17",
+        rationale="Manager decision without validation snapshot capture enabled.",
+    )
+
+    assert store.validation_snapshot_store is None
+    assert store.pending_validation_snapshots == []
+    assert not any(tmp_path.rglob("*.json"))
+    assert store.lookup_manager_review(review.review_id).status == expected_status
+    decision_events = _manager_review_security_events(
+        store.list_audit_events(),
+        review_id=review.review_id,
+    )
+    assert len(decision_events) == 1
+    assert decision_events[0].outcome == action.value
+
+
+def test_manager_snapshot_rollback_when_portal_state_persistence_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+    assert store.store is not None
+
+    def fail_save_snapshot(_snapshot: dict[str, object], *, replace: bool = False) -> None:
+        del replace
+        raise RuntimeError("forced portal-state persistence failure")
+
+    original_save_snapshot = store.store.save_snapshot
+    store.store.save_snapshot = fail_save_snapshot  # type: ignore[method-assign]
+    before_security_events = list(store.security.audit_log.events)
+    before_pending_audit = list(store.pending_audit_events)
+    before_results = list(review.trip_plan.validation_results)
+
+    with pytest.raises(RuntimeError, match="forced portal-state persistence failure"):
+        store.apply_manager_review_action(
+            review.review_id,
+            action=http_service.ReviewAction.APPROVE,
+            actor_id="manager-17",
+            rationale="Should roll back snapshot capture with the failed commit.",
+        )
+
+    assert store.security.audit_log.events == before_security_events
+    assert store.pending_audit_events == before_pending_audit
+    assert (
+        _manager_review_security_events(
+            store.list_audit_events(),
+            review_id=review.review_id,
+        )
+        == []
+    )
+    active = store.lookup_manager_review(review.review_id)
+    assert active is not None
+    assert active.status == http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+    assert active.trip_plan.validation_results == before_results
+    assert store.pending_validation_snapshots == []
+
+    snapshot_store = ValidationSnapshotStore(snapshot_dir)
+    assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == []
+    rolled_back = PlannerProposalStore(state_path=state_path)
+    try:
+        restored_review = rolled_back.lookup_manager_review(review.review_id)
+        assert restored_review is not None
+        assert restored_review.status == http_service.ReviewStatus.PENDING_MANAGER_REVIEW
+        assert restored_review.trip_plan.validation_results == before_results
+        assert rolled_back.pending_validation_snapshots == []
+        assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == []
+        assert (
+            _manager_review_security_events(
+                rolled_back.list_audit_events(),
+                review_id=review.review_id,
+            )
+            == []
+        )
+    finally:
+        rolled_back.close()
+    store.store.save_snapshot = original_save_snapshot  # type: ignore[method-assign]
+    recovered = store.apply_manager_review_action(
+        review.review_id,
+        action=http_service.ReviewAction.APPROVE,
+        actor_id="manager-17",
+        rationale="Retry manager approval after rolled-back persistence failure.",
+    )
+    assert recovered.status == http_service.ReviewStatus.APPROVED
+    assert recovered.trip_plan.validation_results == before_results
+    entries = snapshot_store.load_trip_snapshots(review.trip_plan.trip_id)
+    assert len(entries) == 1
+    assert entries[0].results != before_results
+    decision_events = _manager_review_security_events(
+        store.list_audit_events(),
+        review_id=review.review_id,
+    )
+    assert len(decision_events) == 1
+    assert decision_events[0].outcome == http_service.ReviewAction.APPROVE.value
+
+    restored = PlannerProposalStore(state_path=state_path)
+    try:
+        assert restored.lookup_manager_review(review.review_id).status == (
+            http_service.ReviewStatus.APPROVED
+        )
+        assert len(snapshot_store.load_trip_snapshots(review.trip_plan.trip_id)) == 1
+        assert (
+            len(
+                _manager_review_security_events(
+                    restored.list_audit_events(),
+                    review_id=review.review_id,
+                )
+            )
+            == 1
+        )
+        assert restored.pending_validation_snapshots == []
+    finally:
+        restored.close()
+
+
+def test_pending_validation_snapshot_publishes_once_after_partial_write_and_reopen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+    assert store.validation_snapshot_store is not None
+    original_open = Path.open
+    attempts = 0
+
+    def open_with_partial_snapshot_write(path: Path, mode: str = "r", *args, **kwargs):
+        nonlocal attempts
+        handle = original_open(path, mode, *args, **kwargs)
+        if mode == "x" and path.is_relative_to(snapshot_dir):
+            attempts += 1
+            if attempts == 1:
+                write = handle.write
+
+                def write_partial_snapshot(payload: str) -> int:
+                    write(payload[: len(payload) // 2])
+                    raise OSError("synthetic interruption during snapshot write")
+
+                monkeypatch.setattr(handle, "write", write_partial_snapshot)
+        return handle
+
+    monkeypatch.setattr(Path, "open", open_with_partial_snapshot_write)
+
+    updated = store.apply_manager_review_action(
+        review.review_id,
+        action=http_service.ReviewAction.APPROVE,
+        actor_id="manager-17",
+        rationale="Approve once snapshot publication is retried.",
+    )
+    assert updated.status == http_service.ReviewStatus.APPROVED
+    assert attempts == 1
+    assert len(store.pending_validation_snapshots) == 1
+    on_disk = ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(review.trip_plan.trip_id)
+    assert on_disk == []
+    decision_events = _manager_review_security_events(
+        store.list_audit_events(),
+        review_id=review.review_id,
+    )
+    assert len(decision_events) == 1
+    assert decision_events[0].outcome == http_service.ReviewAction.APPROVE.value
+
+    store.close()
+    reloaded = PlannerProposalStore(state_path=state_path)
+    try:
+        entries = ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(
+            review.trip_plan.trip_id
+        )
+        assert len(entries) == 1
+        assert reloaded.pending_validation_snapshots == []
+        assert reloaded.lookup_manager_review(review.review_id).status == (
+            http_service.ReviewStatus.APPROVED
+        )
+        assert attempts == 2
+        reloaded_decisions = _manager_review_security_events(
+            reloaded.list_audit_events(),
+            review_id=review.review_id,
+        )
+        assert len(reloaded_decisions) == 1
+        assert reloaded_decisions[0].outcome == http_service.ReviewAction.APPROVE.value
+
+        again = PlannerProposalStore(state_path=state_path)
+        try:
+            assert len(
+                ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(review.trip_plan.trip_id)
+            ) == len(entries)
+            assert (
+                len(
+                    _manager_review_security_events(
+                        again.list_audit_events(),
+                        review_id=review.review_id,
+                    )
+                )
+                == 1
+            )
+        finally:
+            again.close()
+    finally:
+        reloaded.close()
+
+
+def test_published_manager_snapshot_retries_failed_queue_cleanup_after_reopen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    snapshot_dir = tmp_path / "snapshots"
+    audit_path = tmp_path / "audit.sqlite3"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+    snapshot_store = ValidationSnapshotStore(snapshot_dir)
+    assert store.store is not None
+    original_save = store.store.save_snapshot
+
+    def fail_queue_cleanup(snapshot: dict[str, object], *, replace: bool = False) -> None:
+        if not snapshot["pending_validation_snapshots"]:
+            raise OSError("could not clear the published snapshot from portal state")
+        original_save(snapshot, replace=replace)
+
+    try:
+        with (
+            closing(audit.SQLiteAuditEventStore(audit_path)) as audit_store,
+            monkeypatch.context() as failure,
+        ):
+            audit_store.initialize()
+            failure.setattr(audit, "get_default_store", lambda: audit_store)
+            failure.setattr(store.store, "save_snapshot", fail_queue_cleanup)
+            updated = store.apply_manager_review_action(
+                review.review_id,
+                action=http_service.ReviewAction.APPROVE,
+                actor_id="manager-17",
+                rationale="Approve while snapshot queue cleanup is unavailable.",
+            )
+        assert updated.status == http_service.ReviewStatus.APPROVED
+        entries = snapshot_store.load_trip_snapshots(review.trip_plan.trip_id)
+        assert len(entries) == 1
+        assert store.pending_validation_snapshots == entries
+        active = store.lookup_manager_review(review.review_id)
+        assert active is not None
+        assert active.status == updated.status
+    finally:
+        store.close()
+
+    reopened = PlannerProposalStore(state_path=state_path)
+    try:
+        restored = reopened.lookup_manager_review(review.review_id)
+        assert restored is not None
+        assert restored.status == updated.status
+        assert restored.trip_plan.approval_history == updated.trip_plan.approval_history
+        assert len(restored.trip_plan.approval_history) == 1
+        assert snapshot_store.load_trip_snapshots(review.trip_plan.trip_id) == entries
+        assert reopened.pending_validation_snapshots == []
+        assert reopened.store is not None
+        persisted = reopened.store.load_snapshot()
+        assert persisted is not None
+        assert persisted["pending_validation_snapshots"] == []
+        assert (
+            len(
+                _manager_review_security_events(
+                    reopened.list_audit_events(), review_id=review.review_id
+                )
+            )
+            == 1
+        )
+    finally:
+        reopened.close()
+
+    with closing(audit.SQLiteAuditEventStore(audit_path)) as audit_store:
+        audit_store.initialize()
+        decisions = [
+            event.metadata["action"]
+            for event in audit_store.query(event_type=audit.EVENT_PROPOSAL_STATUS_CHANGE)
+            if event.target_id == review.review_id
+        ]
+    assert decisions == ["approve"]
+
+
+def test_manager_snapshots_wait_for_earlier_pending_decision_for_same_trip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from travel_plan_permission.snapshots import SNAPSHOT_DIR_ENV_VAR, ValidationSnapshotStore
+
+    snapshot_dir = tmp_path / "snapshots"
+    state_path = tmp_path / "portal-state.sqlite3"
+    monkeypatch.setenv(SNAPSHOT_DIR_ENV_VAR, str(snapshot_dir))
+    store = PlannerProposalStore(state_path=state_path)
+    review = _seed_pending_manager_review_for_snapshots(store)
+    store._persist_state()
+    original_link = Path.hardlink_to
+    first_target: Path | None = None
+
+    def fail_first_publication(path: Path, target: Path) -> None:
+        nonlocal first_target
+        if first_target is None:
+            first_target = path
+        if path == first_target:
+            raise OSError("first snapshot cannot be published yet")
+        original_link(path, target)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(Path, "hardlink_to", fail_first_publication)
+        try:
+            for action in (
+                http_service.ReviewAction.REQUEST_CHANGES,
+                http_service.ReviewAction.APPROVE,
+            ):
+                store.apply_manager_review_action(
+                    review.review_id,
+                    action=action,
+                    actor_id="manager-17",
+                    rationale="Record a manager decision while the snapshot is pending.",
+                )
+            assert (
+                ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(review.trip_plan.trip_id)
+                == []
+            )
+            assert len(store.pending_validation_snapshots) == 2
+        finally:
+            store.close()
+
+    reopened = PlannerProposalStore(state_path=state_path)
+    try:
+        entries = ValidationSnapshotStore(snapshot_dir).load_trip_snapshots(
+            review.trip_plan.trip_id
+        )
+        assert [
+            TripPlan.model_validate(entry.input_data).approval_history[-1].outcome
+            for entry in entries
+        ] == [
+            ApprovalOutcome.FLAGGED,
+            ApprovalOutcome.APPROVED,
+        ]
+        assert reopened.pending_validation_snapshots == []
+        events = _manager_review_security_events(
+            reopened.list_audit_events(), review_id=review.review_id
+        )
+        assert sorted(event.outcome for event in events) == ["approve", "request_changes"]
+    finally:
+        reopened.close()

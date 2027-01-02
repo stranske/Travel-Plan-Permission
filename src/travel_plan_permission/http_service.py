@@ -154,6 +154,14 @@ from .security import (
     RoleName,
     SecurityModel,
 )
+from .snapshots import (
+    ValidationSnapshot,
+    ValidationSnapshotStore,
+    flush_pending_validation_snapshots,
+    pending_snapshot_from_state,
+    resolve_validation_snapshot_store,
+    validation_snapshot_for_manager_review,
+)
 
 _resolve_expense_linkage = _expense_linkage.resolve_expense_linkage
 _validate_expense_linkage = _expense_linkage.validate_expense_linkage
@@ -545,6 +553,8 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
     exception_requests_by_draft_id: dict[str, list[ExceptionRequest]] = field(default_factory=dict)
     security: SecurityModel = field(default_factory=SecurityModel)
     pending_audit_events: list[audit.AuditEvent] = field(default_factory=list)
+    validation_snapshot_store: ValidationSnapshotStore | None = None
+    pending_validation_snapshots: list[ValidationSnapshot] = field(default_factory=list)
     state_path: Path | None = None
     store: PortalStateStore | None = None
     _operation_lock: threading.RLock = field(
@@ -558,11 +568,14 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             self.state_path = Path(self.state_path).expanduser()
         if self.store is None and self.state_path is not None:
             self.store = resolve_portal_state_store(self.state_path)
+        if self.validation_snapshot_store is None:
+            self.validation_snapshot_store = resolve_validation_snapshot_store()
         if self.store is not None:
             coordinator = getattr(self.store, "service_operation", None)
             with coordinator() if coordinator is not None else nullcontext():
                 self._load_state()
                 self._flush_pending_audit_events()
+                self._flush_pending_validation_snapshots()
 
     def close(self) -> None:
         """Release the persistence backend after request processing stops."""
@@ -945,6 +958,7 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         )
         prior_audit_event_count = len(self.security.audit_log.events)
         prior_pending_audit_count = len(self.pending_audit_events)
+        prior_pending_snapshot_count = len(self.pending_validation_snapshots)
 
         try:
             updated = self.manager_reviews.apply_action(
@@ -975,12 +989,23 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
                 },
             )
 
+            decision_snapshot = (
+                validation_snapshot_for_manager_review(
+                    updated, self.validation_snapshot_store, self.pending_validation_snapshots
+                )
+                if self.validation_snapshot_store is not None
+                else None
+            )
+            if decision_snapshot is not None:
+                self.pending_validation_snapshots.append(decision_snapshot)
             self._persist_state_with_audit(review_event)
         except Exception:
             self.manager_reviews.reviews_by_id[review_id] = prior_review
             del self.security.audit_log.events[prior_audit_event_count:]
             del self.pending_audit_events[prior_pending_audit_count:]
+            del self.pending_validation_snapshots[prior_pending_snapshot_count:]
             raise
+        self._flush_pending_validation_snapshots()
         return updated
 
     @_serialized_store_operation
@@ -1241,6 +1266,15 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
             self._persist_state,
         )
 
+    def _flush_pending_validation_snapshots(self) -> None:
+        """Publish committed snapshots and retain failed file writes in portal state."""
+
+        flush_pending_validation_snapshots(
+            self.pending_validation_snapshots,
+            self.validation_snapshot_store,
+            self._persist_state if self.store is not None else None,
+        )
+
     def _load_state(self) -> None:
         if self.store is None:
             return
@@ -1312,6 +1346,10 @@ class PlannerProposalStore(PortalReceiptStoreMixin):
         self.pending_audit_events = [
             audit.pending_event_from_state(serialized)
             for serialized in payload.get("pending_audit_events", [])
+        ]
+        self.pending_validation_snapshots = [
+            pending_snapshot_from_state(serialized)
+            for serialized in payload.get("pending_validation_snapshots", [])
         ]
 
     def _serialize_state(self) -> dict[str, object]:

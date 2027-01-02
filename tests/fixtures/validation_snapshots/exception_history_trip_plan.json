@@ -1,0 +1,196 @@
+{
+  "trip_id": "TRIP-EXCEPTION-HISTORY",
+  "traveler_name": "Jordan Lee",
+  "traveler_role": "Program Manager",
+  "department": "Operations",
+  "destination": "Chicago, IL 60601",
+  "origin_city": "Austin, TX",
+  "destination_city": "Chicago, IL",
+  "departure_date": "2026-01-18",
+  "return_date": "2026-01-20",
+  "purpose": "Planner integration rehearsal",
+  "transportation_mode": "air",
+  "expected_costs": {
+    "airfare": "420.5",
+    "lodging": "610.0",
+    "meals": "160.0"
+  },
+  "funding_source": "OPS-INT",
+  "estimated_cost": "1190.5",
+  "status": "submitted",
+  "expense_breakdown": {
+    "airfare": "420.5",
+    "lodging": "610.0",
+    "meals": "160.0"
+  },
+  "ground_transport": null,
+  "booking_date": null,
+  "selected_fare": "420.5",
+  "lowest_fare": "399.0",
+  "cabin_class": "economy",
+  "flight_duration_hours": 2.8,
+  "fare_evidence_attached": true,
+  "driving_cost": "280.0",
+  "flight_cost": "420.5",
+  "comparable_hotels": [
+    "590.0",
+    "610.0"
+  ],
+  "distance_from_office_miles": null,
+  "overnight_stay": true,
+  "meals_provided": false,
+  "meal_per_diem_requested": true,
+  "expenses": null,
+  "third_party_payments": null,
+  "selected_providers": {
+    "airfare": "Blue Skies Airlines",
+    "lodging": "Loop Business Hotel"
+  },
+  "validation_results": [],
+  "approval_history": [
+    {
+      "approver_id": "manager-cycle-0",
+      "level": "manager",
+      "outcome": "flagged",
+      "timestamp": "2025-10-01T12:00:00Z",
+      "justification": "Cycle 0: traveller updated itinerary segment 0 per review notes.",
+      "previous_status": "submitted",
+      "new_status": "submitted"
+    },
+    {
+      "approver_id": "manager-cycle-1",
+      "level": "manager",
+      "outcome": "approved",
+      "timestamp": "2025-10-02T12:00:00Z",
+      "justification": "Cycle 1: traveller updated itinerary segment 1 per review notes.",
+      "previous_status": "submitted",
+      "new_status": "approved"
+    },
+    {
+      "approver_id": "manager-cycle-2",
+      "level": "manager",
+      "outcome": "flagged",
+      "timestamp": "2025-10-03T12:00:00Z",
+      "justification": "Cycle 2: traveller updated itinerary segment 2 per review notes.",
+      "previous_status": "submitted",
+      "new_status": "submitted"
+    },
+    {
+      "approver_id": "manager-cycle-3",
+      "level": "manager",
+      "outcome": "approved",
+      "timestamp": "2025-10-04T12:00:00Z",
+      "justification": "Cycle 3: traveller updated itinerary segment 3 per review notes.",
+      "previous_status": "submitted",
+      "new_status": "approved"
+    },
+    {
+      "approver_id": "manager-cycle-4",
+      "level": "manager",
+      "outcome": "flagged",
+      "timestamp": "2025-10-05T12:00:00Z",
+      "justification": "Cycle 4: traveller updated itinerary segment 4 per review notes.",
+      "previous_status": "submitted",
+      "new_status": "submitted"
+    },
+    {
+      "approver_id": "manager-cycle-5",
+      "level": "manager",
+      "outcome": "approved",
+      "timestamp": "2025-10-06T12:00:00Z",
+      "justification": "Cycle 5: traveller updated itinerary segment 5 per review notes.",
+      "previous_status": "submitted",
+      "new_status": "approved"
+    },
+    {
+      "approver_id": "manager-cycle-6",
+      "level": "manager",
+      "outcome": "flagged",
+      "timestamp": "2025-10-07T12:00:00Z",
+      "justification": "Cycle 6: traveller updated itinerary segment 6 per review notes.",
+      "previous_status": "submitted",
+      "new_status": "submitted"
+    },
+    {
+      "approver_id": "manager-cycle-7",
+      "level": "manager",
+      "outcome": "approved",
+      "timestamp": "2025-10-08T12:00:00Z",
+      "justification": "Cycle 7: traveller updated itinerary segment 7 per review notes.",
+      "previous_status": "submitted",
+      "new_status": "approved"
+    }
+  ],
+  "exception_requests": [
+    {
+      "type": "advance_booking",
+      "justification": "Urgent workshop invitation received with less than seven days before departure; advance-booking waiver approved by travel board. Request index 0.",
+      "supporting_docs": [
+        "docs/exception-0-memo.pdf",
+        "docs/exception-0-approval.pdf"
+      ],
+      "requestor": "traveler.0",
+      "amount": null,
+      "approval_level": "manager",
+      "status": "approved",
+      "approval": {
+        "approver_id": "board-0",
+        "level": "board",
+        "timestamp": "2025-11-01T09:00:00Z",
+        "notes": "Approved exception 0 after documented business need."
+      },
+      "requested_at": "2026-12-31T21:41:58.826489Z",
+      "escalated_at": null
+    },
+    {
+      "type": "driving_vs_flying",
+      "justification": "Urgent workshop invitation received with less than seven days before departure; advance-booking waiver approved by travel board. Request index 1.",
+      "supporting_docs": [
+        "docs/exception-1-memo.pdf",
+        "docs/exception-1-approval.pdf"
+      ],
+      "requestor": "traveler.1",
+      "amount": null,
+      "approval_level": "manager",
+      "status": "pending",
+      "approval": null,
+      "requested_at": "2026-12-31T21:41:58.826580Z",
+      "escalated_at": null
+    },
+    {
+      "type": "hotel_comparison",
+      "justification": "Urgent workshop invitation received with less than seven days before departure; advance-booking waiver approved by travel board. Request index 2.",
+      "supporting_docs": [
+        "docs/exception-2-memo.pdf",
+        "docs/exception-2-approval.pdf"
+      ],
+      "requestor": "traveler.2",
+      "amount": null,
+      "approval_level": "manager",
+      "status": "approved",
+      "approval": {
+        "approver_id": "board-2",
+        "level": "board",
+        "timestamp": "2025-11-03T09:00:00Z",
+        "notes": "Approved exception 2 after documented business need."
+      },
+      "requested_at": "2026-12-31T21:41:58.826597Z",
+      "escalated_at": null
+    },
+    {
+      "type": "meal_per_diem",
+      "justification": "Urgent workshop invitation received with less than seven days before departure; advance-booking waiver approved by travel board. Request index 3.",
+      "supporting_docs": [
+        "docs/exception-3-memo.pdf",
+        "docs/exception-3-approval.pdf"
+      ],
+      "requestor": "traveler.3",
+      "amount": null,
+      "approval_level": "manager",
+      "status": "rejected",
+      "approval": null,
+      "requested_at": "2026-12-31T21:41:58.826624Z",
+      "escalated_at": null
+    }
+  ]
+}

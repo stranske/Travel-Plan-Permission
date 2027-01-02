@@ -126,12 +126,14 @@ def _execution_ids_linked(
     requested: str,
     observed: str,
     *,
-    trip_id: str,
-    proposal_id: str,
-    proposal_version: str,
+    trip_id: str | None,
+    proposal_id: str | None,
+    proposal_version: str | None,
 ) -> bool:
     if requested == observed:
         return True
+    if trip_id is None or proposal_id is None or proposal_version is None:
+        return False
     acceptable = acceptable_proposal_execution_ids(
         trip_id=trip_id,
         proposal_id=proposal_id,
@@ -252,7 +254,11 @@ class TravelPlanPermissionClient:
             execution_status = last_response.execution_status
             if execution_status is not None and execution_status.terminal:
                 return last_response
-            if last_response.submission_status in {"succeeded", "failed", "unavailable"}:
+            if last_response.submission_status in {
+                "succeeded",
+                "failed",
+                "unavailable",
+            }:
                 return last_response
             if attempt < max_attempts - 1 and execution_status is not None:
                 poll_after_seconds = execution_status.poll_after_seconds
@@ -325,94 +331,50 @@ class TravelPlanPermissionClient:
             _raise_linkage_error("proposal status", payload)
         if status_proposal_id is not None and status_proposal_id != requested_proposal_id:
             _raise_linkage_error("proposal status", payload)
-        if (
-            payload_proposal_id is not None
-            and status_proposal_id is not None
-            and payload_proposal_id != status_proposal_id
-        ):
-            _raise_linkage_error("proposal status", payload)
 
         trip_id = _payload_str_field(result_payload, "trip_id")
         proposal_version = _payload_str_field(result_payload, "proposal_version")
         if proposal_status is not None:
-            status_trip_id = proposal_status.trip_id
-            status_proposal_version = proposal_status.proposal_version
-            if (
-                trip_id is not None
-                and status_trip_id is not None
-                and trip_id != status_trip_id
-            ):
+            if trip_id is not None and trip_id != proposal_status.trip_id:
                 _raise_linkage_error("proposal status", payload)
             if (
                 proposal_version is not None
-                and status_proposal_version is not None
-                and proposal_version != status_proposal_version
+                and proposal_version != proposal_status.proposal_version
             ):
                 _raise_linkage_error("proposal status", payload)
-            if trip_id is None:
-                trip_id = proposal_status.trip_id
-            if proposal_version is None:
-                proposal_version = proposal_status.proposal_version
+            trip_id = proposal_status.trip_id
+            proposal_version = proposal_status.proposal_version
 
-        linked_trip_id = trip_id
-        linked_proposal_id = payload_proposal_id
-        if linked_proposal_id is None:
-            linked_proposal_id = status_proposal_id
-        linked_proposal_version = proposal_version
-        identity_ready = (
-            linked_trip_id is not None
-            and linked_proposal_id is not None
-            and linked_proposal_version is not None
+        linked_proposal_id = (
+            payload_proposal_id if payload_proposal_id is not None else status_proposal_id
         )
 
         payload_execution_id = _payload_str_field(result_payload, "execution_id")
-        if payload_execution_id is not None:
-            if identity_ready:
-                assert linked_trip_id is not None
-                assert linked_proposal_id is not None
-                assert linked_proposal_version is not None
-                if not _execution_ids_linked(
-                    requested_execution_id,
-                    payload_execution_id,
-                    trip_id=linked_trip_id,
-                    proposal_id=linked_proposal_id,
-                    proposal_version=linked_proposal_version,
-                ):
-                    _raise_linkage_error("proposal status", payload)
-            elif payload_execution_id != requested_execution_id:
-                _raise_linkage_error("proposal status", payload)
+        if payload_execution_id is not None and not _execution_ids_linked(
+            requested_execution_id,
+            payload_execution_id,
+            trip_id=trip_id,
+            proposal_id=linked_proposal_id,
+            proposal_version=proposal_version,
+        ):
+            _raise_linkage_error("proposal status", payload)
 
         if proposal_status is not None:
             observed_execution_id = proposal_status.execution_id
-            status_linked_proposal_id = status_proposal_id or payload_proposal_id
-            if (
-                status_linked_proposal_id is not None
-                and linked_trip_id is not None
-                and linked_proposal_version is not None
+            if not _execution_ids_linked(
+                requested_execution_id,
+                observed_execution_id,
+                trip_id=trip_id,
+                proposal_id=status_proposal_id or payload_proposal_id,
+                proposal_version=proposal_version,
             ):
-                if not _execution_ids_linked(
-                    requested_execution_id,
-                    observed_execution_id,
-                    trip_id=linked_trip_id,
-                    proposal_id=status_linked_proposal_id,
-                    proposal_version=linked_proposal_version,
-                ):
-                    _raise_linkage_error("proposal status", payload)
-            elif observed_execution_id != requested_execution_id:
                 _raise_linkage_error("proposal status", payload)
 
-            if payload_execution_id is not None and observed_execution_id != payload_execution_id:
-                if identity_ready:
-                    assert linked_trip_id is not None
-                    assert linked_proposal_id is not None
-                    assert linked_proposal_version is not None
-                    if not _execution_ids_linked(
-                        payload_execution_id,
-                        observed_execution_id,
-                        trip_id=linked_trip_id,
-                        proposal_id=linked_proposal_id,
-                        proposal_version=linked_proposal_version,
-                    ):
-                        _raise_linkage_error("proposal status", payload)
-                else:
-                    _raise_linkage_error("proposal status", payload)
+            if payload_execution_id is not None and not _execution_ids_linked(
+                payload_execution_id,
+                observed_execution_id,
+                trip_id=trip_id,
+                proposal_id=linked_proposal_id,
+                proposal_version=proposal_version,
+            ):
+                _raise_linkage_error("proposal status", payload)

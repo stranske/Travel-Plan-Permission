@@ -8,11 +8,13 @@ regression checks.
 from __future__ import annotations
 
 import json
+import logging
 import os
-from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -21,6 +23,9 @@ from .validation import PolicyValidator, ValidationResult
 
 if TYPE_CHECKING:
     from .models import TripPlan
+    from .review_workflow import ReviewRequest
+
+logger = logging.getLogger(__name__)
 
 
 def _hash_payload(payload: Mapping[str, object]) -> str:
@@ -136,12 +141,34 @@ class ValidationComparison(BaseModel):
         return any(delta.changed() for delta in self.changed)
 
 
+SNAPSHOT_DIR_ENV_VAR = "SNAPSHOT_DIR"
+
+
+def resolve_validation_snapshot_store() -> ValidationSnapshotStore | None:
+    """Return a snapshot store when ``SNAPSHOT_DIR`` is configured, else ``None``."""
+
+    raw = os.getenv(SNAPSHOT_DIR_ENV_VAR)
+    if not raw:
+        return None
+    return ValidationSnapshotStore(base_path=Path(raw).expanduser())
+
+
 class ValidationSnapshotStore:
     """Append-only storage for validation snapshots."""
 
     def __init__(self, base_path: str | Path | None = None):
-        default_root = Path(os.getenv("SNAPSHOT_DIR", Path.cwd() / "snapshots"))
-        self.base_path = (Path(base_path) if base_path is not None else default_root).resolve()
+        if base_path is None:
+            raw = os.getenv(SNAPSHOT_DIR_ENV_VAR)
+            if not raw:
+                msg = (
+                    f"{SNAPSHOT_DIR_ENV_VAR} is not configured; pass base_path "
+                    "explicitly to construct a ValidationSnapshotStore"
+                )
+                raise ValueError(msg)
+            resolved = Path(raw).expanduser()
+        else:
+            resolved = Path(base_path)
+        self.base_path = resolved.resolve()
         self.base_path.mkdir(parents=True, exist_ok=True)
 
     def _confined_path(self, path: str | Path) -> Path:
@@ -198,32 +225,56 @@ class ValidationSnapshotStore:
         except ValueError as exc:
             raise ValueError(f"Snapshot integrity error for {resolved}: {exc}") from exc
 
-    def append(self, snapshot: ValidationSnapshot) -> Path:
+    def _snapshot_target_path(self, snapshot: ValidationSnapshot) -> Path:
         trip_path = self._trip_path(snapshot.trip_id)
-        trip_path.mkdir(parents=True, exist_ok=True)
         filename = f"{snapshot.timestamp.isoformat().replace(':', '-')}.json"
-        target = self._confined_path(trip_path / filename)
-        serialized = snapshot.model_dump(mode="json")
-        payload = json.dumps(serialized, separators=(",", ":"), sort_keys=True)
-        if len(payload.encode("utf-8")) > 10_240:
-            msg = "Snapshot exceeds 10KB; reduce payload size or adjust snapshot fields"
-            raise ValueError(msg)
-        # Immutable writes: refuse to overwrite an existing snapshot.
-        with target.open("x", encoding="utf-8") as handle:
-            handle.write(payload)
+        return self._confined_path(trip_path / filename)
+
+    def append(self, snapshot: ValidationSnapshot) -> Path:
+        """Publish a snapshot once and verify any entry at the same timestamp."""
+
+        target = self._snapshot_target_path(snapshot)
+        if not target.exists():
+            trip_path = self._trip_path(snapshot.trip_id)
+            trip_path.mkdir(parents=True, exist_ok=True)
+            serialized = snapshot.model_dump(mode="json")
+            payload = json.dumps(serialized, separators=(",", ":"), sort_keys=True)
+            if len(payload.encode("utf-8")) > 10_240:
+                msg = "Snapshot exceeds 10KB; reduce payload size or adjust snapshot fields"
+                raise ValueError(msg)
+            # Publish only after the write closes, with exclusive creation.
+            with TemporaryDirectory(dir=trip_path, prefix=".snapshot-") as staging_dir:
+                staged = Path(staging_dir) / "snapshot.tmp"
+                with staged.open("x", encoding="utf-8") as handle:
+                    handle.write(payload)
+                try:
+                    target.hardlink_to(staged)
+                except FileExistsError:
+                    pass  # Another writer published first. Verify its entry below.
+                else:
+                    return target
+        if self.load_snapshot(target).snapshot_hash != snapshot.snapshot_hash:
+            raise FileExistsError(f"Snapshot file exists with different content: {target}")
         return target
 
     def recheck(
         self,
         snapshot: ValidationSnapshot,
         validator: PolicyValidator,
+        *,
+        reference_date: date | None = None,
     ) -> tuple[list[ValidationResult], ValidationComparison]:
         """Re-run validation using stored inputs and compare results."""
 
+        from .exception_waivers import apply_exception_waivers
         from .models import TripPlan  # Local import to avoid circular dependency
 
         plan = TripPlan.model_validate(snapshot.input_data)
-        rechecked_results = validator.validate_plan(plan)
+        rechecked_results = apply_exception_waivers(
+            plan,
+            validator,
+            validator.validate_plan(plan, reference_date=reference_date),
+        )
         comparison = compare_results(snapshot.results, rechecked_results)
         return rechecked_results, comparison
 
@@ -264,14 +315,92 @@ def snapshot_from_plan(
     results: list[ValidationResult],
     policy_version: str,
     previous_hash: str | None = None,
+    timestamp: datetime | None = None,
 ) -> ValidationSnapshot:
     """Capture an immutable snapshot from the given plan and validation results."""
 
     return ValidationSnapshot(
         trip_id=plan.trip_id,
-        timestamp=datetime.now(UTC),
+        timestamp=timestamp or datetime.now(UTC),
         policy_version=policy_version,
         input_data=plan.model_dump(mode="json"),
         results=results,
         previous_hash=previous_hash,
     )
+
+
+def pending_snapshot_from_state(serialized: Mapping[str, object]) -> ValidationSnapshot:
+    """Deserialize a committed-but-unpublished snapshot from portal state JSON."""
+
+    return ValidationSnapshot.model_validate(serialized)
+
+
+def pending_snapshot_to_state(snapshot: ValidationSnapshot) -> dict[str, object]:
+    """Serialize a committed-but-unpublished snapshot for portal state JSON."""
+
+    return snapshot.model_dump(mode="json")
+
+
+def validation_snapshot_for_manager_review(
+    review: ReviewRequest,
+    snapshot_store: ValidationSnapshotStore,
+    pending_snapshots: Sequence[ValidationSnapshot] = (),
+) -> ValidationSnapshot:
+    """Build the validation snapshot payload for a persisted manager review decision."""
+
+    from .exception_waivers import apply_exception_waivers
+
+    validator = PolicyValidator.from_runtime_config()
+    plan = review.trip_plan
+    results = apply_exception_waivers(
+        plan,
+        validator,
+        validator.validate_plan(plan),
+    )
+    previous_pending = next(
+        (snapshot for snapshot in reversed(pending_snapshots) if snapshot.trip_id == plan.trip_id),
+        None,
+    )
+    return snapshot_from_plan(
+        plan.model_copy(update={"validation_results": results}),
+        results=results,
+        policy_version=policy_version_hash(validator),
+        previous_hash=(
+            previous_pending.chain_hash
+            if previous_pending is not None
+            else snapshot_store.last_chain_hash(plan.trip_id)
+        ),
+        timestamp=review.updated_at,
+    )
+
+
+def flush_pending_validation_snapshots(
+    pending: list[ValidationSnapshot],
+    snapshot_store: ValidationSnapshotStore | None,
+    persist_snapshot: Callable[[], None] | None = None,
+) -> None:
+    """Publish committed snapshots and retain failed file writes in ``pending``."""
+
+    if snapshot_store is None or not pending:
+        return
+    remaining: list[ValidationSnapshot] = []
+    blocked_trips: set[str] = set()
+    for snapshot in pending:
+        if snapshot.trip_id not in blocked_trips:
+            try:
+                snapshot_store.append(snapshot)
+                continue
+            except Exception:
+                blocked_trips.add(snapshot.trip_id)
+        remaining.append(snapshot)
+    if len(remaining) == len(pending):
+        return
+    original_pending = pending.copy()
+    pending[:] = remaining
+    if persist_snapshot is not None:
+        try:
+            persist_snapshot()
+        except Exception:
+            # Portal state still has the committed queue. Retrying a published entry is safe.
+            pending[:] = original_pending
+            logger.warning("Could not clear published validation snapshots from portal state")

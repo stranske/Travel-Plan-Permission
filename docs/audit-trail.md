@@ -24,9 +24,48 @@ Each snapshot is stored as a compact JSON document (`<trip_id>/<timestamp>.json`
 
 ## Capture points
 
-- Snapshots are written whenever an approval decision is recorded (approved, rejected, flagged, or overridden) when a `ValidationSnapshotStore` is provided.
-- Captures include the exact validation results used for the decision; if they are missing, the policy validator is run automatically before writing the snapshot.
-- The portal admin runtime also records lightweight audit events for draft saves, manager-review submissions, manager decisions, exception requests and decisions, and artifact exports so the current request/review workflow can be inspected end to end from `/portal/admin`.
+- When validation snapshot capture is enabled (see **Opt-in `SNAPSHOT_DIR`** below), the HTTP
+  portal commits one hash-chained snapshot per manager decision (`approve`, `reject`, or
+  `request_changes`). Each entry stores the trip inputs at decision time, the policy version
+  hash, and the effective validation results (including approved exception waivers).
+- Direct `TripPlan.record_approval_decision(..., snapshot_store=...)` capture remains available
+  for non-portal callers that supply a `ValidationSnapshotStore` explicitly.
+- Captures include the exact validation results used for the decision; if they are missing, the
+  policy validator is run automatically (with `apply_exception_waivers`) before the snapshot is
+  committed.
+- The portal admin runtime also records lightweight audit events for draft saves, manager-review
+  submissions, manager decisions, exception requests and decisions, and artifact exports so the
+  current request/review workflow can be inspected end to end from `/portal/admin`.
+
+### Opt-in `SNAPSHOT_DIR`
+
+Validation snapshot files are **disabled by default**. Set `SNAPSHOT_DIR` when starting the
+planner HTTP service to capture manager decisions. Use an absolute path or a path relative to
+the service's working directory. Keep portal state and snapshots on persistent storage so
+pending snapshots can be recovered after a restart.
+
+```bash
+SNAPSHOT_DIR=/var/lib/tpp/validation-snapshots \
+  TPP_PORTAL_STATE_PATH=/var/lib/tpp/portal-state.sqlite3 \
+  uvicorn travel_plan_permission.http_service:app
+```
+
+Behavior:
+
+- **`SNAPSHOT_DIR` unset or empty** — manager approve/reject/request-changes actions keep the
+  existing in-runtime audit events and durable `proposal.status_change` rows. The service
+  creates no snapshot JSON files.
+- **`SNAPSHOT_DIR` set** — each successful manager decision commits snapshot payload data into
+  portal state, then publishes one immutable file under `<SNAPSHOT_DIR>/<trip_id>/`. Publication
+  uses `ValidationSnapshotStore.append`. A retry of a published snapshot reuses its verified
+  chain entry.
+- **Failed publication recovery** — if portal state commits the decision but the snapshot file
+  write fails (disk full, permissions, etc.), the serialized snapshot remains in portal state
+  (`pending_validation_snapshots`) until the next store open or a later flush succeeds. Operators
+  can restore write access and restart with the same portal state and snapshot directory. The
+  service retries publication from the queue without repeating the manager decision. If the
+  portal state commit itself fails, the decision, audit rows, and pending snapshot roll back
+  together.
 
 Artifact downloads (travel and expense, including cache hits) commit an
 `artifact_downloaded` EXPORT event to the configured portal-state snapshot

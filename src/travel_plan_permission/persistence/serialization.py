@@ -83,6 +83,10 @@ def serialize_planner_state(
         },
         "audit_events": [serialize_audit_event(event) for event in store.security.audit_log.events],
         "pending_audit_events": [event.as_row() for event in store.pending_audit_events],
+        "pending_validation_snapshots": [
+            snapshot.model_dump(mode="json")
+            for snapshot in getattr(store, "pending_validation_snapshots", ())
+        ],
     }
 
 
